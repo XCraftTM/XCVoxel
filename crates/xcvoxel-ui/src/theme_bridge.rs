@@ -28,7 +28,6 @@ pub struct XcPalette {
     pub text_on_accent: Hsla,
     pub radius_sm: f32,
     pub radius_md: f32,
-    pub radius_lg: f32,
 }
 
 impl XcPalette {
@@ -58,7 +57,6 @@ impl XcPalette {
             text_on_accent: parse_hsla(&c.text_on_accent),
             radius_sm: manifest.shape.radius_sm,
             radius_md: manifest.shape.radius_md,
-            radius_lg: manifest.shape.radius_lg,
         }
     }
 }
@@ -76,8 +74,8 @@ pub fn apply_theme(manifest: &ThemeManifest, cx: &mut App) -> XcPalette {
 
     let palette = XcPalette::from_manifest(manifest);
     Theme::update(cx, |theme| {
-        theme.radius = px(palette.radius_md);
-        theme.radius_lg = px(palette.radius_lg);
+        theme.radius = px(palette.radius_sm);
+        theme.radius_lg = px(palette.radius_md);
 
         let colors = &mut theme.colors;
         colors.background = palette.bg_base;
