@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod shell;
 mod state;
 mod theme_bridge;
@@ -11,6 +12,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use tracing::{error, info};
 
+use crate::assets::XcVoxelAssets;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
 use crate::theme_bridge::apply_theme;
@@ -57,7 +59,7 @@ fn main() {
         "XCVoxel core initialized"
     );
 
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+    gpui_kit::application().with_assets(XcVoxelAssets).run(move |cx| {
         gpui_kit::init(cx);
         state.palette = apply_theme(&active_theme, cx);
 

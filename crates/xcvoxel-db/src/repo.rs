@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use xcvoxel_core::{
-    GraphicsBackend, InstanceRecord, LoaderKind, StoreConfigRecord, StoreKind, StoreTrustTier,
+    DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord, InstanceRecord, LoaderKind,
+    StoreConfigRecord, StoreKind, StoreTrustTier,
 };
 
 use crate::error::{DbError, DbResult};
@@ -149,20 +150,157 @@ impl Database {
     }
 
     // -------------------------------------------------------------------------
+    // Instance Groups (Categories)
+    // -------------------------------------------------------------------------
+
+    pub fn list_groups(&self) -> DbResult<Vec<InstanceGroupRecord>> {
+        // Ensure any group referenced by an instance exists in instance_groups.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO instance_groups (name, sort_order, collapsed)
+             SELECT DISTINCT COALESCE(NULLIF(TRIM(group_name), ''), ?1),
+                    (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM instance_groups),
+                    0
+             FROM instances",
+            params![DEFAULT_GROUP_NAME],
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT name, sort_order, collapsed
+             FROM instance_groups
+             ORDER BY sort_order ASC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let collapsed: i32 = row.get(2)?;
+            Ok(InstanceGroupRecord {
+                name: row.get(0)?,
+                sort_order: row.get(1)?,
+                collapsed: collapsed != 0,
+            })
+        })?;
+        let mut groups = Vec::new();
+        for row in rows {
+            groups.push(row?);
+        }
+        Ok(groups)
+    }
+
+    pub fn ensure_group(&self, name: &str) -> DbResult<()> {
+        let clean = normalize_group_name(name);
+        let next_order: i32 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM instance_groups",
+            [],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO instance_groups (name, sort_order, collapsed)
+             VALUES (?1, ?2, 0)",
+            params![clean, next_order],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_group_collapsed(&self, name: &str, collapsed: bool) -> DbResult<()> {
+        self.conn.execute(
+            "UPDATE instance_groups SET collapsed = ?2 WHERE name = ?1",
+            params![name, i32::from(collapsed)],
+        )?;
+        Ok(())
+    }
+
+    pub fn reorder_groups(&mut self, ordered_names: &[String]) -> DbResult<()> {
+        let tx = self.conn.transaction()?;
+        for (idx, name) in ordered_names.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO instance_groups (name, sort_order, collapsed)
+                 VALUES (?1, ?2, 0)
+                 ON CONFLICT(name) DO UPDATE SET sort_order = excluded.sort_order",
+                params![name, idx as i32],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn rename_group(&mut self, old_name: &str, new_name: &str) -> DbResult<()> {
+        let clean_new = normalize_group_name(new_name);
+        if old_name == clean_new {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let old_meta: Option<(i32, i32)> = tx
+            .query_row(
+                "SELECT sort_order, collapsed FROM instance_groups WHERE name = ?1",
+                params![old_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (order, collapsed) = old_meta.unwrap_or((0, 0));
+        tx.execute(
+            "INSERT OR IGNORE INTO instance_groups (name, sort_order, collapsed)
+             VALUES (?1, ?2, ?3)",
+            params![clean_new, order, collapsed],
+        )?;
+        tx.execute(
+            "UPDATE instances SET group_name = ?2 WHERE group_name = ?1",
+            params![old_name, clean_new],
+        )?;
+        tx.execute("DELETE FROM instance_groups WHERE name = ?1", params![old_name])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove a category and safely move any member instances to `DEFAULT_GROUP_NAME`.
+    pub fn delete_group(&mut self, name: &str) -> DbResult<()> {
+        if name == DEFAULT_GROUP_NAME {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let has_members: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM instances WHERE group_name = ?1",
+            params![name],
+            |r| r.get(0),
+        )?;
+        if has_members > 0 {
+            let next_group_order: i32 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM instance_groups",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO instance_groups (name, sort_order, collapsed)
+                 VALUES (?1, ?2, 0)",
+                params![DEFAULT_GROUP_NAME, next_group_order],
+            )?;
+            tx.execute(
+                "UPDATE instances SET group_name = ?2 WHERE group_name = ?1",
+                params![name, DEFAULT_GROUP_NAME],
+            )?;
+        }
+        tx.execute("DELETE FROM instance_groups WHERE name = ?1", params![name])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // Instances
     // -------------------------------------------------------------------------
 
     pub fn upsert_instance(&self, inst: &InstanceRecord) -> DbResult<()> {
+        let group_name = normalize_group_name(&inst.group_name);
+        self.ensure_group(&group_name)?;
+        let icon_key = InstanceRecord::resolved_icon_key(Some(&inst.icon_key), inst.loader);
+
         self.conn.execute(
             "INSERT INTO instances (
-                id, slug, name, group_name, mc_version, loader, loader_version,
+                id, slug, name, group_name, sort_order, mc_version, loader, loader_version,
                 graphics_backend, icon_path, playtime_secs, last_played_at,
                 created_at, updated_at, pinned
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 slug = excluded.slug,
                 name = excluded.name,
                 group_name = excluded.group_name,
+                sort_order = excluded.sort_order,
                 mc_version = excluded.mc_version,
                 loader = excluded.loader,
                 loader_version = excluded.loader_version,
@@ -176,12 +314,13 @@ impl Database {
                 inst.id,
                 inst.slug,
                 inst.name,
-                inst.group_name,
+                group_name,
+                inst.sort_order,
                 inst.mc_version,
                 inst.loader.as_str(),
                 inst.loader_version,
                 inst.graphics_backend.as_str(),
-                inst.icon_path,
+                icon_key,
                 inst.playtime_secs,
                 inst.last_played_at,
                 inst.created_at,
@@ -194,11 +333,11 @@ impl Database {
 
     pub fn list_instances(&self) -> DbResult<Vec<InstanceRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, group_name, mc_version, loader, loader_version,
+            "SELECT id, slug, name, group_name, sort_order, mc_version, loader, loader_version,
                     graphics_backend, icon_path, playtime_secs, last_played_at,
                     created_at, updated_at, pinned
              FROM instances
-             ORDER BY COALESCE(last_played_at, 0) DESC, name COLLATE NOCASE ASC",
+             ORDER BY group_name ASC, sort_order ASC, name COLLATE NOCASE ASC",
         )?;
 
         let rows = stmt.query_map([], map_instance_row)?;
@@ -212,7 +351,7 @@ impl Database {
     pub fn get_instance(&self, id: &str) -> DbResult<Option<InstanceRecord>> {
         self.conn
             .query_row(
-                "SELECT id, slug, name, group_name, mc_version, loader, loader_version,
+                "SELECT id, slug, name, group_name, sort_order, mc_version, loader, loader_version,
                         graphics_backend, icon_path, playtime_secs, last_played_at,
                         created_at, updated_at, pinned
                  FROM instances WHERE id = ?1",
@@ -221,6 +360,66 @@ impl Database {
             )
             .optional()
             .map_err(DbError::from)
+    }
+
+    /// Move an instance into `target_group` and optionally place it before `before_instance_id`
+    /// (or at the end when `None`), atomically reindexing `sort_order`.
+    pub fn move_instance(
+        &mut self,
+        instance_id: &str,
+        target_group: &str,
+        before_instance_id: Option<&str>,
+    ) -> DbResult<()> {
+        if before_instance_id == Some(instance_id) {
+            return Ok(());
+        }
+        let clean_group = normalize_group_name(target_group);
+        self.ensure_group(&clean_group)?;
+
+        let tx = self.conn.transaction()?;
+        let mut target_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM instances
+                 WHERE group_name = ?1 AND id != ?2
+                 ORDER BY sort_order ASC, name COLLATE NOCASE ASC",
+            )?;
+            let rows = stmt.query_map(params![clean_group, instance_id], |r| r.get(0))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            list
+        };
+
+        let insert_idx = before_instance_id
+            .and_then(|target| target_ids.iter().position(|id| id == target))
+            .unwrap_or(target_ids.len());
+        target_ids.insert(insert_idx, instance_id.to_string());
+
+        let now = unix_now();
+        for (idx, id) in target_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE instances
+                 SET group_name = ?2, sort_order = ?3, updated_at = ?4
+                 WHERE id = ?1",
+                params![id, clean_group, idx as i32, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Update an instance's icon key, enforcing that it is always non-empty.
+    pub fn set_instance_icon(&self, id: &str, icon_key: &str) -> DbResult<bool> {
+        let Some(inst) = self.get_instance(id)? else {
+            return Ok(false);
+        };
+        let resolved = InstanceRecord::resolved_icon_key(Some(icon_key), inst.loader);
+        let changed = self.conn.execute(
+            "UPDATE instances SET icon_path = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, resolved, unix_now()],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn set_instance_pinned(&self, id: &str, pinned: bool) -> DbResult<bool> {
@@ -377,25 +576,34 @@ impl Database {
     }
 }
 
+fn normalize_group_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() { DEFAULT_GROUP_NAME.to_string() } else { trimmed.to_string() }
+}
+
 fn map_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord> {
-    let loader_str: String = row.get(5)?;
-    let graphics_str: String = row.get(7)?;
-    let pinned_int: i32 = row.get(13)?;
+    let group_opt: Option<String> = row.get(3)?;
+    let loader_str: String = row.get(6)?;
+    let loader = LoaderKind::from_db_str(&loader_str);
+    let graphics_str: String = row.get(8)?;
+    let icon_opt: Option<String> = row.get(9)?;
+    let pinned_int: i32 = row.get(14)?;
 
     Ok(InstanceRecord {
         id: row.get(0)?,
         slug: row.get(1)?,
         name: row.get(2)?,
-        group_name: row.get(3)?,
-        mc_version: row.get(4)?,
-        loader: LoaderKind::from_db_str(&loader_str),
-        loader_version: row.get(6)?,
+        group_name: normalize_group_name(group_opt.as_deref().unwrap_or(DEFAULT_GROUP_NAME)),
+        sort_order: row.get(4)?,
+        mc_version: row.get(5)?,
+        loader,
+        loader_version: row.get(7)?,
         graphics_backend: GraphicsBackend::from_db_str(&graphics_str),
-        icon_path: row.get(8)?,
-        playtime_secs: row.get(9)?,
-        last_played_at: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        icon_key: InstanceRecord::resolved_icon_key(icon_opt.as_deref(), loader),
+        playtime_secs: row.get(10)?,
+        last_played_at: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
         pinned: pinned_int != 0,
     })
 }
@@ -427,6 +635,26 @@ pub fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn sample_instance(id: &str, name: &str, group: &str, loader: LoaderKind) -> InstanceRecord {
+        InstanceRecord {
+            id: id.into(),
+            slug: id.into(),
+            name: name.into(),
+            group_name: group.into(),
+            sort_order: 0,
+            mc_version: "26.4".into(),
+            loader,
+            loader_version: None,
+            graphics_backend: GraphicsBackend::Auto,
+            icon_key: String::new(), // deliberately blank to test default loader icon enforcement
+            playtime_secs: 0,
+            last_played_at: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            pinned: false,
+        }
+    }
 
     #[test]
     fn seeds_builtin_stores_and_supports_external_store_crud() {
@@ -461,35 +689,65 @@ mod tests {
     }
 
     #[test]
-    fn instance_crud_and_play_sessions_update_playtime() {
+    fn instance_crud_enforces_loader_default_icon_and_playtime() {
         let tmp = TempDir::new().expect("temp dir");
         let db_path = tmp.path().join("xcvoxel.db");
         let db = Database::open(&db_path).expect("open db");
 
-        let inst = InstanceRecord {
-            id: "inst-1".into(),
-            slug: "fabric-26-4".into(),
-            name: "Fabric 26.4".into(),
-            group_name: Some("Survival".into()),
-            mc_version: "26.4".into(),
-            loader: LoaderKind::Fabric,
-            loader_version: Some("0.20.2".into()),
-            graphics_backend: GraphicsBackend::OpenGl,
-            icon_path: None,
-            playtime_secs: 0,
-            last_played_at: None,
-            created_at: 1_700_000_000,
-            updated_at: 1_700_000_000,
-            pinned: true,
-        };
+        let mut inst = sample_instance("inst-1", "Fabric 26.4", "Survival", LoaderKind::Fabric);
+        inst.graphics_backend = GraphicsBackend::OpenGl;
         db.upsert_instance(&inst).expect("insert instance");
         db.record_play_session("inst-1", 1_700_001_000, 1_700_004_600, Some(0))
             .expect("record session");
 
         let fetched = db.get_instance("inst-1").expect("get").expect("exists");
         assert_eq!(fetched.playtime_secs, 3600);
-        assert_eq!(fetched.last_played_at, Some(1_700_004_600));
+        assert_eq!(fetched.icon_key, "fabricmc");
         assert_eq!(fetched.graphics_backend, GraphicsBackend::OpenGl);
+
+        db.set_instance_icon("inst-1", "furnace").expect("change icon");
+        assert_eq!(db.get_instance("inst-1").unwrap().unwrap().icon_key, "furnace");
+
+        // Blank icon falls back to loader default rather than becoming empty.
+        db.set_instance_icon("inst-1", "   ").expect("blank fallback");
+        assert_eq!(db.get_instance("inst-1").unwrap().unwrap().icon_key, "fabricmc");
+    }
+
+    #[test]
+    fn groups_and_instances_support_free_reordering_and_moving() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        db.upsert_instance(&sample_instance("a", "Alpha", "Games", LoaderKind::NeoForge)).unwrap();
+        db.upsert_instance(&sample_instance("b", "Beta", "Normal Versions", LoaderKind::Fabric))
+            .unwrap();
+        db.upsert_instance(&sample_instance("c", "Gamma", "Normal Versions", LoaderKind::Vanilla))
+            .unwrap();
+
+        // Reorder categories: Normal Versions before Games.
+        db.reorder_groups(&["Normal Versions".into(), "Games".into()]).unwrap();
+        let groups: Vec<String> = db.list_groups().unwrap().into_iter().map(|g| g.name).collect();
+        assert_eq!(groups, vec!["Normal Versions", "Games"]);
+
+        // Move Alpha into Normal Versions before Beta.
+        db.move_instance("a", "Normal Versions", Some("b")).unwrap();
+        let ordered: Vec<String> = db
+            .list_instances()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.group_name == "Normal Versions")
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ordered, vec!["a", "b", "c"]);
+
+        // Move Gamma to first slot in Normal Versions.
+        db.move_instance("c", "Normal Versions", Some("a")).unwrap();
+        let reordered: Vec<String> = db
+            .list_instances()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.group_name == "Normal Versions")
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(reordered, vec!["c", "a", "b"]);
     }
 
     #[test]

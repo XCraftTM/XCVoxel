@@ -18,7 +18,56 @@ pub enum LoaderKind {
     Ornithe,
 }
 
+/// Default category name for newly created or ungrouped instances.
+pub const DEFAULT_GROUP_NAME: &str = "Instances";
+
+/// Canonical bundled instance icons (`(key, display_label)`).
+/// Mod loader defaults appear first, followed by Minecraft-themed icons.
+pub const BUNDLED_INSTANCE_ICONS: &[(&str, &str)] = &[
+    // Loader defaults
+    ("grass", "Grass Block (Vanilla)"),
+    ("fabricmc", "Fabric"),
+    ("neoforged", "NeoForge"),
+    ("forge", "Forge"),
+    ("quiltmc", "Quilt"),
+    ("liteloader", "LiteLoader"),
+    // Minecraft blocks & utility
+    ("furnace", "Furnace"),
+    ("crafting", "Crafting Table"),
+    ("clock", "Snapshot Clock"),
+    ("diamond", "Diamond"),
+    ("enderpearl", "Ender Pearl"),
+    ("netherstar", "Nether Star"),
+    ("flame", "Blaze Flame"),
+    ("tnt", "TNT"),
+    ("fox", "Fox"),
+    ("creeper", "Creeper"),
+    ("enderman", "Enderman"),
+    ("bee", "Bee"),
+    ("steve", "Steve"),
+    ("skeleton", "Skeleton"),
+    ("iron", "Iron"),
+    ("gold", "Gold"),
+    ("planks", "Oak Planks"),
+    ("stone", "Stone"),
+    ("dirt", "Dirt"),
+    ("brick", "Bricks"),
+    ("gear", "Tech Gear"),
+];
+
 impl LoaderKind {
+    /// Default bundled icon key assigned automatically for this mod loader.
+    pub fn default_icon_key(self) -> &'static str {
+        match self {
+            Self::Vanilla => "grass",
+            Self::Fabric | Self::LegacyFabric | Self::Babric | Self::Ornithe => "fabricmc",
+            Self::NeoForge => "neoforged",
+            Self::Forge | Self::Cleanroom => "forge",
+            Self::Quilt => "quiltmc",
+            Self::LiteLoader => "liteloader",
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Vanilla => "Vanilla",
@@ -137,23 +186,45 @@ impl ContentType {
     }
 }
 
+/// Persisted instance category (group) with user-controlled display order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceGroupRecord {
+    pub name: String,
+    pub sort_order: i32,
+    pub collapsed: bool,
+}
+
 /// Persisted launcher instance metadata record.
+///
+/// Every instance always carries a non-empty `icon_key` (either a bundled icon key like
+/// `"fabricmc"` / `"neoforged"` / `"grass"` or a `"file:<path>"` custom image).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceRecord {
     pub id: String,
     pub slug: String,
     pub name: String,
-    pub group_name: Option<String>,
+    pub group_name: String,
+    pub sort_order: i32,
     pub mc_version: String,
     pub loader: LoaderKind,
     pub loader_version: Option<String>,
     pub graphics_backend: GraphicsBackend,
-    pub icon_path: Option<String>,
+    pub icon_key: String,
     pub playtime_secs: i64,
     pub last_played_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
     pub pinned: bool,
+}
+
+impl InstanceRecord {
+    /// Normalize an optional or blank icon key to this loader's default icon.
+    pub fn resolved_icon_key(icon: Option<&str>, loader: LoaderKind) -> String {
+        match icon.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(valid) => valid.to_string(),
+            None => loader.default_icon_key().to_string(),
+        }
+    }
 }
 
 /// Implementation kind for a modular content store.

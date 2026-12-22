@@ -9,10 +9,11 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "v1_initial_schema",
-    sql: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "v1_initial_schema",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS instances (
     id               TEXT PRIMARY KEY,
     slug             TEXT NOT NULL UNIQUE,
@@ -72,7 +73,46 @@ CREATE TABLE IF NOT EXISTS play_sessions (
 CREATE INDEX IF NOT EXISTS idx_play_sessions_instance
     ON play_sessions (instance_id, started_at DESC);
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "v2_groups_ordering_and_mandatory_icons",
+        sql: r#"
+ALTER TABLE instances ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+
+UPDATE instances
+SET group_name = 'Instances'
+WHERE group_name IS NULL OR TRIM(group_name) = '';
+
+UPDATE instances
+SET icon_path = CASE loader
+    WHEN 'fabric' THEN 'fabricmc'
+    WHEN 'legacy_fabric' THEN 'fabricmc'
+    WHEN 'babric' THEN 'fabricmc'
+    WHEN 'ornithe' THEN 'fabricmc'
+    WHEN 'neoforge' THEN 'neoforged'
+    WHEN 'forge' THEN 'forge'
+    WHEN 'cleanroom' THEN 'forge'
+    WHEN 'quilt' THEN 'quiltmc'
+    WHEN 'liteloader' THEN 'liteloader'
+    ELSE 'grass'
+END
+WHERE icon_path IS NULL OR TRIM(icon_path) = '';
+
+CREATE TABLE IF NOT EXISTS instance_groups (
+    name       TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    collapsed  INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO instance_groups (name, sort_order, collapsed)
+SELECT DISTINCT group_name, 0, 0 FROM instances;
+
+CREATE INDEX IF NOT EXISTS idx_instances_group_order
+    ON instances (group_name, sort_order ASC);
+"#,
+    },
+];
 
 /// Configure SQLite pragmas and apply all pending schema migrations atomically.
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {

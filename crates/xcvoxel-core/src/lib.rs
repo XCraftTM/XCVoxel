@@ -12,8 +12,8 @@ pub use config::{LauncherConfig, UiDensity};
 pub use error::{CoreError, CoreResult};
 pub use locale::{LocaleCatalog, LocaleRegistry};
 pub use model::{
-    ContentType, GraphicsBackend, InstanceRecord, LoaderKind, StoreConfigRecord, StoreKind,
-    StoreTrustTier,
+    BUNDLED_INSTANCE_ICONS, ContentType, DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord,
+    InstanceRecord, LoaderKind, StoreConfigRecord, StoreKind, StoreTrustTier,
 };
 pub use paths::{LauncherPaths, write_file_atomic};
 pub use theme::{RgbaColor, ThemeColors, ThemeManifest, ThemeRegistry, ThemeShape};

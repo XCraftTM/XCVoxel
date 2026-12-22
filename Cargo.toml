@@ -23,6 +23,7 @@ anyhow = "1"
 directories = "6"
 gpui-kit = "1.1"
 rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
+rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"

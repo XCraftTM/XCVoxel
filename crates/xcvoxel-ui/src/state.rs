@@ -2,8 +2,9 @@ use std::fs;
 use std::process::Command;
 
 use xcvoxel_core::{
-    ContentType, GraphicsBackend, InstanceRecord, LauncherConfig, LauncherPaths, LoaderKind,
-    LocaleRegistry, StoreConfigRecord, StoreKind, StoreTrustTier, ThemeRegistry, UiDensity,
+    ContentType, GraphicsBackend, InstanceGroupRecord, InstanceRecord, LauncherConfig,
+    LauncherPaths, LoaderKind, LocaleRegistry, StoreConfigRecord, StoreKind, StoreTrustTier,
+    ThemeRegistry, UiDensity,
 };
 use xcvoxel_db::{Database, repo::unix_now};
 
@@ -27,6 +28,13 @@ pub enum SettingsSection {
     Accounts,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarMode {
+    Actions,
+    IconPicker,
+    GroupPicker,
+}
+
 /// Curated starter profile for creating a new Minecraft instance quickly.
 #[derive(Debug, Clone, Copy)]
 pub struct StarterPreset {
@@ -37,7 +45,6 @@ pub struct StarterPreset {
     pub loader_version: Option<&'static str>,
     pub graphics_backend: GraphicsBackend,
     pub group: &'static str,
-    pub accent_hex: &'static str,
 }
 
 pub const STARTER_PRESETS: &[StarterPreset] = &[
@@ -48,8 +55,7 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         loader: LoaderKind::Fabric,
         loader_version: Some("0.20.2"),
         graphics_backend: GraphicsBackend::Auto,
-        group: "Minecraft 26.x",
-        accent_hex: "#D8C89E",
+        group: "Normal Versions",
     },
     StarterPreset {
         id: "neoforge-1-21-11",
@@ -59,7 +65,6 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         loader_version: Some("21.11.14"),
         graphics_backend: GraphicsBackend::Auto,
         group: "Modpacks",
-        accent_hex: "#E08A54",
     },
     StarterPreset {
         id: "vanilla-26-4",
@@ -68,8 +73,7 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         loader: LoaderKind::Vanilla,
         loader_version: None,
         graphics_backend: GraphicsBackend::OpenGl,
-        group: "Minecraft 26.x",
-        accent_hex: "#3DD68C",
+        group: "Normal Versions",
     },
     StarterPreset {
         id: "forge-1-20-1",
@@ -78,8 +82,7 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         loader: LoaderKind::Forge,
         loader_version: Some("47.3.12"),
         graphics_backend: GraphicsBackend::Auto,
-        group: "Classic",
-        accent_hex: "#7BA4D9",
+        group: "Modpacks",
     },
 ];
 
@@ -91,6 +94,7 @@ pub struct LauncherState {
     pub locales: LocaleRegistry,
     pub palette: XcPalette,
     pub db: Database,
+    pub groups: Vec<InstanceGroupRecord>,
     pub instances: Vec<InstanceRecord>,
     pub stores: Vec<StoreConfigRecord>,
     pub active_tab: NavTab,
@@ -98,12 +102,14 @@ pub struct LauncherState {
     pub nav_forward: Vec<NavTab>,
     pub selected_instance_id: Option<String>,
     pub selected_store_id: Option<String>,
+    pub sidebar_mode: SidebarMode,
     pub settings_section: SettingsSection,
     pub grid_view: bool,
     pub active_store_id: Option<String>,
     pub active_content_type: ContentType,
     pub status_text: String,
     pub sample_counter: usize,
+    pub group_counter: usize,
 }
 
 impl LauncherState {
@@ -117,6 +123,7 @@ impl LauncherState {
         let palette = XcPalette::from_manifest(themes.get(&config.theme_id));
 
         let db = Database::open(&paths.database_file())?;
+        let groups = db.list_groups()?;
         let instances = db.list_instances()?;
         let stores = db.list_stores()?;
         let selected_instance_id = instances.first().map(|i| i.id.clone());
@@ -129,6 +136,7 @@ impl LauncherState {
             locales,
             palette,
             db,
+            groups,
             instances,
             stores,
             active_tab: NavTab::Play,
@@ -136,12 +144,14 @@ impl LauncherState {
             nav_forward: Vec::new(),
             selected_instance_id,
             selected_store_id,
+            sidebar_mode: SidebarMode::Actions,
             settings_section: SettingsSection::Appearance,
             grid_view: true,
             active_store_id: None,
             active_content_type: ContentType::Mod,
             status_text: "Ready".to_string(),
             sample_counter: 0,
+            group_counter: 0,
         })
     }
 
@@ -171,6 +181,13 @@ impl LauncherState {
         }
     }
 
+    pub fn select_instance(&mut self, id: String) {
+        if self.selected_instance_id.as_deref() != Some(id.as_str()) {
+            self.selected_instance_id = Some(id);
+            self.sidebar_mode = SidebarMode::Actions;
+        }
+    }
+
     pub fn selected_instance(&self) -> Option<&InstanceRecord> {
         let id = self.selected_instance_id.as_deref()?;
         self.instances.iter().find(|i| i.id == id)
@@ -196,18 +213,20 @@ impl LauncherState {
     }
 
     pub fn refresh_instances(&mut self) {
-        match self.db.list_instances() {
-            Ok(list) => {
-                self.instances = list;
+        match (self.db.list_groups(), self.db.list_instances()) {
+            (Ok(groups), Ok(instances)) => {
+                self.groups = groups;
+                self.instances = instances;
                 if let Some(sel) = &self.selected_instance_id {
                     if !self.instances.iter().any(|i| &i.id == sel) {
                         self.selected_instance_id = self.instances.first().map(|i| i.id.clone());
+                        self.sidebar_mode = SidebarMode::Actions;
                     }
                 } else {
                     self.selected_instance_id = self.instances.first().map(|i| i.id.clone());
                 }
             }
-            Err(err) => self.status_text = format!("Database error: {err}"),
+            (Err(err), _) | (_, Err(err)) => self.status_text = format!("Database error: {err}"),
         }
     }
 
@@ -227,6 +246,102 @@ impl LauncherState {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Category (Group) Ordering & Drag-and-Drop
+    // -------------------------------------------------------------------------
+
+    pub fn create_new_group(&mut self) {
+        let presets = ["Games", "Modpacks", "Snapshots", "Servers", "Testing"];
+        let chosen = presets
+            .iter()
+            .find(|name| !self.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)))
+            .map(|s| (*s).to_string())
+            .unwrap_or_else(|| {
+                self.group_counter += 1;
+                format!("Group {}", self.group_counter)
+            });
+
+        if let Err(err) = self.db.ensure_group(&chosen) {
+            self.status_text = format!("Could not create group: {err}");
+            return;
+        }
+        self.refresh_instances();
+        self.status_text = format!("Created category {chosen}");
+    }
+
+    pub fn toggle_group_collapsed(&mut self, name: &str) {
+        let currently_collapsed =
+            self.groups.iter().find(|g| g.name == name).is_some_and(|g| g.collapsed);
+        if let Err(err) = self.db.set_group_collapsed(name, !currently_collapsed) {
+            self.status_text = format!("Could not update group: {err}");
+            return;
+        }
+        self.refresh_instances();
+    }
+
+    pub fn move_group_before(&mut self, dragged_name: &str, target_name: &str) {
+        if dragged_name == target_name {
+            return;
+        }
+        let mut names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
+        let Some(from_idx) = names.iter().position(|n| n == dragged_name) else {
+            return;
+        };
+        let dragged = names.remove(from_idx);
+        let insert_idx = names.iter().position(|n| n == target_name).unwrap_or(names.len());
+        names.insert(insert_idx, dragged);
+
+        if let Err(err) = self.db.reorder_groups(&names) {
+            self.status_text = format!("Could not reorder categories: {err}");
+            return;
+        }
+        self.refresh_instances();
+        self.status_text = format!("Moved category {dragged_name}");
+    }
+
+    pub fn move_group_to_end(&mut self, dragged_name: &str) {
+        let mut names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
+        let Some(from_idx) = names.iter().position(|n| n == dragged_name) else {
+            return;
+        };
+        let dragged = names.remove(from_idx);
+        names.push(dragged);
+        if let Err(err) = self.db.reorder_groups(&names) {
+            self.status_text = format!("Could not reorder categories: {err}");
+            return;
+        }
+        self.refresh_instances();
+        self.status_text = format!("Moved category {dragged_name} to end");
+    }
+
+    pub fn move_instance(
+        &mut self,
+        instance_id: &str,
+        target_group: &str,
+        before_instance_id: Option<&str>,
+    ) {
+        if let Err(err) = self.db.move_instance(instance_id, target_group, before_instance_id) {
+            self.status_text = format!("Could not move instance: {err}");
+            return;
+        }
+        self.selected_instance_id = Some(instance_id.to_string());
+        self.refresh_instances();
+        self.status_text = format!("Moved profile to {target_group}");
+    }
+
+    pub fn set_instance_icon(&mut self, instance_id: &str, icon_key: &str) {
+        if let Err(err) = self.db.set_instance_icon(instance_id, icon_key) {
+            self.status_text = format!("Could not update icon: {err}");
+            return;
+        }
+        self.refresh_instances();
+        self.status_text = format!("Updated icon to {icon_key}");
+    }
+
+    // -------------------------------------------------------------------------
+    // Instances
+    // -------------------------------------------------------------------------
+
     pub fn create_instance_from_preset(&mut self, preset: StarterPreset) {
         let now = unix_now();
         let id = uuid::Uuid::new_v4().to_string();
@@ -237,22 +352,30 @@ impl LauncherState {
             preset.name.to_string()
         };
         let slug = format!("{}-{suffix}", preset.id);
+        let next_order = self
+            .instances
+            .iter()
+            .filter(|i| i.group_name == preset.group)
+            .map(|i| i.sort_order + 1)
+            .max()
+            .unwrap_or(0);
 
         let record = InstanceRecord {
             id: id.clone(),
             slug: slug.clone(),
             name: name.clone(),
-            group_name: Some(preset.group.to_string()),
+            group_name: preset.group.to_string(),
+            sort_order: next_order,
             mc_version: preset.mc_version.to_string(),
             loader: preset.loader,
             loader_version: preset.loader_version.map(str::to_string),
             graphics_backend: preset.graphics_backend,
-            icon_path: None,
+            icon_key: preset.loader.default_icon_key().to_string(),
             playtime_secs: 0,
             last_played_at: Some(now),
             created_at: now,
             updated_at: now,
-            pinned: self.instances.len() < 3,
+            pinned: false,
         };
 
         let inst_dir = self.paths.instances_dir().join(&slug).join("minecraft");
@@ -263,6 +386,7 @@ impl LauncherState {
             return;
         }
         self.selected_instance_id = Some(id);
+        self.sidebar_mode = SidebarMode::Actions;
         self.refresh_instances();
         self.status_text = format!("Created {name}");
     }
@@ -280,10 +404,18 @@ impl LauncherState {
         let now = unix_now();
         let new_id = uuid::Uuid::new_v4().to_string();
         let suffix = &new_id[..4];
+        let next_order = self
+            .instances
+            .iter()
+            .filter(|i| i.group_name == orig.group_name)
+            .map(|i| i.sort_order + 1)
+            .max()
+            .unwrap_or(0);
         let copy = InstanceRecord {
             id: new_id.clone(),
             slug: format!("{}-{suffix}", orig.slug),
             name: format!("{} Copy", orig.name),
+            sort_order: next_order,
             last_played_at: Some(now),
             created_at: now,
             updated_at: now,
@@ -347,6 +479,10 @@ impl LauncherState {
         self.refresh_instances();
         self.status_text = "Instance removed".to_string();
     }
+
+    // -------------------------------------------------------------------------
+    // Stores & Settings
+    // -------------------------------------------------------------------------
 
     pub fn toggle_store(&mut self, id: &str, enabled: bool) {
         if let Err(err) = self.db.set_store_enabled(id, enabled) {
