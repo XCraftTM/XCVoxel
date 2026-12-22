@@ -1,12 +1,17 @@
+use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
 
+use xcvoxel_auth::{AccountManager, AccountRecord, DeviceCodePrompt};
 use xcvoxel_core::{
-    ContentType, GraphicsBackend, InstanceGroupRecord, InstanceRecord, LauncherConfig,
-    LauncherPaths, LoaderKind, LocaleRegistry, StoreConfigRecord, StoreKind, StoreTrustTier,
-    ThemeRegistry, UiDensity,
+    ContentType, DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord, InstanceRecord,
+    LauncherConfig, LauncherPaths, LoaderKind, LocaleRegistry, StoreConfigRecord, StoreKind,
+    StoreTrustTier, ThemeRegistry, UiDensity,
 };
 use xcvoxel_db::{Database, repo::unix_now};
+use xcvoxel_java::JavaInstallation;
+use xcvoxel_launch::{CrashHint, LaunchStage, LogStream};
+use xcvoxel_meta::VersionManifestV2;
 
 use crate::theme_bridge::XcPalette;
 
@@ -33,6 +38,49 @@ pub enum SidebarMode {
     Actions,
     IconPicker,
     GroupPicker,
+    CreateInstance,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveDownloadState {
+    pub title: String,
+    pub completed_files: usize,
+    pub total_files: usize,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub current_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstanceRunState {
+    pub stage: LaunchStage,
+    pub pid: Option<u32>,
+    pub logs: Vec<(LogStream, String)>,
+    pub exit_code: Option<i32>,
+    pub crash_hint: Option<CrashHint>,
+    pub error: Option<String>,
+}
+
+impl InstanceRunState {
+    pub fn new(stage: LaunchStage) -> Self {
+        Self { stage, pid: None, logs: Vec::new(), exit_code: None, crash_hint: None, error: None }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(self.stage, LaunchStage::Exited) && self.error.is_none()
+    }
+
+    pub fn is_running_process(&self) -> bool {
+        matches!(self.stage, LaunchStage::Running | LaunchStage::StartingGame)
+    }
+
+    pub fn push_log(&mut self, stream: LogStream, line: String) {
+        const MAX_LOG_LINES: usize = 2000;
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.drain(..200);
+        }
+        self.logs.push((stream, line));
+    }
 }
 
 /// Curated starter profile for creating a new Minecraft instance quickly.
@@ -49,13 +97,31 @@ pub struct StarterPreset {
 
 pub const STARTER_PRESETS: &[StarterPreset] = &[
     StarterPreset {
-        id: "fabric-26-4",
-        name: "Fabric 26.4",
-        mc_version: "26.4",
+        id: "vanilla-26-4-1",
+        name: "Vanilla 26.4.1",
+        mc_version: "26.4.1",
+        loader: LoaderKind::Vanilla,
+        loader_version: None,
+        graphics_backend: GraphicsBackend::Auto,
+        group: "Normal Versions",
+    },
+    StarterPreset {
+        id: "vanilla-1-21-11",
+        name: "Vanilla 1.21.11",
+        mc_version: "1.21.11",
+        loader: LoaderKind::Vanilla,
+        loader_version: None,
+        graphics_backend: GraphicsBackend::Auto,
+        group: "Normal Versions",
+    },
+    StarterPreset {
+        id: "fabric-26-4-1",
+        name: "Fabric 26.4.1",
+        mc_version: "26.4.1",
         loader: LoaderKind::Fabric,
         loader_version: Some("0.20.2"),
         graphics_backend: GraphicsBackend::Auto,
-        group: "Normal Versions",
+        group: "Modpacks",
     },
     StarterPreset {
         id: "neoforge-1-21-11",
@@ -63,24 +129,6 @@ pub const STARTER_PRESETS: &[StarterPreset] = &[
         mc_version: "1.21.11",
         loader: LoaderKind::NeoForge,
         loader_version: Some("21.11.14"),
-        graphics_backend: GraphicsBackend::Auto,
-        group: "Modpacks",
-    },
-    StarterPreset {
-        id: "vanilla-26-4",
-        name: "Vanilla 26.4",
-        mc_version: "26.4",
-        loader: LoaderKind::Vanilla,
-        loader_version: None,
-        graphics_backend: GraphicsBackend::OpenGl,
-        group: "Normal Versions",
-    },
-    StarterPreset {
-        id: "forge-1-20-1",
-        name: "Forge 1.20.1",
-        mc_version: "1.20.1",
-        loader: LoaderKind::Forge,
-        loader_version: Some("47.3.12"),
         graphics_backend: GraphicsBackend::Auto,
         group: "Modpacks",
     },
@@ -97,6 +145,22 @@ pub struct LauncherState {
     pub groups: Vec<InstanceGroupRecord>,
     pub instances: Vec<InstanceRecord>,
     pub stores: Vec<StoreConfigRecord>,
+    pub accounts: Vec<AccountRecord>,
+    pub java_installations: Vec<JavaInstallation>,
+    pub mojang_manifest: Option<VersionManifestV2>,
+    pub manifest_loading: bool,
+    pub manifest_error: Option<String>,
+    pub show_snapshots: bool,
+    pub create_selected_version: String,
+    pub create_selected_group: String,
+    pub device_code_prompt: Option<DeviceCodePrompt>,
+    pub auth_in_progress: bool,
+    pub auth_error: Option<String>,
+    pub installing_java_major: Option<u32>,
+    pub active_download: Option<ActiveDownloadState>,
+    pub recent_downloads: Vec<String>,
+    pub instance_runs: HashMap<String, InstanceRunState>,
+    pub viewing_logs_instance_id: Option<String>,
     pub active_tab: NavTab,
     pub nav_back: Vec<NavTab>,
     pub nav_forward: Vec<NavTab>,
@@ -108,7 +172,6 @@ pub struct LauncherState {
     pub active_store_id: Option<String>,
     pub active_content_type: ContentType,
     pub status_text: String,
-    pub sample_counter: usize,
     pub group_counter: usize,
 }
 
@@ -126,8 +189,14 @@ impl LauncherState {
         let groups = db.list_groups()?;
         let instances = db.list_instances()?;
         let stores = db.list_stores()?;
+        let accounts =
+            AccountManager::new(paths.accounts_file()).list_accounts().unwrap_or_default();
         let selected_instance_id = instances.first().map(|i| i.id.clone());
         let selected_store_id = stores.first().map(|s| s.id.clone());
+        let default_group = groups
+            .first()
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| DEFAULT_GROUP_NAME.to_string());
 
         Ok(Self {
             paths,
@@ -139,6 +208,22 @@ impl LauncherState {
             groups,
             instances,
             stores,
+            accounts,
+            java_installations: Vec::new(),
+            mojang_manifest: None,
+            manifest_loading: true,
+            manifest_error: None,
+            show_snapshots: false,
+            create_selected_version: "26.4.1".to_string(),
+            create_selected_group: default_group,
+            device_code_prompt: None,
+            auth_in_progress: false,
+            auth_error: None,
+            installing_java_major: None,
+            active_download: None,
+            recent_downloads: Vec::new(),
+            instance_runs: HashMap::new(),
+            viewing_logs_instance_id: None,
             active_tab: NavTab::Play,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
@@ -150,13 +235,23 @@ impl LauncherState {
             active_store_id: None,
             active_content_type: ContentType::Mod,
             status_text: "Ready".to_string(),
-            sample_counter: 0,
             group_counter: 0,
         })
     }
 
     pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
         self.locales.text(&self.config.locale, key)
+    }
+
+    pub fn active_account(&self) -> Option<&AccountRecord> {
+        self.accounts.iter().find(|a| a.active).or_else(|| self.accounts.first())
+    }
+
+    pub fn refresh_accounts(&mut self, mgr: &AccountManager) {
+        match mgr.list_accounts() {
+            Ok(list) => self.accounts = list,
+            Err(err) => self.status_text = format!("Account load failed: {err}"),
+        }
     }
 
     pub fn navigate(&mut self, next: NavTab) {
@@ -184,7 +279,9 @@ impl LauncherState {
     pub fn select_instance(&mut self, id: String) {
         if self.selected_instance_id.as_deref() != Some(id.as_str()) {
             self.selected_instance_id = Some(id);
-            self.sidebar_mode = SidebarMode::Actions;
+            if !matches!(self.sidebar_mode, SidebarMode::CreateInstance) {
+                self.sidebar_mode = SidebarMode::Actions;
+            }
         }
     }
 
@@ -243,6 +340,13 @@ impl LauncherState {
                 }
             }
             Err(err) => self.status_text = format!("Database error: {err}"),
+        }
+    }
+
+    pub fn push_recent_download(&mut self, summary: String) {
+        self.recent_downloads.insert(0, summary);
+        if self.recent_downloads.len() > 20 {
+            self.recent_downloads.truncate(20);
         }
     }
 
@@ -342,6 +446,67 @@ impl LauncherState {
     // Instances
     // -------------------------------------------------------------------------
 
+    pub fn create_vanilla_instance(&mut self, custom_name: &str, mc_version: &str, group: &str) {
+        let now = unix_now();
+        let id = uuid::Uuid::new_v4().to_string();
+        let suffix = &id[..4];
+        let trimmed_name = custom_name.trim();
+        let base_name = if trimmed_name.is_empty() {
+            format!("Minecraft {mc_version}")
+        } else {
+            trimmed_name.to_string()
+        };
+        let name = if self.instances.iter().any(|i| i.name == base_name) {
+            format!("{base_name} ({suffix})")
+        } else {
+            base_name
+        };
+
+        let slug_prefix: String = mc_version
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        let slug = format!("mc-{slug_prefix}-{suffix}");
+        let clean_group = if group.trim().is_empty() { DEFAULT_GROUP_NAME } else { group.trim() };
+        let next_order = self
+            .instances
+            .iter()
+            .filter(|i| i.group_name == clean_group)
+            .map(|i| i.sort_order + 1)
+            .max()
+            .unwrap_or(0);
+
+        let record = InstanceRecord {
+            id: id.clone(),
+            slug: slug.clone(),
+            name: name.clone(),
+            group_name: clean_group.to_string(),
+            sort_order: next_order,
+            mc_version: mc_version.to_string(),
+            loader: LoaderKind::Vanilla,
+            loader_version: None,
+            graphics_backend: self.config.default_graphics_backend,
+            icon_key: LoaderKind::Vanilla.default_icon_key().to_string(),
+            playtime_secs: 0,
+            last_played_at: None,
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+        };
+
+        let inst_dir = self.paths.instances_dir().join(&slug).join("minecraft");
+        let _ = fs::create_dir_all(&inst_dir);
+
+        if let Err(err) = self.db.upsert_instance(&record) {
+            self.status_text = format!("Could not create instance: {err}");
+            return;
+        }
+        self.selected_instance_id = Some(id);
+        self.sidebar_mode = SidebarMode::Actions;
+        self.refresh_instances();
+        self.status_text = format!("Created {name}");
+    }
+
     pub fn create_instance_from_preset(&mut self, preset: StarterPreset) {
         let now = unix_now();
         let id = uuid::Uuid::new_v4().to_string();
@@ -372,7 +537,7 @@ impl LauncherState {
             graphics_backend: preset.graphics_backend,
             icon_key: preset.loader.default_icon_key().to_string(),
             playtime_secs: 0,
-            last_played_at: Some(now),
+            last_played_at: None,
             created_at: now,
             updated_at: now,
             pinned: false,
@@ -389,12 +554,6 @@ impl LauncherState {
         self.sidebar_mode = SidebarMode::Actions;
         self.refresh_instances();
         self.status_text = format!("Created {name}");
-    }
-
-    pub fn create_quick_instance(&mut self) {
-        let preset = STARTER_PRESETS[self.sample_counter % STARTER_PRESETS.len()];
-        self.sample_counter += 1;
-        self.create_instance_from_preset(preset);
     }
 
     pub fn duplicate_instance(&mut self, id: &str) {
@@ -416,7 +575,7 @@ impl LauncherState {
             slug: format!("{}-{suffix}", orig.slug),
             name: format!("{} Copy", orig.name),
             sort_order: next_order,
-            last_played_at: Some(now),
+            last_played_at: None,
             created_at: now,
             updated_at: now,
             pinned: false,
@@ -433,23 +592,30 @@ impl LauncherState {
         self.status_text = format!("Duplicated {}", copy.name);
     }
 
-    pub fn cycle_instance_graphics(&mut self, id: &str) {
+    pub fn set_instance_graphics(&mut self, id: &str, backend: GraphicsBackend) {
         let Some(mut inst) = self.instances.iter().find(|i| i.id == id).cloned() else {
             return;
         };
-        inst.graphics_backend = match inst.graphics_backend {
-            GraphicsBackend::Auto => GraphicsBackend::Vulkan,
-            GraphicsBackend::Vulkan => GraphicsBackend::OpenGl,
-            GraphicsBackend::OpenGl => GraphicsBackend::Auto,
-        };
+        inst.graphics_backend = backend;
         inst.updated_at = unix_now();
-        let label = inst.graphics_backend.display_name();
         if let Err(err) = self.db.upsert_instance(&inst) {
             self.status_text = format!("Update failed: {err}");
             return;
         }
         self.refresh_instances();
-        self.status_text = format!("Graphics set to {label}");
+        self.status_text = format!("Graphics set to {}", backend.display_name());
+    }
+
+    pub fn cycle_instance_graphics(&mut self, id: &str) {
+        let Some(inst) = self.instances.iter().find(|i| i.id == id) else {
+            return;
+        };
+        let next = match inst.graphics_backend {
+            GraphicsBackend::Auto => GraphicsBackend::Vulkan,
+            GraphicsBackend::Vulkan => GraphicsBackend::OpenGl,
+            GraphicsBackend::OpenGl => GraphicsBackend::Auto,
+        };
+        self.set_instance_graphics(id, next);
     }
 
     pub fn open_instance_folder(&mut self, id: &str) {
@@ -458,23 +624,17 @@ impl LauncherState {
         };
         let folder = self.paths.instances_dir().join(&inst.slug);
         let _ = fs::create_dir_all(folder.join("minecraft"));
-        #[cfg(target_os = "windows")]
-        let res = Command::new("explorer").arg(&folder).spawn();
-        #[cfg(target_os = "macos")]
-        let res = Command::new("open").arg(&folder).spawn();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let res = Command::new("xdg-open").arg(&folder).spawn();
-
-        match res {
-            Ok(_) => self.status_text = format!("Opened {}", folder.display()),
-            Err(err) => self.status_text = format!("Could not open folder: {err}"),
-        }
+        open_system_target(&folder.to_string_lossy());
+        self.status_text = format!("Opened {}", folder.display());
     }
 
     pub fn delete_instance(&mut self, id: &str) {
         if let Err(err) = self.db.delete_instance(id) {
             self.status_text = format!("Could not delete instance: {err}");
             return;
+        }
+        if self.viewing_logs_instance_id.as_deref() == Some(id) {
+            self.viewing_logs_instance_id = None;
         }
         self.refresh_instances();
         self.status_text = "Instance removed".to_string();
@@ -564,6 +724,25 @@ impl LauncherState {
         self.status_text = format!("Default GPU: {}", backend.display_name());
     }
 
+    pub fn set_max_memory_mb(&mut self, max_mb: u32) {
+        self.config.default_max_memory_mb = max_mb;
+        self.config.default_min_memory_mb = self.config.default_min_memory_mb.min(max_mb);
+        self.save_config();
+        self.status_text = format!("Default max memory: {} GB", max_mb / 1024);
+    }
+
+    pub fn set_custom_msa_client_id(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        self.config.custom_msa_client_id =
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        self.save_config();
+        self.status_text = if self.config.custom_msa_client_id.is_some() {
+            "Saved custom Microsoft Client ID".to_string()
+        } else {
+            "Cleared custom Microsoft Client ID".to_string()
+        };
+    }
+
     pub fn toggle_hardlinks(&mut self) {
         self.config.use_hardlinks = !self.config.use_hardlinks;
         self.save_config();
@@ -573,4 +752,13 @@ impl LauncherState {
             "CAS hardlinks disabled".to_string()
         };
     }
+}
+
+pub fn open_system_target(target: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", target]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(target).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(target).spawn();
 }

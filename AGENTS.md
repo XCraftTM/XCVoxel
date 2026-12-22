@@ -28,8 +28,13 @@ XCVoxel is a public, open-source (`GPL-3.0-only`) Minecraft: Java Edition launch
 | Path | Responsibility |
 | :--- | :--- |
 | `crates/xcvoxel-core` | Shared domain models, `McVersion` parser/comparator (legacy + 26.x), paths & Portable Mode, config schema, `.toml` theme & locale loaders |
-| `crates/xcvoxel-db` | SQLite persistence (WAL mode, migrations, instances, stores, metadata cache, playtime) |
-| `crates/xcvoxel-ui` | Native GPUI (`gpui-kit`) desktop shell, XC Midnight Aqua theme bridge, views |
+| `crates/xcvoxel-db` | SQLite persistence (WAL mode, migrations, instances, groups, stores, metadata cache, playtime) |
+| `crates/xcvoxel-net` | Concurrent HTTP/2 downloader, per-host rate limiting, checksums, SQLite ETag cache, CAS blob store |
+| `crates/xcvoxel-meta` | Mojang Piston Meta v2 models, OS/arch/feature rule evaluator, offline-capable resolver |
+| `crates/xcvoxel-java` | Cross-platform JVM discovery and Mojang/Adoptium auto-provisioning (Java 8–25) |
+| `crates/xcvoxel-auth` | Microsoft OAuth2 Device Code/XBL/XSTS/MC auth, Offline UUID provider, OS Keyring vault |
+| `crates/xcvoxel-launch` | Instance preparation, safe natives extraction, JVM presets, 26.x GPU toggle, process runner & crash hints |
+| `crates/xcvoxel-ui` | Native GPUI (`gpui-kit`) desktop shell, XC Midnight Aqua theme bridge, views, async runtime bridge |
 | `themes/` | Bundled `.toml` themes (`midnight-aqua`, `abyss-oled`, `graphite-aqua`) |
 | `locales/` | Bundled translations (`en.toml`, `de.toml`) |
 | `docs/PLAN.md` | Master architecture & phased implementation roadmap |

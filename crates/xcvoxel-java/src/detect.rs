@@ -1,0 +1,395 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use xcvoxel_core::LauncherPaths;
+
+/// Metadata for a discovered or launcher-managed JVM executable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaInstallation {
+    pub path: PathBuf,
+    pub version_string: String,
+    pub major: u32,
+    pub vendor: String,
+    pub arch: String,
+    pub managed: bool,
+}
+
+impl JavaInstallation {
+    pub fn is_64_bit(&self) -> bool {
+        let lower = self.arch.to_ascii_lowercase();
+        lower.contains("64") || lower.contains("aarch64") || lower.contains("amd64")
+    }
+}
+
+/// Platform executable filename (`java.exe` on Windows, `java` elsewhere).
+pub fn java_binary_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "java.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "java"
+    }
+}
+
+/// Scan launcher-managed runtimes, `JAVA_HOME`, `PATH`, and OS standard JVM directories.
+pub fn detect_installations(paths: &LauncherPaths) -> Vec<JavaInstallation> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+
+    // 1. Launcher-managed runtimes first (`<data_dir>/runtimes/`).
+    collect_java_bins_under(&paths.runtimes_dir(), 4, true, &mut candidates);
+
+    // 2. JAVA_HOME
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        let home = PathBuf::from(java_home);
+        candidates.push((home.join("bin").join(java_binary_name()), false));
+    }
+
+    // 3. PATH entries
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let bin = dir.join(java_binary_name());
+            if bin.is_file() {
+                candidates.push((bin, false));
+            }
+        }
+    }
+
+    // 4. Platform-specific well-known JVM directories
+    for root in platform_jvm_roots() {
+        collect_java_bins_under(&root, 4, false, &mut candidates);
+    }
+
+    let mut seen_canonical = HashSet::new();
+    let mut found = Vec::new();
+
+    for (candidate, managed) in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        let canonical = normalize_display_path(fs::canonicalize(&candidate).unwrap_or(candidate));
+        if !seen_canonical.insert(canonical.clone()) {
+            continue;
+        }
+        if let Some(info) = probe_java_executable(&canonical, managed) {
+            found.push(info);
+        }
+    }
+
+    found.sort_by(|a, b| {
+        b.major
+            .cmp(&a.major)
+            .then_with(|| b.managed.cmp(&a.managed))
+            .then_with(|| b.is_64_bit().cmp(&a.is_64_bit()))
+            .then_with(|| b.version_string.cmp(&a.version_string))
+    });
+    found
+}
+
+/// Select an exact major-version JVM match (preferred for Minecraft compatibility).
+pub fn select_exact_runtime(
+    installations: &[JavaInstallation],
+    required_major: u32,
+) -> Option<&JavaInstallation> {
+    installations
+        .iter()
+        .filter(|j| j.major == required_major)
+        .max_by_key(|j| (j.is_64_bit(), j.managed, j.version_string.clone()))
+}
+
+/// Select the best available JVM: exact major match first, otherwise closest higher major
+/// (for modern Java >= 17 only; Java 8 stays exact-only to avoid legacy breakage).
+pub fn select_best_runtime(
+    installations: &[JavaInstallation],
+    required_major: u32,
+) -> Option<&JavaInstallation> {
+    if let Some(exact) = select_exact_runtime(installations, required_major) {
+        return Some(exact);
+    }
+    if required_major <= 8 {
+        return None;
+    }
+    installations
+        .iter()
+        .filter(|j| j.major >= required_major)
+        .min_by_key(|j| (j.major, !j.is_64_bit(), !j.managed))
+}
+
+/// Inspect a `java` binary, preferring the fast `<home>/release` file before falling back
+/// to executing `java -version`.
+pub fn probe_java_executable(java_bin: &Path, managed: bool) -> Option<JavaInstallation> {
+    if let Some(home) = java_bin.parent().and_then(Path::parent) {
+        let release_file = home.join("release");
+        if let Ok(contents) = fs::read_to_string(&release_file)
+            && let Some(parsed) = parse_release_file(&contents, java_bin, managed)
+        {
+            return Some(parsed);
+        }
+    }
+
+    let output = Command::new(java_bin).arg("-version").output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    parse_java_version_output(&combined, java_bin, managed)
+}
+
+/// Parse `<java_home>/release` key-value metadata without spawning a JVM process.
+pub fn parse_release_file(
+    contents: &str,
+    java_bin: &Path,
+    managed: bool,
+) -> Option<JavaInstallation> {
+    let mut version_string = None;
+    let mut vendor = None;
+    let mut arch = None;
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let clean_val = val.trim().trim_matches('"').to_string();
+        match key.trim() {
+            "JAVA_VERSION" => version_string = Some(clean_val),
+            "IMPLEMENTOR" => vendor = Some(clean_val),
+            "OS_ARCH" => arch = Some(clean_val),
+            _ => {}
+        }
+    }
+
+    let version_string = version_string?;
+    let major = parse_java_major(&version_string)?;
+    Some(JavaInstallation {
+        path: java_bin.to_path_buf(),
+        version_string,
+        major,
+        vendor: vendor.unwrap_or_else(|| "OpenJDK".to_string()),
+        arch: arch.unwrap_or_else(|| std::env::consts::ARCH.to_string()),
+        managed,
+    })
+}
+
+/// Parse `java -version` output (handles Oracle/OpenJDK/Adoptium/Zulu formats for Java 8..25+).
+pub fn parse_java_version_output(
+    output: &str,
+    java_bin: &Path,
+    managed: bool,
+) -> Option<JavaInstallation> {
+    let mut version_string = None;
+    for line in output.lines() {
+        if let Some(start) = line.find('"')
+            && let Some(end) = line[start + 1..].find('"')
+        {
+            let candidate = &line[start + 1..start + 1 + end];
+            if parse_java_major(candidate).is_some() {
+                version_string = Some(candidate.to_string());
+                break;
+            }
+        }
+    }
+
+    let version_string = version_string?;
+    let major = parse_java_major(&version_string)?;
+    let lower = output.to_ascii_lowercase();
+    let arch = if lower.contains("aarch64") || lower.contains("arm64") {
+        "aarch64"
+    } else if lower.contains("64-bit") || lower.contains("x86_64") || lower.contains("amd64") {
+        "amd64"
+    } else {
+        "x86"
+    };
+    let vendor = if lower.contains("temurin") || lower.contains("adoptium") {
+        "Eclipse Adoptium"
+    } else if lower.contains("microsoft") {
+        "Microsoft"
+    } else if lower.contains("zulu") {
+        "Azul Zulu"
+    } else if lower.contains("corretto") {
+        "Amazon Corretto"
+    } else {
+        "OpenJDK"
+    };
+
+    Some(JavaInstallation {
+        path: java_bin.to_path_buf(),
+        version_string,
+        major,
+        vendor: vendor.to_string(),
+        arch: arch.to_string(),
+        managed,
+    })
+}
+
+/// Extract major Java version from strings like `"1.8.0_412"`, `"17.0.12"`, `"21.0.4"`, `"25.0.1"`.
+pub fn parse_java_major(version: &str) -> Option<u32> {
+    let clean = version.trim().split(['-', '+', '_']).next()?;
+    let mut parts = clean.split('.');
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 { parts.next()?.parse().ok() } else { Some(first) }
+}
+
+fn normalize_display_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn collect_java_bins_under(
+    dir: &Path,
+    max_depth: usize,
+    managed: bool,
+    out: &mut Vec<(PathBuf, bool)>,
+) {
+    if !dir.is_dir() {
+        return;
+    }
+    let bin = dir.join("bin").join(java_binary_name());
+    if bin.is_file() {
+        out.push((bin, managed));
+        return;
+    }
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_java_bins_under(&path, max_depth - 1, managed, out);
+        }
+    }
+}
+
+fn platform_jvm_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for base in [
+            r"C:\Program Files\Java",
+            r"C:\Program Files\Eclipse Adoptium",
+            r"C:\Program Files\Microsoft",
+            r"C:\Program Files\Zulu",
+            r"C:\Program Files\BellSoft",
+            r"C:\Program Files\Amazon Corretto",
+            r"C:\Program Files\Semeru",
+            r"C:\Program Files (x86)\Java",
+        ] {
+            roots.push(PathBuf::from(base));
+        }
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let local = PathBuf::from(&local_app_data);
+            roots.push(local.join("Programs").join("Eclipse Adoptium"));
+            roots.push(
+                local
+                    .join("Packages")
+                    .join("Microsoft.4297127D64EC6_8wekyb3d8bbwe")
+                    .join("LocalCache")
+                    .join("Local")
+                    .join("runtime"),
+            );
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            let home = PathBuf::from(user_profile);
+            roots.push(home.join("scoop").join("apps"));
+            roots.push(home.join(".jdks"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(PathBuf::from(&home).join("Library/Java/JavaVirtualMachines"));
+            roots.push(PathBuf::from(home).join(".sdkman/candidates/java"));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        roots.push(PathBuf::from("/usr/lib/jvm"));
+        roots.push(PathBuf::from("/usr/local/lib/jvm"));
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(PathBuf::from(&home).join(".sdkman/candidates/java"));
+            roots.push(PathBuf::from(home).join(".jdks"));
+        }
+    }
+
+    roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_java_major_versions() {
+        assert_eq!(parse_java_major("1.8.0_412"), Some(8));
+        assert_eq!(parse_java_major("17.0.12"), Some(17));
+        assert_eq!(parse_java_major("21.0.5+11-LTS"), Some(21));
+        assert_eq!(parse_java_major("25.0.1"), Some(25));
+    }
+
+    #[test]
+    fn parses_release_file_and_stderr_output() {
+        let release = r#"
+IMPLEMENTOR="Oracle Corporation"
+JAVA_VERSION="25.0.1"
+OS_ARCH="amd64"
+"#;
+        let info = parse_release_file(release, Path::new("/jdk-25/bin/java"), false).unwrap();
+        assert_eq!(info.major, 25);
+        assert_eq!(info.vendor, "Oracle Corporation");
+        assert!(info.is_64_bit());
+
+        let stderr = r#"openjdk version "1.8.0_412"
+OpenJDK Runtime Environment (Temurin)(build 1.8.0_412-b08)
+OpenJDK 64-Bit Server VM (build 25.412-b08, mixed mode)"#;
+        let legacy = parse_java_version_output(stderr, Path::new("/jdk8/bin/java"), false).unwrap();
+        assert_eq!(legacy.major, 8);
+        assert_eq!(legacy.vendor, "Eclipse Adoptium");
+        assert!(legacy.is_64_bit());
+    }
+
+    #[test]
+    fn selects_exact_major_first() {
+        let list = vec![
+            JavaInstallation {
+                path: PathBuf::from("/java25/bin/java"),
+                version_string: "25.0.1".into(),
+                major: 25,
+                vendor: "OpenJDK".into(),
+                arch: "amd64".into(),
+                managed: false,
+            },
+            JavaInstallation {
+                path: PathBuf::from("/java21/bin/java"),
+                version_string: "21.0.5".into(),
+                major: 21,
+                vendor: "Microsoft".into(),
+                arch: "amd64".into(),
+                managed: true,
+            },
+        ];
+
+        assert_eq!(select_exact_runtime(&list, 25).unwrap().major, 25);
+        assert_eq!(select_exact_runtime(&list, 21).unwrap().major, 21);
+        assert!(select_exact_runtime(&list, 17).is_none());
+        assert_eq!(select_best_runtime(&list, 17).unwrap().major, 21);
+        assert!(select_best_runtime(&list, 8).is_none());
+    }
+}

@@ -15,6 +15,6 @@ pub use model::{
     BUNDLED_INSTANCE_ICONS, ContentType, DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord,
     InstanceRecord, LoaderKind, StoreConfigRecord, StoreKind, StoreTrustTier,
 };
-pub use paths::{LauncherPaths, write_file_atomic};
+pub use paths::{LauncherPaths, safe_join, write_file_atomic};
 pub use theme::{RgbaColor, ThemeColors, ThemeManifest, ThemeRegistry, ThemeShape};
 pub use version::McVersion;

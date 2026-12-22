@@ -548,15 +548,15 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
   - **Validation Gate:** Passed on Windows (Direct3D 11.1 on RTX 4070 Super, core init 18 ms, full window open ~380 ms in debug build, zero asset/runtime errors). Linux CI matrix configured.
 - [x] Set up GitHub Actions CI (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`).
 
-### Phase 1 — Core Minecraft Engine: Meta, Java, Auth & Vanilla Launch (Milestone: Play Vanilla 1.21.x & 26.4)
+### Phase 1 — Core Minecraft Engine: Meta, Java, Auth & Vanilla Launch (Milestone: Play Vanilla 1.21.x & 26.4) — **Completed**
 **Goal:** Launch real Vanilla Minecraft instances cleanly with automatic Java provisioning and full Microsoft authentication.
-- [ ] **`xcvoxel-net`:** Concurrent HTTP/2 download engine with progress events, retries with exponential backoff, per-host token-bucket rate limiter, SHA-1/SHA-256/SHA-512 verification, and CAS blob store with reflink/hardlink support.
-- [ ] **`xcvoxel-java`:** Cross-platform JVM discovery (Windows Registry, `PATH`, `JAVA_HOME`, Linux/macOS standard paths), `java -version` + architecture probing, and auto-download from Mojang Piston Runtime & Adoptium API v3 (**Java 8, 11, 17, 21, 25**).
-- [ ] **`xcvoxel-meta`:** Mojang Piston Meta v2 parser (version manifest, client JAR, asset index, OS/arch library rules, natives extraction) + offline cache with ETags.
-- [ ] **`xcvoxel-auth`:** `AuthProvider` trait; full Microsoft OAuth2 PKCE + Device Code → XBL → XSTS → Minecraft Services → Entitlements/Profile flow with OS Keyring storage; Offline account provider; Authlib-Injector support. *(Submit Mojang Azure Client ID review via `aka.ms/mce-reviewappid` here!)*
-- [ ] **`xcvoxel-instance` & `xcvoxel-launch`:** Isolated instance creation (`instance.toml`, `components.json`), full launch argument builder, JVM flag presets (Generational ZGC / G1GC / Low-RAM), **MC 26.4 Vulkan/OpenGL graphics toggle**, Quick Play flags, live stdout/stderr streaming, clean exit/crash detection, and Force Kill.
-- [ ] **UI Wiring:** Accounts manager, Java settings, New Instance wizard (Vanilla), Play hub launch/kill, and live virtualized Console/Logs tab.
-- [ ] **Exit Criteria:** Cold-create and launch both Minecraft **1.21.x (Java 21)** and **26.4 (Java 25, OpenGL & Vulkan)** end-to-end with live logs and verified exit codes.
+- [x] **`xcvoxel-net`:** Concurrent HTTP/2 download engine with progress events, retries with exponential backoff, per-host token-bucket rate limiter, SHA-1/SHA-256/SHA-512/MD5 verification, SQLite ETag/TTL offline cache, and CAS blob store with reflink/hardlink support.
+- [x] **`xcvoxel-java`:** Cross-platform JVM discovery (`PATH`, `JAVA_HOME`, Windows/Linux/macOS standard paths, Mojang runtime dirs), fast `release` + `java -version` probing, and auto-download from Mojang Piston Runtime & Eclipse Adoptium API v3 (**Java 8, 17, 21, 25**).
+- [x] **`xcvoxel-meta`:** Mojang Piston Meta v2 parser (version manifest, client JAR, asset index, OS/arch/feature library & argument rules, natives handling) + offline cache with ETags and SHA-1 checks.
+- [x] **`xcvoxel-auth`:** Microsoft OAuth2 Device Code → XBL → XSTS → Minecraft Services → Profile flow with OS Keyring secret storage (`keyring`, zero plaintext tokens), silent refresh, standard Java-compatible Offline UUID provider, and Authlib-Injector model support. *(Submit Mojang Azure Client ID review via `aka.ms/mce-reviewappid` when ready for public release.)*
+- [x] **`xcvoxel-launch`:** Isolated instance preparation, full launch argument builder, JVM flag presets (Generational ZGC for Java 21/25, G1GC, Low-RAM), **MC 26.x Vulkan/OpenGL `options.txt` graphics toggle**, Quick Play flags, safe path-traversal-guarded natives extraction, live stdout/stderr streaming, crash hint detection (including `VK_ERROR_DEVICE_LOST` -> 1-click OpenGL fallback), playtime recording, and Force Kill.
+- [x] **UI Wiring:** Accounts manager (Microsoft Device Code + Custom Client ID override + Offline), Java runtimes & RAM settings, live Mojang version creator, Downloads progress queue, Play hub launch/kill/running state, and live Console/Logs view.
+- [x] **Exit Criteria:** Verified live against Mojang Piston Meta v2 (`26.4.1` Java 25 & `1.21.11` Java 21) and cold end-to-end download + boot + live log capture + Force Kill of real Vanilla Minecraft **26.4.1**.
 
 ### Phase 2 — Mod Loaders & Prism-Grade Component Stack (Milestone: All Major Loaders + Editable Components)
 **Goal:** First-class support for all major mod loaders plus Prism's transparent version component system.

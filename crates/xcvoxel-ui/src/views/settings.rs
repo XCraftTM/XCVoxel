@@ -1,11 +1,13 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, FontWeight, SharedString, div, px};
+use gpui_kit::{ClipboardItem, Context, FontWeight, SharedString, div, px};
+use xcvoxel_auth::AccountKind;
 use xcvoxel_core::{GraphicsBackend, UiDensity};
 
 use crate::shell::XcVoxelShell;
-use crate::state::SettingsSection;
+use crate::state::{SettingsSection, open_system_target};
 use crate::theme_bridge::parse_hsla;
 
 /// Native desktop preferences window: left category tree + right detail pane.
@@ -125,7 +127,7 @@ pub fn render_settings(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> 
                                 render_storage_section(shell, mono, cx).into_any_element()
                             }
                             SettingsSection::Accounts => {
-                                render_accounts_section(shell, mono).into_any_element()
+                                render_accounts_section(shell, mono, cx).into_any_element()
                             }
                         }),
                 ),
@@ -144,7 +146,6 @@ fn render_appearance_section(
         .flex()
         .flex_col()
         .gap(px(16.0))
-        // Theme cards
         .child(
             div()
                 .flex()
@@ -256,7 +257,6 @@ fn render_appearance_section(
                     },
                 ))),
         )
-        // Preferences rows box
         .child(
             div()
                 .rounded(px(6.0))
@@ -344,54 +344,283 @@ fn render_minecraft_section(
     cx: &mut Context<XcVoxelShell>,
 ) -> impl IntoElement {
     let p = shell.state.palette;
+    let ram_options =
+        [(2048_u32, "2 GB"), (4096, "4 GB"), (6144, "6 GB"), (8192, "8 GB"), (12288, "12 GB")];
+    let installs = shell.state.java_installations.clone();
+    let installing = shell.state.installing_java_major;
+
     div()
-        .rounded(px(6.0))
-        .bg(p.bg_surface)
-        .border_1()
-        .border_color(p.border_subtle)
         .flex()
         .flex_col()
-        .child(pref_row(
-            "Minecraft 26.x graphics backend",
-            "Override default Vulkan or force legacy OpenGL fallback per instance",
-            false,
-            p,
-            div().flex().gap(px(4.0)).children(
-                [GraphicsBackend::Auto, GraphicsBackend::Vulkan, GraphicsBackend::OpenGl]
-                    .into_iter()
-                    .map(|backend| {
-                        let active = shell.state.config.default_graphics_backend == backend;
-                        div()
-                            .id(SharedString::from(format!("gfx-{}", backend.as_str())))
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .bg(if active { p.bg_elevated } else { p.bg_base })
-                            .border_1()
-                            .border_color(if active { p.accent_aqua } else { p.border_subtle })
-                            .text_size(px(12.0))
-                            .text_color(if active { p.accent_aqua } else { p.text_secondary })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.set_graphics_backend(backend);
-                                cx.notify();
-                            }))
-                            .child(backend.display_name())
-                    }),
-            ),
-        ))
-        .child(pref_row(
-            "Default memory allocation",
-            "Applied to new Minecraft 26.x instances",
-            true,
-            p,
-            div().font_family(mono).text_size(px(12.0)).text_color(p.text_primary).child(format!(
-                "{} MB – {} MB",
-                shell.state.config.default_min_memory_mb, shell.state.config.default_max_memory_mb
-            )),
-        ))
+        .gap(px(16.0))
+        .child(
+            div()
+                .rounded(px(6.0))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .child(pref_row(
+                    "Minecraft 26.x graphics backend",
+                    "Override default Vulkan or force legacy OpenGL fallback per instance",
+                    false,
+                    p,
+                    div().flex().gap(px(4.0)).children(
+                        [GraphicsBackend::Auto, GraphicsBackend::Vulkan, GraphicsBackend::OpenGl]
+                            .into_iter()
+                            .map(|backend| {
+                                let active = shell.state.config.default_graphics_backend == backend;
+                                div()
+                                    .id(SharedString::from(format!("gfx-{}", backend.as_str())))
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .bg(if active { p.bg_elevated } else { p.bg_base })
+                                    .border_1()
+                                    .border_color(if active {
+                                        p.accent_aqua
+                                    } else {
+                                        p.border_subtle
+                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(if active {
+                                        p.accent_aqua
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.set_graphics_backend(backend);
+                                        cx.notify();
+                                    }))
+                                    .child(backend.display_name())
+                            }),
+                    ),
+                ))
+                .child(pref_row(
+                    "Default maximum JVM memory",
+                    "Heap ceiling allocated with Generational ZGC (Java 21/25)",
+                    true,
+                    p,
+                    div().flex().gap(px(4.0)).children(ram_options.into_iter().map(
+                        |(mb, label)| {
+                            let active = shell.state.config.default_max_memory_mb == mb;
+                            div()
+                                .id(SharedString::from(format!("ram-{mb}")))
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .bg(if active { p.bg_elevated } else { p.bg_base })
+                                .border_1()
+                                .border_color(if active { p.accent_aqua } else { p.border_subtle })
+                                .font_family(mono.clone())
+                                .text_size(px(11.5))
+                                .text_color(if active { p.accent_aqua } else { p.text_secondary })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.set_max_memory_mb(mb);
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        },
+                    )),
+                )),
+        )
+        // Java Runtimes discovery & auto-provisioning
+        .child(
+            div()
+                .rounded(px(6.0))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child("Java Runtimes"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child("Auto-detected local JVMs and one-click Mojang/Adoptium provisioning"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("java-rescan")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .hover(move |s| s.border_color(p.border_strong))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.runtime.scan_java_installations();
+                                    this.state.status_text = "Rescanning local Java runtimes...".into();
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::RefreshCw).size(px(12.0)))
+                                .child("Rescan"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children([25_u32, 21, 17, 8].into_iter().map(|major| {
+                            let busy = installing == Some(major);
+                            let has_major = installs.iter().any(|j| j.major == major);
+                            div()
+                                .id(SharedString::from(format!("install-java-{major}")))
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_base)
+                                .border_1()
+                                .border_color(if busy { p.accent_aqua } else { p.border_subtle })
+                                .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_strong))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .text_color(if busy { p.accent_aqua } else { p.text_secondary })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.state.installing_java_major.is_none() {
+                                        this.state.installing_java_major = Some(major);
+                                        this.runtime.install_java_runtime(
+                                            major,
+                                            usize::from(
+                                                this.state.config.max_concurrent_downloads.max(1),
+                                            ),
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(Icon::new(if has_major { IconName::Check } else { IconName::Download }).size(px(12.0)).text_color(if has_major { p.status_play } else { p.accent_aqua }))
+                                .child(if busy {
+                                    format!("Installing Java {major}...")
+                                } else if has_major {
+                                    format!("Java {major} Ready")
+                                } else {
+                                    format!("Install Java {major}")
+                                })
+                        })),
+                )
+                .child(if installs.is_empty() {
+                    div()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child("No local Java installations detected yet — missing runtimes auto-download on launch.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(installs.into_iter().enumerate().map(|(idx, java)| {
+                            div()
+                                .id(SharedString::from(format!("java-row-{idx}")))
+                                .px(px(14.0))
+                                .py(px(9.0))
+                                .border_t_1()
+                                .border_color(p.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.bg_elevated)
+                                                .font_family(mono.clone())
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.accent_aqua)
+                                                .child(format!("Java {}", java.major)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(p.text_primary)
+                                                        .child(format!(
+                                                            "{} · {} ({})",
+                                                            java.version_string,
+                                                            java.vendor,
+                                                            java.arch
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(px(10.5))
+                                                        .text_color(p.text_muted)
+                                                        .child(java.path.display().to_string()),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(if java.managed {
+                                            p.status_play
+                                        } else {
+                                            p.text_muted
+                                        })
+                                        .child(if java.managed { "Managed" } else { "System" }),
+                                )
+                        }))
+                        .into_any_element()
+                }),
+        )
 }
 
 fn render_storage_section(
@@ -420,7 +649,7 @@ fn render_storage_section(
         ))
         .child(pref_row(
             "CAS hardlink deduplication",
-            "Hardlink identical JARs and packs across instances instead of copying",
+            "Hardlink identical JARs and assets across instances instead of copying",
             true,
             p,
             div()
@@ -461,35 +690,405 @@ fn render_storage_section(
         ))
 }
 
-fn render_accounts_section(shell: &XcVoxelShell, mono: SharedString) -> impl IntoElement {
+fn render_accounts_section(
+    shell: &XcVoxelShell,
+    mono: SharedString,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement {
     let p = shell.state.palette;
+    let accounts = shell.state.accounts.clone();
+
     div()
-        .rounded(px(6.0))
-        .bg(p.bg_surface)
-        .border_1()
-        .border_color(p.border_subtle)
         .flex()
         .flex_col()
-        .child(pref_row(
-            "Microsoft account",
-            "OAuth2 PKCE + Xbox Live + Minecraft Services via OS Keyring",
-            false,
-            p,
+        .gap(px(16.0))
+        // Inline auth error if any
+        .when_some(shell.state.auth_error.clone(), |el, err| {
+            el.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(p.bg_elevated)
+                    .border_1()
+                    .border_color(p.status_danger)
+                    .text_size(px(12.0))
+                    .text_color(p.status_danger)
+                    .child(err),
+            )
+        })
+        // Saved accounts list
+        .child(
             div()
-                .font_family(mono.clone())
-                .text_size(px(12.0))
-                .text_color(p.text_muted)
-                .child("Not signed in"),
-        ))
-        .child(pref_row(
-            "Custom MSA Client ID override",
-            "Optional developer / self-build Azure application ID",
-            true,
-            p,
-            div().font_family(mono).text_size(px(12.0)).text_color(p.text_muted).child(
-                shell.state.config.custom_msa_client_id.clone().unwrap_or_else(|| "Unset".into()),
-            ),
-        ))
+                .rounded(px(6.0))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child("Saved Accounts"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child("Tokens stored securely in OS Keyring"),
+                        ),
+                )
+                .child(if accounts.is_empty() {
+                    div()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child("No accounts added yet. Sign in with Microsoft or add an offline profile below.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(accounts.into_iter().map(|acc| {
+                            let id_use = acc.id.clone();
+                            let id_del = acc.id.clone();
+                            let kind_label = match acc.kind {
+                                AccountKind::Microsoft => "Microsoft",
+                                AccountKind::Offline => "Offline",
+                                AccountKind::AuthlibInjector { .. } => "Authlib",
+                            };
+                            div()
+                                .id(SharedString::from(format!("acc-row-{}", acc.id)))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .border_t_1()
+                                .border_color(p.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .size(px(7.0))
+                                                .rounded_full()
+                                                .bg(if acc.active {
+                                                    p.status_play
+                                                } else {
+                                                    p.border_strong
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_primary)
+                                                .child(acc.username),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.bg_elevated)
+                                                .text_size(px(10.5))
+                                                .text_color(p.text_secondary)
+                                                .child(kind_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when(!acc.active, |btns| {
+                                            btns.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "acc-use-{}",
+                                                        id_use
+                                                    )))
+                                                    .h(px(24.0))
+                                                    .px(px(8.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(p.bg_elevated)
+                                                    .border_1()
+                                                    .border_color(p.border_subtle)
+                                                    .hover(move |s| {
+                                                        s.border_color(p.accent_aqua)
+                                                            .text_color(p.accent_aqua)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_primary)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this
+                                                            .runtime
+                                                            .account_manager()
+                                                            .set_active_account(&id_use);
+                                                        this.state.refresh_accounts(
+                                                            this.runtime.account_manager(),
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Use"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "acc-del-{}",
+                                                    id_del
+                                                )))
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(4.0))
+                                                .hover(move |s| {
+                                                    s.bg(p.bg_elevated)
+                                                        .text_color(p.status_danger)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_muted)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = this
+                                                        .runtime
+                                                        .account_manager()
+                                                        .remove_account(&id_del);
+                                                    this.state.refresh_accounts(
+                                                        this.runtime.account_manager(),
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Remove"),
+                                        ),
+                                )
+                        }))
+                        .into_any_element()
+                }),
+        )
+        // Microsoft OAuth2 Device Code sign-in
+        .child(
+            div()
+                .rounded(px(6.0))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .child(pref_row(
+                    "Microsoft account",
+                    "OAuth2 Device Code -> Xbox Live -> Minecraft Services",
+                    false,
+                    p,
+                    div()
+                        .id("btn-msa-signin")
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(px(5.0))
+                        .bg(p.accent_aqua)
+                        .hover(move |s| s.bg(p.accent_aqua_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_on_accent)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.state.auth_in_progress {
+                                this.start_microsoft_login(cx);
+                            }
+                        }))
+                        .child(if shell.state.auth_in_progress {
+                            "Waiting for browser..."
+                        } else {
+                            "Sign in with Microsoft"
+                        }),
+                ))
+                .when_some(shell.state.device_code_prompt.clone(), |el, prompt| {
+                    let code_copy = prompt.user_code.clone();
+                    let url_open = prompt.verification_uri.clone();
+                    el.child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .bg(p.bg_elevated)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_secondary)
+                                            .child(format!(
+                                                "Open {} and enter code:",
+                                                prompt.verification_uri
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(18.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.accent_aqua)
+                                            .child(prompt.user_code),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("btn-copy-device-code")
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(5.0))
+                                            .bg(p.bg_surface)
+                                            .border_1()
+                                            .border_color(p.border_default)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.0))
+                                            .text_color(p.text_primary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code_copy.clone(),
+                                                ));
+                                                this.state.status_text =
+                                                    "Copied Microsoft device code".into();
+                                                cx.notify();
+                                            }))
+                                            .child("Copy Code"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-device-url")
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(5.0))
+                                            .bg(p.accent_aqua)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_on_accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                open_system_target(&url_open);
+                                            }))
+                                            .child("Open Browser"),
+                                    ),
+                            ),
+                    )
+                })
+                .child(pref_row(
+                    "Custom MSA Client ID override",
+                    "Optional developer / self-build Azure application ID",
+                    true,
+                    p,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(240.0)).child(Input::new(&shell.msa_client_id_input).h(px(28.0))))
+                        .child(
+                            div()
+                                .id("btn-save-client-id")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .hover(move |s| s.border_color(p.accent_aqua))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_custom_msa_client_id_from_input(cx);
+                                }))
+                                .child("Save"),
+                        ),
+                )),
+        )
+        // Offline account quick add
+        .child(
+            div()
+                .rounded(px(6.0))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(pref_row(
+                    "Add offline account",
+                    "Play singleplayer and LAN worlds without Microsoft sign-in",
+                    false,
+                    p,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .child(Input::new(&shell.offline_username_input).h(px(28.0))),
+                        )
+                        .child(
+                            div()
+                                .id("btn-add-offline")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_default)
+                                .hover(move |s| {
+                                    s.border_color(p.accent_aqua).text_color(p.accent_aqua)
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_offline_account_from_input(window, cx);
+                                }))
+                                .child("Add Offline"),
+                        ),
+                )),
+        )
 }
 
 fn pref_row(

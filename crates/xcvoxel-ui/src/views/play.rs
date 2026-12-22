@@ -1,10 +1,12 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{ClipboardItem, Context, FontWeight, SharedString, Window, div, px, relative};
 use xcvoxel_core::{
     BUNDLED_INSTANCE_ICONS, GraphicsBackend, InstanceGroupRecord, InstanceRecord, LoaderKind,
 };
+use xcvoxel_launch::LogStream;
 
 use crate::assets::render_instance_icon;
 use crate::shell::XcVoxelShell;
@@ -79,13 +81,17 @@ impl Render for DraggedGroup {
 }
 
 // -----------------------------------------------------------------------------
-// Main Library View (Drag & Drop Categories + Profiles + Mandatory Real Icons)
+// Main Library View (Drag & Drop Categories + Profiles + Live Launch & Console)
 // -----------------------------------------------------------------------------
 
 /// Calm, spacious Library workspace combining Modrinth polish with Prism Launcher's clarity.
 pub fn render_play(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
     let p = shell.state.palette;
     let mono = cx.theme().mono_font_family.clone();
+
+    if let Some(log_inst_id) = shell.state.viewing_logs_instance_id.clone() {
+        return render_instance_logs(shell, &log_inst_id, mono, cx).into_any_element();
+    }
 
     div()
         .flex()
@@ -122,6 +128,13 @@ pub fn render_play(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl
                                         .h(px(26.0))
                                         .px(px(9.0))
                                         .rounded(px(5.0))
+                                        .bg(if shell.state.sidebar_mode
+                                            == SidebarMode::CreateInstance
+                                        {
+                                            p.bg_elevated
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
                                         .hover(move |s| {
                                             s.bg(p.bg_elevated).text_color(p.text_primary)
                                         })
@@ -133,7 +146,11 @@ pub fn render_play(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl
                                         .text_color(p.text_primary)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.create_quick_instance();
+                                            this.state.sidebar_mode = SidebarMode::CreateInstance;
+                                            if this.state.mojang_manifest.is_none() {
+                                                this.state.manifest_loading = true;
+                                                this.runtime.fetch_mojang_manifest();
+                                            }
                                             cx.notify();
                                         }))
                                         .child(
@@ -293,7 +310,6 @@ pub fn render_play(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl
                                 .children(groups.into_iter().map(|group| {
                                     render_category_section(shell, group, mono.clone(), cx)
                                 }))
-                                // Bottom drop zone to drag any category to the very bottom
                                 .child(
                                     div()
                                         .id("group-drop-end")
@@ -314,8 +330,285 @@ pub fn render_play(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl
                         }),
                 ),
         )
-        // Slim 208px Prism-style right action sidebar + inline Icon / Group picker
-        .child(render_right_sidebar(shell, cx))
+        // Slim right action sidebar (actions, icon picker, group picker, or version creator)
+        .child(render_right_sidebar(shell, mono, cx))
+        .into_any_element()
+}
+
+// -----------------------------------------------------------------------------
+// Live Game Console / Logs View (with Crash Hints + 1-Click OpenGL Recovery)
+// -----------------------------------------------------------------------------
+
+fn render_instance_logs(
+    shell: &XcVoxelShell,
+    inst_id: &str,
+    mono: SharedString,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement {
+    let p = shell.state.palette;
+    let inst = shell.state.instances.iter().find(|i| i.id == inst_id).cloned();
+    let run = shell.state.instance_runs.get(inst_id).cloned();
+    let is_running = run.as_ref().is_some_and(|r| r.is_running_process());
+
+    let title = inst
+        .as_ref()
+        .map(|i| format!("{} — Logs", i.name))
+        .unwrap_or_else(|| "Instance Logs".to_string());
+    let status_badge = match &run {
+        Some(r) if r.is_running_process() => match r.pid {
+            Some(pid) => format!("Running (PID {pid})"),
+            None => "Running".to_string(),
+        },
+        Some(r) if r.error.is_some() => "Launch failed".to_string(),
+        Some(r) => match r.exit_code {
+            Some(code) => format!("Exited ({code})"),
+            None => r.stage.label().to_string(),
+        },
+        None => "Idle".to_string(),
+    };
+
+    let inst_id_kill = inst_id.to_string();
+    let inst_id_clear = inst_id.to_string();
+    let inst_id_opengl = inst_id.to_string();
+    let all_log_text: String = run
+        .as_ref()
+        .map(|r| r.logs.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        // Console top toolbar
+        .child(
+            div()
+                .h(px(40.0))
+                .px(px(14.0))
+                .bg(p.bg_surface)
+                .border_b_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .id("logs-back")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .hover(move |s| s.bg(p.bg_elevated))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(p.text_secondary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.viewing_logs_instance_id = None;
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::ArrowLeft).size(px(13.0)))
+                                .child("Library"),
+                        )
+                        .when_some(inst, |el, i| {
+                            el.child(render_instance_icon(&i.icon_key, i.loader, 20.0))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(p.bg_elevated)
+                                .font_family(mono.clone())
+                                .text_size(px(11.0))
+                                .text_color(if is_running {
+                                    p.status_play
+                                } else {
+                                    p.text_secondary
+                                })
+                                .child(status_badge),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(is_running, |el| {
+                            el.child(
+                                div()
+                                    .id("logs-kill-btn")
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.status_danger)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(12.0))
+                                    .text_color(p.status_danger)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.runtime.kill_instance(&inst_id_kill);
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::Square).size(px(11.0)))
+                                    .child("Kill"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("logs-copy-btn")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .hover(move |s| s.border_color(p.border_strong))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(12.0))
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        all_log_text.clone(),
+                                    ));
+                                    this.state.status_text = "Copied logs to clipboard".into();
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::Copy).size(px(12.0)))
+                                .child("Copy"),
+                        )
+                        .child(
+                            div()
+                                .id("logs-clear-btn")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .hover(move |s| s.bg(p.bg_elevated))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .text_color(p.text_muted)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(r) =
+                                        this.state.instance_runs.get_mut(&inst_id_clear)
+                                    {
+                                        r.logs.clear();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Clear"),
+                        ),
+                ),
+        )
+        // Optional crash hint bar (e.g. Vulkan driver crash -> 1-click OpenGL fallback)
+        .when_some(run.as_ref().and_then(|r| r.crash_hint.clone()), |el, hint| {
+            el.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .bg(p.bg_elevated)
+                    .border_b_1()
+                    .border_color(p.status_warn)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.status_warn)
+                                    .child(hint.title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child(hint.detail),
+                            ),
+                    )
+                    .when(hint.suggest_opengl_fallback, |bar| {
+                        bar.child(
+                            div()
+                                .id("crash-switch-opengl")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .rounded(px(5.0))
+                                .bg(p.accent_aqua)
+                                .hover(move |s| s.bg(p.accent_aqua_hover))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_on_accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.set_instance_graphics(
+                                        &inst_id_opengl,
+                                        GraphicsBackend::OpenGl,
+                                    );
+                                    this.start_instance_launch(&inst_id_opengl, cx);
+                                }))
+                                .child("Switch to OpenGL & Relaunch"),
+                        )
+                    }),
+            )
+        })
+        // Monospace log stream
+        .child(
+            div()
+                .id("logs-scroll-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .bg(p.bg_void)
+                .p(px(12.0))
+                .font_family(mono)
+                .text_size(px(11.5))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(run.map(|r| r.logs).unwrap_or_default().into_iter().enumerate().map(
+                    |(idx, (stream, line))| {
+                        let color = match stream {
+                            LogStream::Stdout => p.text_primary,
+                            LogStream::Stderr => p.status_danger,
+                            LogStream::Launcher => p.accent_aqua,
+                        };
+                        div()
+                            .id(SharedString::from(format!("log-line-{idx}")))
+                            .text_color(color)
+                            .child(line)
+                    },
+                )),
+        )
 }
 
 fn render_category_section(
@@ -342,7 +635,6 @@ fn render_category_section(
         .flex_col()
         .gap(px(8.0))
         .rounded(px(8.0))
-        // Dropping a category onto this category places it right above
         .drag_over::<DraggedGroup>(move |style, _, _, _| {
             style.border_t_2().border_color(p.accent_aqua)
         })
@@ -350,7 +642,6 @@ fn render_category_section(
             this.state.move_group_before(&dragged.name, &group_name_drop_group);
             cx.notify();
         }))
-        // Category header (draggable handle + collapse chevron + drop target for profiles)
         .child(
             div()
                 .id(SharedString::from(format!("group-hdr-{}", group.name)))
@@ -404,7 +695,6 @@ fn render_category_section(
                 )
                 .child(div().flex_1().h(px(1.0)).ml(px(4.0)).bg(p.border_subtle)),
         )
-        // Category body (also accepts dropped profiles, including when empty)
         .when(!group.collapsed, |el| {
             el.child(
                 div()
@@ -483,7 +773,7 @@ fn render_empty_canvas(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> 
                     div()
                         .text_size(px(12.0))
                         .text_color(p.text_muted)
-                        .child("Pick a starter profile to begin"),
+                        .child("Pick a starter profile or click Add Instance"),
                 ),
         )
         .child(
@@ -505,7 +795,7 @@ fn render_starter_icon_tile(
 
     div()
         .id(SharedString::from(format!("empty-preset-{}", preset.id)))
-        .w(px(112.0))
+        .w(px(116.0))
         .py(px(12.0))
         .px(px(8.0))
         .rounded(px(8.0))
@@ -533,6 +823,8 @@ fn render_instance_icon_tile(
 ) -> impl IntoElement + use<> {
     let p = shell.state.palette;
     let selected = shell.state.selected_instance_id.as_deref() == Some(inst.id.as_str());
+    let is_running =
+        shell.state.instance_runs.get(&inst.id).is_some_and(|r| r.is_running_process());
     let inst_id_click = inst.id.clone();
     let inst_id_drop = inst.id.clone();
     let inst_group_drop = inst.group_name.clone();
@@ -578,7 +870,7 @@ fn render_instance_icon_tile(
                 .items_center()
                 .justify_center()
                 .child(render_instance_icon(&inst.icon_key, inst.loader, 48.0))
-                .when(selected, |el| {
+                .when(is_running || selected, |el| {
                     el.child(
                         div()
                             .absolute()
@@ -586,7 +878,7 @@ fn render_instance_icon_tile(
                             .right(px(-6.0))
                             .size(px(18.0))
                             .rounded_full()
-                            .bg(p.accent_aqua)
+                            .bg(if is_running { p.status_play } else { p.accent_aqua })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -618,6 +910,8 @@ fn render_instance_list_row(
 ) -> impl IntoElement + use<> {
     let p = shell.state.palette;
     let selected = shell.state.selected_instance_id.as_deref() == Some(inst.id.as_str());
+    let is_running =
+        shell.state.instance_runs.get(&inst.id).is_some_and(|r| r.is_running_process());
     let row_h = px(shell.state.row_height_px());
     let inst_id_click = inst.id.clone();
     let inst_id_drop = inst.id.clone();
@@ -666,7 +960,10 @@ fn render_instance_list_row(
                         .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                         .text_color(if selected { p.accent_aqua } else { p.text_primary })
                         .child(inst.name.clone()),
-                ),
+                )
+                .when(is_running, |el| {
+                    el.child(div().size(px(6.0)).rounded_full().bg(p.status_play))
+                }),
         )
         .child(
             div()
@@ -677,34 +974,47 @@ fn render_instance_list_row(
         )
 }
 
-/// Slim 208px Prism-style right action sidebar with inline Icon Picker & Change Group views.
-fn render_right_sidebar(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
+/// Slim right action sidebar (actions, icon picker, group picker, or New Vanilla Instance creator).
+fn render_right_sidebar(
+    shell: &XcVoxelShell,
+    mono: SharedString,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement {
     let p = shell.state.palette;
+    let width =
+        if shell.state.sidebar_mode == SidebarMode::CreateInstance { px(256.0) } else { px(208.0) };
 
     div()
-        .w(px(208.0))
+        .w(width)
         .h_full()
         .bg(p.bg_surface)
         .border_l_1()
         .border_color(p.border_subtle)
         .flex()
         .flex_col()
-        .child(match shell.state.selected_instance().cloned() {
-            Some(inst) => match shell.state.sidebar_mode {
-                SidebarMode::Actions => render_sidebar_actions(shell, inst, cx).into_any_element(),
-                SidebarMode::IconPicker => {
-                    render_sidebar_icon_picker(shell, inst, cx).into_any_element()
-                }
-                SidebarMode::GroupPicker => {
-                    render_sidebar_group_picker(shell, inst, cx).into_any_element()
-                }
-            },
-            None => div()
-                .p(px(16.0))
-                .text_size(px(12.0))
-                .text_color(p.text_muted)
-                .child("Select an instance to launch or edit")
-                .into_any_element(),
+        .child(if shell.state.sidebar_mode == SidebarMode::CreateInstance {
+            render_sidebar_create_instance(shell, mono, cx).into_any_element()
+        } else {
+            match shell.state.selected_instance().cloned() {
+                Some(inst) => match shell.state.sidebar_mode {
+                    SidebarMode::Actions => {
+                        render_sidebar_actions(shell, inst, cx).into_any_element()
+                    }
+                    SidebarMode::IconPicker => {
+                        render_sidebar_icon_picker(shell, inst, cx).into_any_element()
+                    }
+                    SidebarMode::GroupPicker => {
+                        render_sidebar_group_picker(shell, inst, cx).into_any_element()
+                    }
+                    SidebarMode::CreateInstance => unreachable!(),
+                },
+                None => div()
+                    .p(px(16.0))
+                    .text_size(px(12.0))
+                    .text_color(p.text_muted)
+                    .child("Select an instance to launch or edit")
+                    .into_any_element(),
+            }
         })
 }
 
@@ -714,7 +1024,14 @@ fn render_sidebar_actions(
     cx: &mut Context<XcVoxelShell>,
 ) -> impl IntoElement {
     let p = shell.state.palette;
-    let name_play = inst.name.clone();
+    let run = shell.state.instance_runs.get(&inst.id).cloned();
+    let is_active = run.as_ref().is_some_and(|r| r.is_active());
+    let is_running = run.as_ref().is_some_and(|r| r.is_running_process());
+    let has_logs = run.as_ref().is_some_and(|r| !r.logs.is_empty());
+
+    let id_launch = inst.id.clone();
+    let id_kill = inst.id.clone();
+    let id_logs = inst.id.clone();
     let id_folder = inst.id.clone();
     let id_gfx = inst.id.clone();
     let id_dup = inst.id.clone();
@@ -730,7 +1047,7 @@ fn render_sidebar_actions(
         .flex_col()
         .p(px(12.0))
         .gap(px(10.0))
-        // Clickable real icon + name (click icon to open Icon Picker!)
+        // Clickable real icon + name (click icon to open Icon Picker)
         .child(
             div()
                 .py(px(8.0))
@@ -763,8 +1080,70 @@ fn render_sidebar_actions(
                         .child(inst.name),
                 ),
         )
-        // Launch button
-        .child(
+        // Primary Launch / Preparing / Kill control
+        .child(if is_running {
+            div()
+                .id("side-kill")
+                .w_full()
+                .h(px(32.0))
+                .rounded(px(6.0))
+                .bg(p.bg_elevated)
+                .border_1()
+                .border_color(p.status_danger)
+                .hover(move |s| s.bg(p.bg_input))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.status_danger)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.runtime.kill_instance(&id_kill);
+                    cx.notify();
+                }))
+                .child(Icon::new(IconName::Square).size(px(12.0)))
+                .child("Kill")
+                .into_any_element()
+        } else if is_active {
+            let stage_label = run.as_ref().map(|r| r.stage.label()).unwrap_or("Preparing...");
+            let pct = shell
+                .state
+                .active_download
+                .as_ref()
+                .filter(|d| d.total_files > 0)
+                .map(|d| (d.completed_files as f32 / d.total_files as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.15);
+
+            div()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(p.bg_elevated)
+                .border_1()
+                .border_color(p.border_default)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent_aqua)
+                        .child(stage_label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(p.bg_base)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(pct)).bg(p.accent_aqua)),
+                )
+                .into_any_element()
+        } else {
             div()
                 .id("side-launch")
                 .w_full()
@@ -781,12 +1160,12 @@ fn render_sidebar_actions(
                 .text_color(p.text_on_accent)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.status_text = format!("Prepared launch for {name_play}");
-                    cx.notify();
+                    this.start_instance_launch(&id_launch, cx);
                 }))
                 .child(Icon::new(IconName::Play).size(px(13.0)))
-                .child("Launch"),
-        )
+                .child("Launch")
+                .into_any_element()
+        })
         .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
         // Clean Prism action list
         .child(
@@ -794,6 +1173,19 @@ fn render_sidebar_actions(
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
+                .when(has_logs || is_active, |list| {
+                    list.child(side_action(
+                        "side-logs",
+                        IconName::Terminal,
+                        "Logs",
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.viewing_logs_instance_id = Some(id_logs.clone());
+                            cx.notify();
+                        }),
+                    ))
+                })
                 .child(side_action(
                     "side-edit",
                     IconName::Wrench,
@@ -801,7 +1193,7 @@ fn render_sidebar_actions(
                     false,
                     p,
                     cx.listener(|this, _, _, cx| {
-                        this.state.status_text = "Instance editor ready in Phase 2".into();
+                        this.state.status_text = "Instance editor arrives in Phase 2".into();
                         cx.notify();
                     }),
                 ))
@@ -850,17 +1242,6 @@ fn render_sidebar_actions(
                     }),
                 ))
                 .child(side_action(
-                    "side-export",
-                    IconName::Archive,
-                    "Export",
-                    false,
-                    p,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.status_text = "Export (.mrpack, Prism) ready in Phase 5".into();
-                        cx.notify();
-                    }),
-                ))
-                .child(side_action(
                     "side-copy",
                     IconName::Copy,
                     "Copy",
@@ -882,6 +1263,238 @@ fn render_sidebar_actions(
                         cx.notify();
                     }),
                 )),
+        )
+}
+
+fn render_sidebar_create_instance(
+    shell: &XcVoxelShell,
+    mono: SharedString,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement {
+    let p = shell.state.palette;
+    let show_snaps = shell.state.show_snapshots;
+    let latest_release = shell
+        .state
+        .mojang_manifest
+        .as_ref()
+        .map(|m| m.latest.release.clone())
+        .unwrap_or_else(|| "26.4.1".to_string());
+
+    let versions: Vec<(String, String)> = match &shell.state.mojang_manifest {
+        Some(manifest) => manifest
+            .versions
+            .iter()
+            .filter(|v| {
+                if show_snaps {
+                    v.version_type == "release" || v.version_type == "snapshot"
+                } else {
+                    v.version_type == "release"
+                }
+            })
+            .take(40)
+            .map(|v| (v.id.clone(), v.version_type.clone()))
+            .collect(),
+        None => vec![
+            ("26.4.1".into(), "release".into()),
+            ("26.4".into(), "release".into()),
+            ("1.21.11".into(), "release".into()),
+            ("1.21.4".into(), "release".into()),
+            ("1.20.4".into(), "release".into()),
+        ],
+    };
+
+    let groups: Vec<String> = if shell.state.groups.is_empty() {
+        vec!["Normal Versions".to_string()]
+    } else {
+        shell.state.groups.iter().map(|g| g.name.clone()).collect()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .p(px(12.0))
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child("New Instance"),
+                )
+                .child(
+                    div()
+                        .id("create-inst-cancel")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.bg(p.bg_elevated).text_color(p.text_primary))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.sidebar_mode = SidebarMode::Actions;
+                            cx.notify();
+                        }))
+                        .child("Cancel"),
+                ),
+        )
+        // Name input
+        .child(Input::new(&shell.new_instance_name_input).h(px(30.0)))
+        // Release / Snapshot filter
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child("Minecraft version"),
+                )
+                .child(
+                    div()
+                        .id("toggle-snapshots")
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(if show_snaps { p.bg_elevated } else { p.bg_base })
+                        .border_1()
+                        .border_color(if show_snaps { p.accent_aqua } else { p.border_subtle })
+                        .text_size(px(11.0))
+                        .text_color(if show_snaps { p.accent_aqua } else { p.text_muted })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.show_snapshots = !this.state.show_snapshots;
+                            cx.notify();
+                        }))
+                        .child("Snapshots"),
+                ),
+        )
+        // Live Mojang version picker
+        .child(
+            div()
+                .id("create-version-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .rounded(px(6.0))
+                .bg(p.bg_base)
+                .border_1()
+                .border_color(p.border_subtle)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .when(shell.state.manifest_loading, |el| {
+                    el.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child("Loading Mojang Piston Meta..."),
+                    )
+                })
+                .children(versions.into_iter().map(|(ver, kind)| {
+                    let selected = shell.state.create_selected_version == ver;
+                    let is_latest = ver == latest_release;
+                    let ver_click = ver.clone();
+                    div()
+                        .id(SharedString::from(format!("pick-ver-{ver}")))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(5.0))
+                        .bg(if selected { p.bg_elevated } else { gpui_kit::transparent_black() })
+                        .border_1()
+                        .border_color(if selected {
+                            p.accent_aqua
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(move |s| s.bg(p.bg_elevated))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.create_selected_version = ver_click.clone();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(12.0))
+                                .text_color(if selected { p.accent_aqua } else { p.text_primary })
+                                .child(ver),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(if is_latest { p.status_play } else { p.text_muted })
+                                .child(if is_latest { "Latest".to_string() } else { kind }),
+                        )
+                })),
+        )
+        // Category selection
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_size(px(11.5)).text_color(p.text_secondary).child("Category"))
+                .child(div().flex().flex_wrap().gap(px(4.0)).children(groups.into_iter().map(
+                    |g| {
+                        let active = shell.state.create_selected_group == g;
+                        let g_click = g.clone();
+                        div()
+                            .id(SharedString::from(format!("create-grp-{g}")))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if active { p.bg_elevated } else { p.bg_base })
+                            .border_1()
+                            .border_color(if active { p.accent_aqua } else { p.border_subtle })
+                            .text_size(px(11.0))
+                            .text_color(if active { p.accent_aqua } else { p.text_secondary })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.create_selected_group = g_click.clone();
+                                cx.notify();
+                            }))
+                            .child(g)
+                    },
+                ))),
+        )
+        // Confirm button
+        .child(
+            div()
+                .id("create-inst-confirm")
+                .w_full()
+                .h(px(32.0))
+                .rounded(px(6.0))
+                .bg(p.accent_aqua)
+                .hover(move |s| s.bg(p.accent_aqua_hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_on_accent)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.create_instance_from_sidebar(window, cx);
+                }))
+                .child(Icon::new(IconName::Plus).size(px(13.0)))
+                .child(format!("Create {}", shell.state.create_selected_version)),
         )
 }
 

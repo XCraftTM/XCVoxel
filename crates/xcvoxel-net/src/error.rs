@@ -1,0 +1,43 @@
+use std::path::PathBuf;
+use thiserror::Error;
+
+pub type NetResult<T> = Result<T, NetError>;
+
+#[derive(Debug, Error)]
+pub enum NetError {
+    #[error("HTTP request failed for {url}: {source}")]
+    Http {
+        url: String,
+        #[source]
+        source: reqwest::Error,
+    },
+
+    #[error("HTTP {status} returned from {url}")]
+    HttpStatus { url: String, status: u16 },
+
+    #[error("failed to decode JSON from {url}: {source}")]
+    Json {
+        url: String,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("checksum mismatch for {path}: expected {expected}, got {actual}")]
+    ChecksumMismatch { path: PathBuf, expected: String, actual: String },
+
+    #[error("invalid URL '{0}'")]
+    InvalidUrl(String),
+
+    #[error("cache error: {0}")]
+    Cache(#[from] xcvoxel_db::DbError),
+
+    #[error("HTTP client initialization failed: {0}")]
+    ClientInit(#[source] reqwest::Error),
+}

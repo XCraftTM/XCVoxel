@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod runtime;
 mod shell;
 mod state;
 mod theme_bridge;
@@ -13,6 +14,7 @@ use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOption
 use tracing::{error, info};
 
 use crate::assets::XcVoxelAssets;
+use crate::runtime::LauncherRuntime;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
 use crate::theme_bridge::apply_theme;
@@ -48,6 +50,14 @@ fn main() {
         }
     };
 
+    let runtime = match LauncherRuntime::new(state.paths.clone(), state.config.use_hardlinks) {
+        Ok(rt) => rt,
+        Err(err) => {
+            error!(%err, "failed to initialize XCVoxel async runtime");
+            std::process::exit(1);
+        }
+    };
+
     let active_theme = state.themes.get(&state.config.theme_id).clone();
     info!(
         data_root = %state.paths.root().display(),
@@ -55,6 +65,7 @@ fn main() {
         theme = %active_theme.id,
         instances = state.instances.len(),
         stores = state.stores.len(),
+        accounts = state.accounts.len(),
         init_ms = start.elapsed().as_millis(),
         "XCVoxel core initialized"
     );
@@ -71,9 +82,9 @@ fn main() {
         };
 
         let shell_state = state;
-        gpui_kit::open_window(options, cx, move |_window, cx| {
+        gpui_kit::open_window(options, cx, move |window, cx| {
             info!(window_open_ms = start.elapsed().as_millis(), "XCVoxel GPUI window opened");
-            cx.new(|_| XcVoxelShell::new(shell_state))
+            cx.new(|cx| XcVoxelShell::new(shell_state, runtime, window, cx))
         })
         .detach_and_log_err(cx);
 

@@ -16,11 +16,17 @@ path = "src/main.rs"
 anyhow.workspace = true
 gpui-kit.workspace = true
 rust-embed.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+xcvoxel-auth.workspace = true
 xcvoxel-core.workspace = true
 xcvoxel-db.workspace = true
+xcvoxel-java.workspace = true
+xcvoxel-launch.workspace = true
+xcvoxel-meta.workspace = true
+xcvoxel-net.workspace = true
 
 [lints]
 workspace = true
