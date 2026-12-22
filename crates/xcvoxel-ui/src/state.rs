@@ -99,8 +99,6 @@ pub struct LauncherState {
     pub selected_instance_id: Option<String>,
     pub selected_store_id: Option<String>,
     pub settings_section: SettingsSection,
-    pub show_inspector: bool,
-    pub loader_filter: Option<LoaderKind>,
     pub grid_view: bool,
     pub active_store_id: Option<String>,
     pub active_content_type: ContentType,
@@ -139,8 +137,6 @@ impl LauncherState {
             selected_instance_id,
             selected_store_id,
             settings_section: SettingsSection::Appearance,
-            show_inspector: true,
-            loader_filter: None,
             grid_view: true,
             active_store_id: None,
             active_content_type: ContentType::Mod,
@@ -341,16 +337,6 @@ impl LauncherState {
             Ok(_) => self.status_text = format!("Opened {}", folder.display()),
             Err(err) => self.status_text = format!("Could not open folder: {err}"),
         }
-    }
-
-    pub fn toggle_instance_pin(&mut self, id: &str, pinned: bool) {
-        if let Err(err) = self.db.set_instance_pinned(id, pinned) {
-            self.status_text = format!("Could not update pin: {err}");
-            return;
-        }
-        self.refresh_instances();
-        self.status_text =
-            if pinned { "Pinned to rail".to_string() } else { "Unpinned from rail".to_string() };
     }
 
     pub fn delete_instance(&mut self, id: &str) {

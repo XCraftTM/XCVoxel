@@ -121,6 +121,9 @@ pub fn apply_theme(manifest: &ThemeManifest, cx: &mut App) -> XcPalette {
         colors.danger_active = palette.status_danger;
         colors.danger_foreground = palette.text_on_accent;
 
+        colors.warning = palette.status_warn;
+        colors.warning_foreground = palette.text_on_accent;
+
         colors.info = palette.status_info;
         colors.info_foreground = palette.text_on_accent;
 
