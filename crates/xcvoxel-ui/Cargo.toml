@@ -1,0 +1,25 @@
+[package]
+name = "xcvoxel-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xcvoxel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+xcvoxel-core.workspace = true
+xcvoxel-db.workspace = true
+
+[lints]
+workspace = true

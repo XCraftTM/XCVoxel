@@ -1,0 +1,36 @@
+id = "abyss-oled"
+name = "XC Abyss OLED"
+description = "True black OLED surfaces with razor-sharp Aqua highlights."
+base = "dark"
+
+[colors]
+bg_void = "#000000"
+bg_base = "#04070B"
+bg_surface = "#090E15"
+bg_elevated = "#101822"
+bg_input = "#15202D"
+
+border_subtle = "#131D28"
+border_default = "#1E2D3D"
+border_strong = "#2C4257"
+
+accent_aqua = "#00E5FF"
+accent_aqua_hover = "#42F0FF"
+accent_aqua_soft = "#00E5FF1F"
+accent_blue = "#1E90FF"
+
+status_play = "#2EE67A"
+status_play_hover = "#49F08D"
+status_warn = "#FFB454"
+status_danger = "#FF5C7C"
+status_info = "#38BDF8"
+
+text_primary = "#EDF7FA"
+text_secondary = "#95ACB9"
+text_muted = "#5D7382"
+text_on_accent = "#001016"
+
+[shape]
+radius_sm = 6.0
+radius_md = 10.0
+radius_lg = 14.0

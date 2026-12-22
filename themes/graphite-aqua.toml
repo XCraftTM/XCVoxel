@@ -1,0 +1,36 @@
+id = "graphite-aqua"
+name = "XC Graphite Aqua"
+description = "Neutral dark graphite panels with cool Aqua highlights."
+base = "dark"
+
+[colors]
+bg_void = "#121316"
+bg_base = "#18191C"
+bg_surface = "#202226"
+bg_elevated = "#282B30"
+bg_input = "#30343B"
+
+border_subtle = "#2A2E34"
+border_default = "#373C44"
+border_strong = "#49505B"
+
+accent_aqua = "#00D8F0"
+accent_aqua_hover = "#33E4F8"
+accent_aqua_soft = "#00D8F01E"
+accent_blue = "#3B9EFF"
+
+status_play = "#3DFF6E"
+status_play_hover = "#63FF8B"
+status_warn = "#FFB454"
+status_danger = "#FF6F91"
+status_info = "#4FB3FF"
+
+text_primary = "#E7EAED"
+text_secondary = "#A9B1B9"
+text_muted = "#737C86"
+text_on_accent = "#071418"
+
+[shape]
+radius_sm = 6.0
+radius_md = 10.0
+radius_lg = 14.0

@@ -1,0 +1,36 @@
+id = "midnight-aqua"
+name = "XC Midnight Aqua"
+description = "Deep blue-black surfaces paired with vibrant Aqua and electric blue accents."
+base = "dark"
+
+[colors]
+bg_void = "#070A0E"
+bg_base = "#0A0E14"
+bg_surface = "#101720"
+bg_elevated = "#16202C"
+bg_input = "#1C2836"
+
+border_subtle = "#1B2734"
+border_default = "#243445"
+border_strong = "#32485E"
+
+accent_aqua = "#00E5FF"
+accent_aqua_hover = "#38EEFF"
+accent_aqua_soft = "#00E5FF1C"
+accent_blue = "#1E90FF"
+
+status_play = "#2EE67A"
+status_play_hover = "#49F08D"
+status_warn = "#FFB454"
+status_danger = "#FF5C7C"
+status_info = "#38BDF8"
+
+text_primary = "#E6F2F6"
+text_secondary = "#9AB0BC"
+text_muted = "#637A88"
+text_on_accent = "#04131A"
+
+[shape]
+radius_sm = 6.0
+radius_md = 10.0
+radius_lg = 14.0
