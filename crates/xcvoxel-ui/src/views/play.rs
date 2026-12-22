@@ -1,23 +1,37 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, SharedString, div, linear_color_stop, linear_gradient, px};
+use gpui_kit::{Context, FontWeight, SharedString, div, px};
 use xcvoxel_core::{GraphicsBackend, InstanceRecord, LoaderKind, McVersion};
 
 use crate::shell::XcVoxelShell;
+use crate::state::{NavTab, STARTER_PRESETS, StarterPreset};
+use crate::theme_bridge::parse_hsla;
 
 pub fn render_play(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
     let p = shell.state.palette;
-    let scale = shell.state.density_scale();
-    let pad = px(22.0 * scale);
-    let gap = px(14.0 * scale);
+    let mono = cx.theme().mono_font_family.clone();
+    let page_pad = px(shell.state.page_padding_px());
+    let control_h = px(shell.state.control_height_px());
 
     let title = SharedString::from(shell.state.t("play.title").to_string());
     let new_label = SharedString::from(shell.state.t("play.new_instance").to_string());
     let import_label = SharedString::from(shell.state.t("play.import").to_string());
     let jump_in_label = SharedString::from(shell.state.t("play.jump_in").to_string());
     let all_label = SharedString::from(shell.state.t("play.all_instances").to_string());
-    let empty_label = SharedString::from(shell.state.t("play.empty").to_string());
+    let quick_start_label = SharedString::from(shell.state.t("play.quick_start").to_string());
+    let empty_title = SharedString::from(shell.state.t("play.empty_title").to_string());
+    let empty_body = SharedString::from(shell.state.t("play.empty").to_string());
+
+    let total_count = shell.state.instances.len();
+    let pinned_count = shell.state.instances.iter().filter(|i| i.pinned).count();
+    let subtitle = if total_count == 0 {
+        "0 instances".to_string()
+    } else if pinned_count > 0 {
+        format!("{total_count} instances  ·  {pinned_count} pinned")
+    } else {
+        format!("{total_count} instances")
+    };
 
     let filtered: Vec<InstanceRecord> = shell
         .state
@@ -37,331 +51,620 @@ pub fn render_play(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl
         (Some(LoaderKind::Vanilla), "Vanilla"),
     ];
 
+    let active_stores_count = shell.state.stores.iter().filter(|s| s.enabled).count();
+    let total_stores_count = shell.state.stores.len();
+
     div()
+        .w_full()
+        .max_w(px(1440.0))
+        .p(page_pad)
         .flex()
         .flex_col()
-        .size_full()
-        .p(pad)
-        .gap(gap)
-        // Header row
+        .gap(px(24.0))
+        // Page header
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_4()
+                .gap(px(16.0))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .items_end()
+                        .gap(px(12.0))
                         .child(
                             div()
-                                .text_size(px(22.0 * scale))
-                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .text_size(px(24.0))
+                                .line_height(px(28.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_size(px(12.5 * scale))
-                                .text_color(p.text_secondary)
-                                .child(format!(
-                                    "{} instances • SQLite WAL • Ready for MC 26.4 & legacy",
-                                    shell.state.instances.len()
-                                )),
+                                .pb(px(3.0))
+                                .font_family(mono.clone())
+                                .text_size(px(12.0))
+                                .text_color(p.text_muted)
+                                .child(subtitle),
                         ),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("btn-toggle-view")
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(p.radius_sm))
-                                .bg(p.bg_surface)
-                                .border_1()
-                                .border_color(p.border_default)
-                                .text_color(p.text_secondary)
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.bg_elevated).text_color(p.text_primary))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.grid_view = !this.state.grid_view;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(if shell.state.grid_view {
-                                        IconName::LayoutGrid
-                                    } else {
-                                        IconName::List
-                                    })
-                                    .size(px(14.0)),
-                                )
-                                .child(if shell.state.grid_view { "Grid" } else { "List" }),
-                        )
+                        .gap(px(8.0))
+                        // Segmented Grid / List control
+                        .when(total_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .h(control_h)
+                                    .p(px(4.0))
+                                    .rounded(px(p.radius_md))
+                                    .bg(p.bg_surface)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("btn-view-grid")
+                                            .h_full()
+                                            .px(px(8.0))
+                                            .rounded(px(4.0))
+                                            .bg(if shell.state.grid_view {
+                                                p.bg_elevated
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
+                                            .text_color(if shell.state.grid_view {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.grid_view = true;
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::LayoutGrid).size(px(16.0))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-view-list")
+                                            .h_full()
+                                            .px(px(8.0))
+                                            .rounded(px(4.0))
+                                            .bg(if !shell.state.grid_view {
+                                                p.bg_elevated
+                                            } else {
+                                                gpui_kit::transparent_black()
+                                            })
+                                            .text_color(if !shell.state.grid_view {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.grid_view = false;
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::List).size(px(16.0))),
+                                    ),
+                            )
+                        })
+                        // Secondary action: Import
                         .child(
                             div()
                                 .id("btn-import-pack")
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
+                                .h(control_h)
                                 .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(p.radius_sm))
+                                .rounded(px(p.radius_md))
                                 .bg(p.bg_surface)
                                 .border_1()
                                 .border_color(p.border_default)
-                                .text_color(p.text_primary)
-                                .text_size(px(12.5))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .cursor_pointer()
                                 .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_strong))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.status_banner = Some(
-                                        "Pack importer (.mrpack, CurseForge, Prism, Packwiz) arrives in Phase 5."
+                                        "Import supports .mrpack, CurseForge, Prism, and Packwiz archives"
                                             .to_string(),
                                     );
                                     cx.notify();
                                 }))
-                                .child(Icon::new(IconName::Download).size(px(14.0)))
+                                .child(
+                                    Icon::new(IconName::Download)
+                                        .size(px(16.0))
+                                        .text_color(p.text_secondary),
+                                )
                                 .child(import_label),
                         )
+                        // Primary action: crisp solid off-white button (no hue gradient)
                         .child(
                             div()
                                 .id("btn-new-instance")
+                                .h(control_h)
+                                .px(px(16.0))
+                                .rounded(px(p.radius_md))
+                                .bg(p.text_primary)
+                                .hover(move |s| s.bg(p.accent_aqua))
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(p.radius_sm))
-                                .bg(linear_gradient(
-                                    135.0,
-                                    linear_color_stop(p.accent_aqua, 0.0),
-                                    linear_color_stop(p.accent_blue, 1.0),
-                                ))
+                                .gap(px(8.0))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_on_accent)
-                                .text_size(px(12.5))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.create_quick_instance();
                                     cx.notify();
                                 }))
-                                .child(Icon::new(IconName::Plus).size(px(14.0)))
+                                .child(Icon::new(IconName::Plus).size(px(16.0)))
                                 .child(new_label),
                         ),
                 ),
         )
-        // Jump In section (if instances exist)
-        .when(!jump_in.is_empty(), |el| {
-            el.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(12.0 * scale))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(jump_in_label),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(gap)
-                            .children(
-                                jump_in
-                                    .iter()
-                                    .map(|inst| render_jump_card(shell, inst, cx)),
-                            ),
-                    ),
-            )
-        })
-        // Filter chips + section label
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .pt_2()
-                .child(
-                    div()
-                        .text_size(px(12.0 * scale))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(p.text_secondary)
-                        .child(all_label),
-                )
-                .child(div().flex().items_center().gap_1p5().children(filters.iter().map(
-                    |&(loader, label)| {
-                        let active = shell.state.loader_filter == loader;
-                        let id = SharedString::from(format!("filter-{label}"));
-                        div()
-                            .id(id)
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(999.0))
-                            .text_size(px(11.5))
-                            .font_weight(if active {
-                                gpui_kit::FontWeight::SEMIBOLD
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .bg(if active { p.accent_aqua_soft } else { p.bg_surface })
-                            .border_1()
-                            .border_color(if active { p.accent_aqua } else { p.border_subtle })
-                            .text_color(if active { p.accent_aqua } else { p.text_secondary })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.loader_filter = loader;
-                                cx.notify();
-                            }))
-                            .child(label)
-                    },
-                ))),
-        )
-        // Instance list/grid or empty state
-        .child(if filtered.is_empty() {
+        // Main body: composed Quick-Start workspace when empty, or Jump In + Library when populated
+        .child(if total_count == 0 {
             div()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .py(px(56.0))
-                .px_6()
-                .rounded(px(p.radius_lg))
-                .bg(p.bg_surface)
-                .border_1()
-                .border_color(p.border_subtle)
+                .gap(px(24.0))
+                // Calm intro bar
                 .child(
                     div()
-                        .size(px(48.0))
-                        .rounded(px(p.radius_md))
-                        .bg(p.accent_aqua_soft)
+                        .p(px(20.0))
+                        .rounded(px(p.radius_lg))
+                        .bg(p.bg_surface)
+                        .border_1()
+                        .border_color(p.border_subtle)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_color(p.accent_aqua)
-                        .child(Icon::new(IconName::Boxes).size(px(24.0))),
+                        .justify_between()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(empty_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(p.text_secondary)
+                                        .child(empty_body),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-empty-discover")
+                                .h(px(32.0))
+                                .px(px(12.0))
+                                .rounded(px(p.radius_md))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_default)
+                                .hover(move |s| s.border_color(p.border_strong))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(13.0))
+                                .text_color(p.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.active_tab = NavTab::Discover;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::Compass)
+                                        .size(px(16.0))
+                                        .text_color(p.text_secondary),
+                                )
+                                .child("Browse modpacks"),
+                        ),
                 )
+                // Quick-start profiles grid
                 .child(
                     div()
-                        .text_size(px(14.0))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(p.text_primary)
-                        .child(empty_label),
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child(quick_start_label),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap(px(16.0))
+                                .children(STARTER_PRESETS.iter().copied().map(|preset| {
+                                    render_starter_card(shell, preset, mono.clone(), cx)
+                                })),
+                        ),
                 )
+                // Quiet environment summary strip (real local launcher state, no fake stats)
                 .child(
                     div()
-                        .id("btn-empty-create")
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .rounded(px(p.radius_sm))
-                        .bg(p.accent_aqua)
-                        .text_color(p.text_on_accent)
-                        .text_size(px(12.5))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.create_quick_instance();
-                            cx.notify();
-                        }))
-                        .child("Create Sample Instance"),
+                        .w_full()
+                        .flex()
+                        .gap(px(16.0))
+                        .child(render_summary_stat(
+                            shell,
+                            mono.clone(),
+                            "Active stores",
+                            format!("{active_stores_count}"),
+                            format!("of {total_stores_count} configured"),
+                        ))
+                        .child(render_summary_stat(
+                            shell,
+                            mono.clone(),
+                            "Default heap",
+                            format!("{} MB", shell.state.config.default_max_memory_mb),
+                            shell.state.config.default_graphics_backend.display_name().to_string(),
+                        ))
+                        .child(render_summary_stat(
+                            shell,
+                            mono,
+                            "Storage",
+                            if shell.state.paths.is_portable() {
+                                "Portable".to_string()
+                            } else {
+                                "Standard".to_string()
+                            },
+                            if shell.state.config.use_hardlinks {
+                                "CAS hardlinks enabled".to_string()
+                            } else {
+                                "Full file copy".to_string()
+                            },
+                        )),
                 )
-                .into_any_element()
-        } else if shell.state.grid_view {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(gap)
-                .children(filtered.iter().map(|inst| render_instance_card(shell, inst, cx)))
                 .into_any_element()
         } else {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .children(filtered.iter().map(|inst| render_instance_row(shell, inst, cx)))
+                .gap(px(24.0))
+                // Jump in featured strip
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child(jump_in_label),
+                        )
+                        .child(
+                            div().flex().flex_wrap().gap(px(16.0)).children(
+                                jump_in
+                                    .iter()
+                                    .map(|inst| render_jump_card(shell, inst, mono.clone(), cx)),
+                            ),
+                        ),
+                )
+                // All instances header + segmented loader filter
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .child(all_label),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(4.0))
+                                        .rounded(px(p.radius_md))
+                                        .bg(p.bg_surface)
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children(filters.iter().map(|&(loader, label)| {
+                                            let active = shell.state.loader_filter == loader;
+                                            let id = SharedString::from(format!("filter-{label}"));
+                                            div()
+                                                .id(id)
+                                                .h(px(24.0))
+                                                .px(px(10.0))
+                                                .rounded(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.0))
+                                                .font_weight(if active {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .bg(if active {
+                                                    p.bg_elevated
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_color(if active {
+                                                    p.accent_aqua
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.loader_filter = loader;
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        })),
+                                ),
+                        )
+                        .child(if shell.state.grid_view {
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(16.0))
+                                .children(filtered.iter().map(|inst| {
+                                    render_instance_card(shell, inst, mono.clone(), cx)
+                                }))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .rounded(px(p.radius_lg))
+                                .bg(p.bg_surface)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .flex()
+                                .flex_col()
+                                .children(filtered.iter().enumerate().map(|(idx, inst)| {
+                                    render_instance_row(shell, inst, idx > 0, mono.clone(), cx)
+                                }))
+                                .into_any_element()
+                        }),
+                )
                 .into_any_element()
         })
 }
 
-fn render_jump_card(
+fn render_starter_card(
     shell: &XcVoxelShell,
-    inst: &InstanceRecord,
+    preset: StarterPreset,
+    mono: SharedString,
     cx: &mut Context<XcVoxelShell>,
 ) -> impl IntoElement + use<> {
     let p = shell.state.palette;
-    let id_clone = inst.id.clone();
-    let name_clone = inst.name.clone();
-    let play_label = SharedString::from(shell.state.t("play.launch").to_string());
-    let parsed_ver: Option<McVersion> = inst.mc_version.parse().ok();
-    let java_tag = parsed_ver
-        .as_ref()
-        .map(|v| format!("Java {}", v.recommended_java_major()))
-        .unwrap_or_else(|| "Java 21".to_string());
+    let loader_dot = parse_hsla(preset.accent_hex);
+    let parsed_ver: Option<McVersion> = preset.mc_version.parse().ok();
+    let java_major = parsed_ver.as_ref().map(McVersion::recommended_java_major).unwrap_or(21);
+    let gpu_short = match preset.graphics_backend {
+        GraphicsBackend::Auto => "Auto",
+        GraphicsBackend::Vulkan => "Vulkan",
+        GraphicsBackend::OpenGl => "OpenGL",
+    };
+
+    let spec_footer = match preset.loader_version {
+        Some(ver) => format!("{} {ver}", preset.loader.as_str()),
+        None => format!("vanilla · {}", gpu_short.to_ascii_lowercase()),
+    };
 
     div()
-        .w(px(290.0))
-        .p(px(14.0))
-        .rounded(px(p.radius_md))
+        .id(SharedString::from(format!("starter-{}", preset.id)))
+        .flex_1()
+        .min_w(px(220.0))
+        .p(px(20.0))
+        .rounded(px(p.radius_lg))
         .bg(p.bg_surface)
         .border_1()
-        .border_color(p.border_default)
-        .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_strong))
+        .border_color(p.border_subtle)
+        .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_default))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.state.create_instance_from_preset(preset);
+            cx.notify();
+        }))
         .flex()
         .flex_col()
-        .gap_3()
+        .justify_between()
+        .gap(px(12.0))
         .child(
             div()
                 .flex()
-                .items_center()
-                .gap_3()
+                .flex_col()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .size(px(42.0))
-                        .rounded(px(p.radius_sm))
-                        .bg(p.accent_aqua_soft)
-                        .border_1()
-                        .border_color(p.accent_aqua)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_color(p.accent_aqua)
-                        .child(Icon::new(IconName::Box).size(px(20.0))),
+                        .justify_between()
+                        .child(
+                            div()
+                                .size(px(36.0))
+                                .rounded(px(p.radius_md))
+                                .bg(p.bg_elevated)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().size(px(8.0)).rounded_full().bg(loader_dot)),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(12.0))
+                                .text_color(p.text_muted)
+                                .child(format!("J{java_major} · {gpu_short}")),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(preset.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(p.text_secondary)
+                                .child(preset.summary),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .pt(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(mono)
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child(spec_footer),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent_aqua)
+                        .child("Create"),
+                ),
+        )
+}
+
+fn render_summary_stat(
+    shell: &XcVoxelShell,
+    mono: SharedString,
+    label: &'static str,
+    value: String,
+    meta: String,
+) -> impl IntoElement + use<> {
+    let p = shell.state.palette;
+    div()
+        .flex_1()
+        .min_w(px(240.0))
+        .p(px(20.0))
+        .rounded(px(p.radius_lg))
+        .bg(p.bg_surface)
+        .border_1()
+        .border_color(p.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(div().text_size(px(12.0)).text_color(p.text_secondary).child(label))
+        .child(
+            div()
+                .font_family(mono)
+                .text_size(px(24.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .child(value),
+        )
+        .child(div().text_size(px(12.0)).text_color(p.text_muted).child(meta))
+}
+
+fn render_jump_card(
+    shell: &XcVoxelShell,
+    inst: &InstanceRecord,
+    mono: SharedString,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let p = shell.state.palette;
+    let name_clone = inst.name.clone();
+    let play_label = SharedString::from(shell.state.t("play.launch").to_string());
+    let parsed_ver: Option<McVersion> = inst.mc_version.parse().ok();
+    let java_major = parsed_ver.as_ref().map(McVersion::recommended_java_major).unwrap_or(21);
+    let loader_dot = loader_accent(inst.loader);
+
+    div()
+        .w(px(320.0))
+        .p(px(20.0))
+        .rounded(px(p.radius_lg))
+        .bg(p.bg_surface)
+        .border_1()
+        .border_color(p.border_subtle)
+        .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_default))
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .size(px(40.0))
+                        .rounded(px(p.radius_md))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(p.border_default)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(8.0)).rounded_full().bg(loader_dot)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
                         .overflow_hidden()
                         .child(
                             div()
                                 .text_size(px(14.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child(inst.name.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .text_color(p.text_secondary)
+                                .font_family(mono.clone())
+                                .text_size(px(12.0))
+                                .text_color(p.text_muted)
                                 .child(format!(
-                                    "MC {} • {} • {}",
-                                    inst.mc_version, inst.loader, java_tag
+                                    "{} · {} · J{java_major}",
+                                    inst.mc_version, inst.loader
                                 )),
                         ),
                 ),
@@ -371,29 +674,28 @@ fn render_jump_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(render_graphics_pill(shell, inst.graphics_backend))
+                .child(render_graphics_tag(shell, inst.graphics_backend, mono))
                 .child(
                     div()
                         .id(SharedString::from(format!("jump-play-{}", inst.id)))
-                        .flex()
-                        .items_center()
-                        .gap_1()
+                        .h(px(32.0))
                         .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(p.radius_sm))
+                        .rounded(px(p.radius_md))
                         .bg(p.status_play)
                         .hover(move |s| s.bg(p.status_play_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_color(p.text_on_accent)
-                        .text_size(px(12.0))
-                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.status_banner = Some(format!(
-                                "Launch pipeline for \"{name_clone}\" ({id_clone}) connects in Phase 1."
-                            ));
+                            this.state.status_banner =
+                                Some(format!("Prepared launch profile for {name_clone}"));
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::Play).size(px(12.0)))
+                        .child(Icon::new(IconName::Play).size(px(14.0)))
                         .child(play_label),
                 ),
         )
@@ -402,24 +704,26 @@ fn render_jump_card(
 fn render_instance_card(
     shell: &XcVoxelShell,
     inst: &InstanceRecord,
+    mono: SharedString,
     cx: &mut Context<XcVoxelShell>,
 ) -> impl IntoElement + use<> {
     let p = shell.state.palette;
     let id_pin = inst.id.clone();
     let id_del = inst.id.clone();
     let is_pinned = inst.pinned;
+    let loader_dot = loader_accent(inst.loader);
 
     div()
-        .w(px(236.0))
-        .p(px(14.0))
-        .rounded(px(p.radius_md))
+        .w(px(240.0))
+        .p(px(20.0))
+        .rounded(px(p.radius_lg))
         .bg(p.bg_surface)
         .border_1()
         .border_color(p.border_subtle)
-        .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_strong))
+        .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_default))
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(12.0))
         .child(
             div()
                 .flex()
@@ -427,24 +731,31 @@ fn render_instance_card(
                 .justify_between()
                 .child(
                     div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(p.bg_input)
-                        .text_size(px(10.5))
-                        .text_color(p.accent_aqua)
-                        .child(inst.loader.display_name()),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().size(px(6.0)).rounded_full().bg(loader_dot))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(12.0))
+                                .text_color(p.text_secondary)
+                                .child(inst.loader.display_name()),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(4.0))
                         .child(
                             div()
                                 .id(SharedString::from(format!("pin-{}", inst.id)))
-                                .p(px(4.0))
-                                .rounded(px(4.0))
+                                .size(px(28.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_color(if is_pinned { p.accent_aqua } else { p.text_muted })
                                 .hover(move |s| s.bg(p.bg_input).text_color(p.text_primary))
                                 .cursor_pointer()
@@ -452,13 +763,16 @@ fn render_instance_card(
                                     this.state.toggle_instance_pin(&id_pin, !is_pinned);
                                     cx.notify();
                                 }))
-                                .child(Icon::new(IconName::Pin).size(px(13.0))),
+                                .child(Icon::new(IconName::Pin).size(px(14.0))),
                         )
                         .child(
                             div()
                                 .id(SharedString::from(format!("del-{}", inst.id)))
-                                .p(px(4.0))
-                                .rounded(px(4.0))
+                                .size(px(28.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_color(p.text_muted)
                                 .hover(move |s| s.bg(p.bg_input).text_color(p.status_danger))
                                 .cursor_pointer()
@@ -466,7 +780,7 @@ fn render_instance_card(
                                     this.state.delete_instance(&id_del);
                                     cx.notify();
                                 }))
-                                .child(Icon::new(IconName::Trash).size(px(13.0))),
+                                .child(Icon::new(IconName::Trash).size(px(14.0))),
                         ),
                 ),
         )
@@ -474,86 +788,102 @@ fn render_instance_card(
             div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(px(4.0))
                 .child(
                     div()
                         .text_size(px(14.0))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_primary)
                         .child(inst.name.clone()),
                 )
-                .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(format!(
-                    "Minecraft {}{}",
-                    inst.mc_version,
-                    inst.loader_version.as_deref().map(|v| format!(" • {v}")).unwrap_or_default()
-                ))),
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child(format!(
+                            "{}{}",
+                            inst.mc_version,
+                            inst.loader_version
+                                .as_deref()
+                                .map(|v| format!(" · {v}"))
+                                .unwrap_or_default()
+                        )),
+                ),
         )
         .child(
             div()
+                .pt(px(4.0))
                 .flex()
                 .items_center()
                 .justify_between()
-                .pt_1()
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(p.text_muted)
                         .child(inst.group_name.clone().unwrap_or_else(|| "Ungrouped".into())),
                 )
-                .child(render_graphics_pill(shell, inst.graphics_backend)),
+                .child(render_graphics_tag(shell, inst.graphics_backend, mono)),
         )
 }
 
 fn render_instance_row(
     shell: &XcVoxelShell,
     inst: &InstanceRecord,
+    top_border: bool,
+    mono: SharedString,
     cx: &mut Context<XcVoxelShell>,
 ) -> impl IntoElement + use<> {
     let p = shell.state.palette;
     let id_del = inst.id.clone();
+    let loader_dot = loader_accent(inst.loader);
 
     div()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(p.radius_sm))
-        .bg(p.bg_surface)
-        .border_1()
-        .border_color(p.border_subtle)
-        .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_default))
+        .h(px(48.0))
+        .px(px(16.0))
+        .when(top_border, |el| el.border_t_1().border_color(p.border_subtle))
+        .hover(move |s| s.bg(p.bg_elevated))
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(16.0))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_3()
-                .child(Icon::new(IconName::Box).size(px(16.0)).text_color(p.accent_aqua))
+                .gap(px(12.0))
+                .child(div().size(px(8.0)).rounded_full().bg(loader_dot))
                 .child(
                     div()
-                        .text_size(px(13.5))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .w(px(220.0))
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_primary)
                         .child(inst.name.clone()),
                 )
                 .child(
                     div()
+                        .w(px(160.0))
+                        .font_family(mono.clone())
                         .text_size(px(12.0))
                         .text_color(p.text_secondary)
-                        .child(format!("MC {} • {}", inst.mc_version, inst.loader)),
+                        .child(format!("{} · {}", inst.mc_version, inst.loader)),
                 ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(render_graphics_pill(shell, inst.graphics_backend))
+                .gap(px(12.0))
+                .child(render_graphics_tag(shell, inst.graphics_backend, mono))
                 .child(
                     div()
                         .id(SharedString::from(format!("row-del-{}", inst.id)))
-                        .p(px(5.0))
-                        .rounded(px(4.0))
+                        .size(px(28.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .text_color(p.text_muted)
                         .hover(move |s| s.bg(p.bg_input).text_color(p.status_danger))
                         .cursor_pointer()
@@ -561,27 +891,40 @@ fn render_instance_row(
                             this.state.delete_instance(&id_del);
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::Trash).size(px(13.0))),
+                        .child(Icon::new(IconName::Trash).size(px(14.0))),
                 ),
         )
 }
 
-fn render_graphics_pill(
+fn render_graphics_tag(
     shell: &XcVoxelShell,
     backend: GraphicsBackend,
+    mono: SharedString,
 ) -> impl IntoElement + use<> {
     let p = shell.state.palette;
     let (text, color) = match backend {
         GraphicsBackend::Auto => ("Auto GPU", p.text_muted),
-        GraphicsBackend::Vulkan => ("Vulkan", p.accent_aqua),
+        GraphicsBackend::Vulkan => ("Vulkan", p.text_secondary),
         GraphicsBackend::OpenGl => ("OpenGL", p.status_warn),
     };
     div()
-        .px(px(7.0))
+        .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
         .bg(p.bg_input)
-        .text_size(px(10.5))
+        .font_family(mono)
+        .text_size(px(11.0))
         .text_color(color)
         .child(text)
+}
+
+fn loader_accent(loader: LoaderKind) -> gpui_kit::Hsla {
+    match loader {
+        LoaderKind::Fabric => parse_hsla("#D8C89E"),
+        LoaderKind::NeoForge => parse_hsla("#E08A54"),
+        LoaderKind::Forge => parse_hsla("#7BA4D9"),
+        LoaderKind::Quilt => parse_hsla("#B898E8"),
+        LoaderKind::Vanilla => parse_hsla("#3DD68C"),
+        _ => parse_hsla("#9BB0BF"),
+    }
 }

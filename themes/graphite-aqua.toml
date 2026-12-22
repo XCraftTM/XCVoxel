@@ -1,36 +1,36 @@
 id = "graphite-aqua"
 name = "XC Graphite Aqua"
-description = "Neutral dark graphite panels with cool Aqua highlights."
+description = "Neutral dark graphite panels with crisp Aqua accents"
 base = "dark"
 
 [colors]
-bg_void = "#121316"
-bg_base = "#18191C"
-bg_surface = "#202226"
-bg_elevated = "#282B30"
-bg_input = "#30343B"
+bg_void = "#0F1012"
+bg_base = "#141518"
+bg_surface = "#1B1D21"
+bg_elevated = "#23262C"
+bg_input = "#2A2E35"
 
-border_subtle = "#2A2E34"
-border_default = "#373C44"
-border_strong = "#49505B"
+border_subtle = "#ECEFF212"
+border_default = "#ECEFF21C"
+border_strong = "#ECEFF22E"
 
 accent_aqua = "#00D8F0"
 accent_aqua_hover = "#33E4F8"
-accent_aqua_soft = "#00D8F01E"
-accent_blue = "#3B9EFF"
+accent_aqua_soft = "#00D8F01A"
+accent_blue = "#4EA8DE"
 
-status_play = "#3DFF6E"
-status_play_hover = "#63FF8B"
-status_warn = "#FFB454"
-status_danger = "#FF6F91"
-status_info = "#4FB3FF"
+status_play = "#3DD68C"
+status_play_hover = "#52E09B"
+status_warn = "#E5A93B"
+status_danger = "#E5536B"
+status_info = "#4EA8DE"
 
-text_primary = "#E7EAED"
-text_secondary = "#A9B1B9"
-text_muted = "#737C86"
+text_primary = "#EAECEF"
+text_secondary = "#A1A8B0"
+text_muted = "#737B84"
 text_on_accent = "#071418"
 
 [shape]
 radius_sm = 6.0
-radius_md = 10.0
-radius_lg = 14.0
+radius_md = 8.0
+radius_lg = 12.0

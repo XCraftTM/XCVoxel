@@ -1,36 +1,36 @@
 id = "midnight-aqua"
 name = "XC Midnight Aqua"
-description = "Deep blue-black surfaces paired with vibrant Aqua and electric blue accents."
+description = "Deep blue-black obsidian surfaces with restrained Aqua highlights"
 base = "dark"
 
 [colors]
-bg_void = "#070A0E"
-bg_base = "#0A0E14"
-bg_surface = "#101720"
-bg_elevated = "#16202C"
-bg_input = "#1C2836"
+bg_void = "#060A10"
+bg_base = "#0A1019"
+bg_surface = "#101926"
+bg_elevated = "#162233"
+bg_input = "#1B2A3E"
 
-border_subtle = "#1B2734"
-border_default = "#243445"
-border_strong = "#32485E"
+border_subtle = "#E6F2F612"
+border_default = "#E6F2F61C"
+border_strong = "#E6F2F62E"
 
-accent_aqua = "#00E5FF"
-accent_aqua_hover = "#38EEFF"
-accent_aqua_soft = "#00E5FF1C"
-accent_blue = "#1E90FF"
+accent_aqua = "#00D8F0"
+accent_aqua_hover = "#33E4F8"
+accent_aqua_soft = "#00D8F01A"
+accent_blue = "#3B9EFF"
 
-status_play = "#2EE67A"
-status_play_hover = "#49F08D"
-status_warn = "#FFB454"
-status_danger = "#FF5C7C"
-status_info = "#38BDF8"
+status_play = "#3DD68C"
+status_play_hover = "#52E09B"
+status_warn = "#E5A93B"
+status_danger = "#E5536B"
+status_info = "#4EA8DE"
 
-text_primary = "#E6F2F6"
-text_secondary = "#9AB0BC"
-text_muted = "#637A88"
-text_on_accent = "#04131A"
+text_primary = "#E8F2F7"
+text_secondary = "#9BB0BF"
+text_muted = "#6C8294"
+text_on_accent = "#041219"
 
 [shape]
 radius_sm = 6.0
-radius_md = 10.0
-radius_lg = 14.0
+radius_md = 8.0
+radius_lg = 12.0

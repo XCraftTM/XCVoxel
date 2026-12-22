@@ -95,9 +95,9 @@ impl GraphicsBackend {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Auto => "Auto (Game Default)",
+            Self::Auto => "Auto (game default)",
             Self::Vulkan => "Vulkan",
-            Self::OpenGl => "OpenGL Fallback",
+            Self::OpenGl => "OpenGL fallback",
         }
     }
 

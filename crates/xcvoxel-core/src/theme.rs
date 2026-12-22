@@ -232,7 +232,7 @@ mod tests {
         assert!(default_theme.is_dark());
         assert_eq!(
             RgbaColor::parse_hex(&default_theme.colors.accent_aqua).unwrap(),
-            RgbaColor { r: 0x00, g: 0xE5, b: 0xFF, a: 0xFF }
+            RgbaColor { r: 0x00, g: 0xD8, b: 0xF0, a: 0xFF }
         );
     }
 

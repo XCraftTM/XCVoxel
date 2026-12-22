@@ -1,7 +1,7 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, TitleBar};
+use gpui_kit::component::{ActiveTheme as _, Icon, TitleBar};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, SharedString, Window, div, linear_color_stop, linear_gradient, px};
+use gpui_kit::{Context, FontWeight, SharedString, Window, div, px};
 
 use crate::state::{LauncherState, NavTab};
 use crate::theme_bridge::apply_theme;
@@ -27,8 +27,11 @@ impl XcVoxelShell {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.state.palette;
-        let search_hint = SharedString::from(self.state.t("search.placeholder").to_string());
-        let status_text = SharedString::from(self.state.t("status.idle").to_string());
+        let mono = cx.theme().mono_font_family.clone();
+        let search_label = SharedString::from(self.state.t("search.placeholder").to_string());
+        let status_label = SharedString::from(self.state.t("status.idle").to_string());
+        let sign_in_label = SharedString::from(self.state.t("account.sign_in").to_string());
+        let portable_label = SharedString::from(self.state.t("status.portable").to_string());
 
         TitleBar::new().child(
             div()
@@ -36,35 +39,28 @@ impl XcVoxelShell {
                 .items_center()
                 .justify_between()
                 .w_full()
-                .pr_2()
-                .gap_3()
-                // Left brand mark
+                .pr(px(8.0))
+                .gap(px(16.0))
+                // Left: flat geometric voxel mark + wordmark
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .size(px(20.0))
-                                .rounded(px(5.0))
-                                .bg(linear_gradient(
-                                    135.0,
-                                    linear_color_stop(p.accent_aqua, 0.0),
-                                    linear_color_stop(p.accent_blue, 1.0),
-                                ))
+                                .size(px(16.0))
+                                .rounded(px(4.0))
+                                .bg(p.accent_aqua)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(10.0))
-                                .font_weight(gpui_kit::FontWeight::EXTRA_BOLD)
-                                .text_color(p.text_on_accent)
-                                .child("XC"),
+                                .child(div().size(px(6.0)).rounded(px(1.5)).bg(p.bg_void)),
                         )
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child("XCVoxel"),
                         )
@@ -72,81 +68,94 @@ impl XcVoxelShell {
                             el.child(
                                 div()
                                     .px(px(6.0))
-                                    .py(px(1.0))
+                                    .py(px(2.0))
                                     .rounded(px(4.0))
-                                    .bg(p.accent_aqua_soft)
-                                    .text_size(px(10.0))
-                                    .text_color(p.accent_aqua)
-                                    .child("PORTABLE"),
+                                    .bg(p.bg_surface)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .font_family(mono.clone())
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(portable_label),
                             )
                         }),
                 )
-                // Center command search trigger
+                // Center: recessed search trigger with monospace keycaps
                 .child(
                     div()
                         .id("titlebar-search")
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .justify_between()
                         .w(px(320.0))
+                        .h(px(28.0))
                         .px(px(10.0))
-                        .py(px(3.5))
-                        .rounded(px(6.0))
+                        .rounded(px(p.radius_md))
                         .bg(p.bg_surface)
                         .border_1()
                         .border_color(p.border_subtle)
-                        .hover(move |s| s.border_color(p.border_strong))
-                        .text_size(px(11.5))
-                        .text_color(p.text_muted)
+                        .hover(move |s| s.bg(p.bg_elevated).border_color(p.border_default))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.active_tab = NavTab::Discover;
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::Search).size(px(12.0)))
-                        .child(search_hint),
-                )
-                // Right pills: task status + account placeholder
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
-                                .px(px(8.0))
-                                .py(px(2.5))
-                                .rounded(px(999.0))
-                                .bg(p.bg_surface)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .text_size(px(11.0))
-                                .text_color(p.text_secondary)
-                                .child(div().size(px(6.0)).rounded_full().bg(p.status_play))
-                                .child(status_text),
+                                .gap(px(8.0))
+                                .text_size(px(13.0))
+                                .text_color(p.text_muted)
+                                .child(Icon::new(IconName::Search).size(px(14.0)))
+                                .child(search_label),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap(px(4.0))
+                                .child(keycap("Ctrl", mono.clone(), p))
+                                .child(keycap("K", mono, p)),
+                        ),
+                )
+                // Right: quiet status readout + sign-in link (no glowing pills)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(p.text_secondary)
+                                .child(div().size(px(6.0)).rounded_full().bg(p.status_play))
+                                .child(status_label),
+                        )
+                        .child(div().w(px(1.0)).h(px(14.0)).bg(p.border_subtle))
+                        .child(
+                            div()
+                                .id("titlebar-account")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .px(px(8.0))
-                                .py(px(2.5))
-                                .rounded(px(999.0))
-                                .bg(p.bg_surface)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .text_size(px(11.0))
-                                .text_color(p.text_primary)
-                                .child(
-                                    Icon::new(IconName::User)
-                                        .size(px(12.0))
-                                        .text_color(p.accent_aqua),
-                                )
-                                .child("Account (Phase 1)"),
+                                .h(px(26.0))
+                                .rounded(px(p.radius_sm))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.active_tab = NavTab::Settings;
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::User).size(px(14.0)))
+                                .child(sign_in_label),
                         ),
                 ),
         )
@@ -154,7 +163,7 @@ impl XcVoxelShell {
 
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.state.palette;
-        let rail_w = px(64.0 * self.state.density_scale().clamp(0.95, 1.15));
+        let mono = cx.theme().mono_font_family.clone();
 
         let top_items = [
             (NavTab::Play, IconName::House, "nav.play"),
@@ -165,15 +174,15 @@ impl XcVoxelShell {
         ];
 
         let pinned: Vec<_> =
-            self.state.instances.iter().filter(|i| i.pinned).take(4).cloned().collect();
+            self.state.instances.iter().filter(|i| i.pinned).take(5).cloned().collect();
 
         div()
-            .w(rail_w)
+            .w(px(64.0))
             .h_full()
             .bg(p.bg_void)
             .border_r_1()
             .border_color(p.border_subtle)
-            .py_3()
+            .py(px(12.0))
             .flex()
             .flex_col()
             .items_center()
@@ -183,14 +192,14 @@ impl XcVoxelShell {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_1p5()
+                    .gap(px(4.0))
                     .w_full()
                     .children(top_items.into_iter().map(|(tab, icon, label_key)| {
                         self.render_rail_button(tab, icon, label_key, cx)
                     }))
                     .when(!pinned.is_empty(), |el| {
-                        el.child(div().w(px(28.0)).h(px(1.0)).my_2().bg(p.border_subtle)).children(
-                            pinned.into_iter().map(|inst| {
+                        el.child(div().w(px(24.0)).h(px(1.0)).my(px(8.0)).bg(p.border_subtle))
+                            .children(pinned.into_iter().map(|inst| {
                                 let initials: String = inst
                                     .name
                                     .split_whitespace()
@@ -198,38 +207,39 @@ impl XcVoxelShell {
                                     .take(2)
                                     .collect();
                                 let name_for_banner = inst.name.clone();
+                                let mono_inner = mono.clone();
                                 div()
                                     .id(SharedString::from(format!("rail-pin-{}", inst.id)))
                                     .size(px(36.0))
-                                    .rounded(px(p.radius_sm))
+                                    .rounded(px(p.radius_md))
                                     .bg(p.bg_surface)
                                     .border_1()
-                                    .border_color(p.border_default)
-                                    .hover(move |s| s.bg(p.bg_elevated).border_color(p.accent_aqua))
+                                    .border_color(p.border_subtle)
+                                    .hover(move |s| {
+                                        s.bg(p.bg_elevated)
+                                            .border_color(p.border_default)
+                                            .text_color(p.text_primary)
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .font_family(mono_inner)
                                     .text_size(px(11.0))
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(p.accent_aqua)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.state.active_tab = NavTab::Play;
-                                        this.state.status_banner = Some(format!(
-                                            "Selected pinned instance \"{name_for_banner}\""
-                                        ));
+                                        this.state.status_banner =
+                                            Some(format!("Selected {name_for_banner}"));
                                         cx.notify();
                                     }))
                                     .child(initials.to_uppercase())
-                            }),
-                        )
+                            }))
                     }),
             )
-            .child(self.render_rail_button(
-                NavTab::Settings,
-                IconName::Settings,
-                "nav.settings",
-                cx,
+            .child(div().flex().flex_col().items_center().gap(px(4.0)).w_full().child(
+                self.render_rail_button(NavTab::Settings, IconName::Settings, "nav.settings", cx),
             ))
     }
 
@@ -248,7 +258,7 @@ impl XcVoxelShell {
             .id(id)
             .relative()
             .w_full()
-            .h(px(44.0))
+            .h(px(40.0))
             .flex()
             .items_center()
             .justify_center()
@@ -262,25 +272,55 @@ impl XcVoxelShell {
                     div()
                         .absolute()
                         .left_0()
-                        .w(px(3.0))
-                        .h(px(22.0))
-                        .rounded_r(px(3.0))
+                        .w(px(2.0))
+                        .h(px(18.0))
+                        .rounded_r(px(2.0))
                         .bg(p.accent_aqua),
                 )
             })
             .child(
                 div()
-                    .size(px(40.0))
+                    .size(px(36.0))
                     .rounded(px(p.radius_md))
-                    .bg(if active { p.accent_aqua_soft } else { gpui_kit::transparent_black() })
-                    .hover(move |s| s.bg(if active { p.accent_aqua_soft } else { p.bg_surface }))
+                    .bg(if active { p.bg_elevated } else { gpui_kit::transparent_black() })
+                    .border_1()
+                    .border_color(if active {
+                        p.border_default
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(move |s| {
+                        s.bg(if active { p.bg_elevated } else { p.bg_surface })
+                            .text_color(p.text_primary)
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(if active { p.accent_aqua } else { p.text_secondary })
-                    .child(Icon::new(icon).size(px(19.0))),
+                    .text_color(if active { p.text_primary } else { p.text_muted })
+                    .child(Icon::new(icon).size(px(18.0))),
             )
     }
+}
+
+fn keycap(
+    label: &'static str,
+    mono: SharedString,
+    p: crate::theme_bridge::XcPalette,
+) -> impl IntoElement {
+    div()
+        .px(px(5.0))
+        .h(px(18.0))
+        .rounded(px(4.0))
+        .bg(p.bg_input)
+        .border_1()
+        .border_color(p.border_subtle)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(mono)
+        .text_size(px(11.0))
+        .text_color(p.text_secondary)
+        .child(label)
 }
 
 impl Render for XcVoxelShell {
@@ -294,8 +334,8 @@ impl Render for XcVoxelShell {
                 self,
                 IconName::User,
                 self.state.t("nav.skins"),
-                "Manage local Minecraft skins, Classic/Slim models, capes, and Mojang profile sync.",
-                "Scheduled for Phase 5 (Skins & Capes)",
+                "No skins saved yet",
+                "Sign in with a Minecraft account to manage skins, arm models, and capes from your local library",
             )
             .into_any_element(),
             NavTab::Stores => views::stores::render_stores(self, cx).into_any_element(),
@@ -303,8 +343,8 @@ impl Render for XcVoxelShell {
                 self,
                 IconName::Download,
                 self.state.t("nav.downloads"),
-                "Parallel HTTP/2 download queue, per-host rate limits, CAS blob cache metrics, and CurseForge browser-assist queue.",
-                "Scheduled for Phase 1 & Phase 3 (xcvoxel-net)",
+                "No active transfers",
+                "Game assets, Java runtimes, and mod downloads appear here with live progress and checksum status",
             )
             .into_any_element(),
             NavTab::Settings => views::settings::render_settings(self, cx).into_any_element(),
@@ -329,25 +369,38 @@ impl Render for XcVoxelShell {
                         .when_some(self.state.status_banner.clone(), |el, msg| {
                             el.child(
                                 div()
-                                    .px_5()
-                                    .py_2()
-                                    .bg(p.bg_elevated)
+                                    .px(px(24.0))
+                                    .h(px(36.0))
+                                    .bg(p.bg_surface)
                                     .border_b_1()
-                                    .border_color(p.border_default)
+                                    .border_color(p.border_subtle)
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
-                                            .text_color(p.accent_aqua)
-                                            .child(msg),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(p.accent_aqua),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(p.text_primary)
+                                                    .child(msg),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("dismiss-banner")
-                                            .text_size(px(11.0))
+                                            .text_size(px(12.0))
                                             .text_color(p.text_muted)
+                                            .hover(move |s| s.text_color(p.text_primary))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.state.status_banner = None;
