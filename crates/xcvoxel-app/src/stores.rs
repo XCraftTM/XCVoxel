@@ -6,9 +6,7 @@ use tracing::warn;
 use xcvoxel_core::{StoreConfigRecord, StoreKind, StoreTrustTier};
 use xcvoxel_plugin::{InstalledPlugin, PluginHost, PluginKind, plugin_store};
 use xcvoxel_store::StoreRegistry;
-use xcvoxel_store_builtin::{
-    AuthMethod, SecretNeed, build_store, built_in_key, probe_store, secret_need,
-};
+use xcvoxel_store_builtin::{AuthMethod, SecretNeed, build_store, probe_store, secret_need};
 
 use crate::error::{AppError, AppResult};
 use crate::launcher::Launcher;
@@ -65,15 +63,14 @@ impl Launcher {
         }
     }
 
-    /// The user's own key or token, otherwise the one of this build.
+    /// The user's key or token for a store.
     fn store_secret(&self, record: &StoreConfigRecord) -> Option<String> {
-        let own = self.secret(&secret_key(&record.id));
-        own.or_else(|| built_in_key(record.kind).map(str::to_string))
+        self.secret(&secret_key(&record.id))
     }
 
     /// Whether the user saved a key or token for a store.
     pub fn has_store_secret(&self, record: &StoreConfigRecord) -> bool {
-        self.secret(&secret_key(&record.id)).is_some()
+        self.store_secret(record).is_some()
     }
 
     /// Set up all stores and plugins again after something about them changed.
@@ -208,11 +205,9 @@ mod tests {
         let ids = |launcher: &Launcher| -> Vec<String> {
             launcher.registry().all().iter().map(|store| store.info().id.clone()).collect()
         };
-        if built_in_key(StoreKind::BuiltinCurseForge).is_none() {
-            assert_eq!(ids(&launcher), ["modrinth"]);
-            let problem = ("curseforge".to_string(), StoreProblem::NeedsSecret);
-            assert_eq!(launcher.store_problems(), [problem]);
-        }
+        assert_eq!(ids(&launcher), ["modrinth"]);
+        let problem = ("curseforge".to_string(), StoreProblem::NeedsSecret);
+        assert_eq!(launcher.store_problems(), [problem]);
         launcher.set_store_secret("curseforge", Some(" key ")).expect("secret");
         assert_eq!(ids(&launcher), ["modrinth", "curseforge"]);
         launcher.reorder_stores(&["curseforge".into(), "modrinth".into()]).expect("order");

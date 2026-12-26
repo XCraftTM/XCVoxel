@@ -42,7 +42,6 @@ async fn modrinth() {
         ContentType::ResourcePack,
         ContentType::Shader,
         ContentType::DataPack,
-        ContentType::Plugin,
     ] {
         let query = SearchQuery { sort: SortBy::Downloads, limit: 3, ..SearchQuery::new(content) };
         let page = store.search(&query).await.expect("search");
@@ -152,21 +151,6 @@ async fn technic() {
     let technic = store(&net, "technic", StoreKind::BuiltinTechnic);
     check_packs(technic.clone(), "tekkit legends").await;
     check_packs(technic, "https://www.technicpack.net/modpack/tekkitmain.552547").await;
-}
-
-#[tokio::test]
-#[ignore = "uses the real service"]
-async fn hangar() {
-    let net = net();
-    let hangar = store(&net, "hangar", StoreKind::BuiltinHangar);
-    let query = SearchQuery { text: "viaversion".into(), ..SearchQuery::new(ContentType::Plugin) };
-    let page = hangar.search(&query).await.expect("search");
-    let project = &page.items[0];
-    let details = hangar.project(&project.id).await.expect("project");
-    println!("{:?} {:?} {:?}", details.summary, details.links, details.license);
-    let versions =
-        hangar.versions(&project.id, ContentType::Plugin, &Target::default()).await.expect("v");
-    assert!(versions[0].files[0].hashes.sha256.is_some());
 }
 
 #[tokio::test]

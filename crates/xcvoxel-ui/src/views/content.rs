@@ -121,7 +121,6 @@ pub fn type_label(content: ContentType) -> &'static str {
         ContentType::Shader => "type.shaders",
         ContentType::DataPack => "type.data_packs",
         ContentType::World => "type.worlds",
-        ContentType::Plugin => "type.plugins",
     }
 }
 
@@ -142,7 +141,6 @@ pub fn kind_icon(content: ContentType) -> IconName {
         ContentType::Shader => IconName::Sparkles,
         ContentType::DataPack => IconName::Braces,
         ContentType::World => IconName::Globe,
-        ContentType::Plugin => IconName::Plug,
     }
 }
 
@@ -1203,7 +1201,8 @@ impl ContentTab {
 
 /// Minecraft versions a pack is made for, such as "Minecraft 1.21 – 1.21.4".
 pub fn made_for(pack: &ContentItem) -> Option<String> {
-    Some(format!("Minecraft {}", version_range(pack.mc_versions()?)))
+    let (oldest, newest) = pack.mc_versions()?;
+    Some(format!("Minecraft {}", version_range((&oldest, &newest))))
 }
 
 /// Shows that a pack is made for another Minecraft than the one of an instance.

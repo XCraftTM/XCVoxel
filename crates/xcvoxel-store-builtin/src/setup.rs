@@ -12,7 +12,6 @@ use crate::atlauncher::AtLauncher;
 use crate::curseforge::CurseForge;
 use crate::ftb::Ftb;
 use crate::github::GitHub;
-use crate::hangar::Hangar;
 use crate::modrinth::Modrinth;
 use crate::technic::{SolderStore, Technic};
 use crate::xcstore::{Manifest, XcStore, check_signature, check_url};
@@ -76,19 +75,11 @@ pub fn store_options(record: &StoreConfigRecord) -> StoreOptions {
     serde_json::from_str(&record.config_json).unwrap_or_default()
 }
 
-/// The key that came with this build. CurseForge gives one to projects it approved; it must not
-/// appear in the source code, so it is only set while official packages are built.
-pub fn built_in_key(kind: StoreKind) -> Option<&'static str> {
-    let is_curseforge = kind == StoreKind::BuiltinCurseForge;
-    let key = option_env!("XCVOXEL_CURSEFORGE_API_KEY").filter(|_| is_curseforge)?;
-    Some(key.trim()).filter(|key| !key.is_empty())
-}
-
 /// Whether the user has to give a key or token to a store.
 pub fn secret_need(record: &StoreConfigRecord) -> SecretNeed {
     let from = |optional| if optional { SecretNeed::Optional } else { SecretNeed::Required };
     match record.kind {
-        StoreKind::BuiltinCurseForge => from(built_in_key(record.kind).is_some()),
+        StoreKind::BuiltinCurseForge => SecretNeed::Required,
         StoreKind::BuiltinGitHub | StoreKind::Solder => SecretNeed::Optional,
         StoreKind::XcStoreV1 | StoreKind::ModrinthCompat => match store_options(record).auth {
             AuthMethod::None => SecretNeed::None,
@@ -113,7 +104,6 @@ pub fn build_store(
         StoreKind::BuiltinFtb => Arc::new(Ftb::new(net, record)),
         StoreKind::BuiltinAtLauncher => Arc::new(AtLauncher::new(net, record)),
         StoreKind::BuiltinTechnic => Arc::new(Technic::new(net, record)),
-        StoreKind::BuiltinHangar => Arc::new(Hangar::new(net, record)),
         StoreKind::BuiltinGitHub => Arc::new(GitHub::new(net, record, secret)),
         StoreKind::ModrinthCompat => {
             let base = record.base_url.as_deref().unwrap_or_default();

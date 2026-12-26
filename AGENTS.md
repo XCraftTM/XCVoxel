@@ -38,7 +38,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `crates/xcvoxel-launch` | Prepares and starts games, watches the process, explains crashes, sync groups |
 | `crates/xcvoxel-instance` | What is in an instance: mods and their metadata, content index, components, worlds, servers, screenshots, logs, `instance.toml` |
 | `crates/xcvoxel-store` | `StoreProvider`, registry and combined search, dependencies, updates, installing content |
-| `crates/xcvoxel-store-builtin` | Modrinth, CurseForge, FTB, ATLauncher, Technic, Hangar, GitHub, `xcstore-v1` |
+| `crates/xcvoxel-store-builtin` | Modrinth, CurseForge, FTB, ATLauncher, Technic, GitHub, `xcstore-v1` |
 | `crates/xcvoxel-plugin` | Sandboxed QuickJS plugins |
 | `crates/xcvoxel-pack` | Reads, installs, updates and exports modpacks, copies instances of other launchers |
 | `crates/xcvoxel-update` | Signed releases of the launcher and how each kind of installation is replaced |
@@ -59,7 +59,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 - **Files of instances are deleted with `Deletion`** (`xcvoxel-app/src/deletion.rs`), and from the interface with `XcVoxelShell::delete`. Windows does not move a folder while a file manager shows something inside of it, so the entries are moved one by one then. Where there is no recycle bin, the user is asked first.
 - **Crashes are explained in two steps.** `xcvoxel-launch` reads the text (`crash.rs`, `trace.rs`, `messages.rs`) and knows nothing about installed mods. `xcvoxel-app/src/diagnosis.rs` adds them: who owns a class (`xcvoxel-instance/src/mod_classes.rs`), what changed, and how suspicious each mod is. A new kind of crash needs a `CrashKind`, a text in `locales/`, and a test with a real report.
 - **Buttons for actions that need the internet** get `.needs_internet(state)`, and errors are shown through `LauncherState::explain`.
-- **Official builds** get `XCVOXEL_UPDATE_URL`, `XCVOXEL_UPDATE_KEY` and `XCVOXEL_CURSEFORGE_API_KEY` at compile time. Without them, the launcher does not look for updates and asks users for their own CurseForge key. `XCVOXEL_MSA_CLIENT_ID` replaces the client id for the Microsoft sign-in.
+- **Official builds** get `XCVOXEL_UPDATE_URL` and `XCVOXEL_UPDATE_KEY` at compile time. Without them, the launcher does not look for updates. CurseForge always needs a key of the user's own. `XCVOXEL_MSA_CLIENT_ID` replaces the client id for the Microsoft sign-in.
 - **Tests that need the network** are ignored by default. Those in `xcvoxel-launch/tests/live_launch.rs` start real games:
   ```bash
   cargo test -p xcvoxel-launch --test live_launch fabric_26_4 -- --ignored --nocapture

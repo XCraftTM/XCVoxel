@@ -160,6 +160,12 @@ UPDATE instances SET icon_path = CASE icon_path
 END;
 "#,
     },
+    Migration {
+        version: 6,
+        name: "no_server_plugins",
+        // Hangar only has plugins for servers, which instances cannot use.
+        sql: "DELETE FROM stores WHERE kind = 'builtin_hangar';",
+    },
 ];
 
 /// Switch the database to WAL mode.

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use xcvoxel_core::{ContentType, InstanceRecord, StoreConfigRecord};
 use xcvoxel_instance::content::{DISABLED_SUFFIX, detect_kind, import_file};
 use xcvoxel_instance::index::enabled_name;
-use xcvoxel_instance::{ContentIndex, ContentItem, ContentKind, InstanceError, TrackedFile};
+use xcvoxel_instance::{
+    ContentIndex, ContentItem, ContentKind, InstanceError, TrackedFile, pack_format,
+};
 use xcvoxel_net::DownloadProgress;
 use xcvoxel_store::install::{InstallReport, download_main_file, go_back, install_items};
 use xcvoxel_store::manual::{find_downloaded, import_downloaded};
@@ -38,11 +40,20 @@ pub fn target_of(inst: &InstanceRecord) -> Target {
 impl Launcher {
     /// Content of one kind. Reads many files, so call it on a worker thread.
     pub fn scan_content(&self, inst: &InstanceRecord, kind: ContentKind) -> Vec<ContentItem> {
+        self.learn_pack_formats(inst);
         self.inner.scanner.scan(&self.instance_dir(inst), &self.game_dir(inst), kind)
+    }
+
+    /// Packs are compared with the formats of the instance's Minecraft.
+    fn learn_pack_formats(&self, inst: &InstanceRecord) {
+        if let Ok(jar) = xcvoxel_launch::client_file(self.paths(), &inst.mc_version) {
+            pack_format::learn(&inst.mc_version, &jar);
+        }
     }
 
     /// Data packs of a single world.
     pub fn scan_world_packs(&self, inst: &InstanceRecord, world: &Path) -> Vec<ContentItem> {
+        self.learn_pack_formats(inst);
         let index = ContentIndex::new(&self.instance_dir(inst));
         self.inner.scanner.scan_dir(&world.join("datapacks"), ContentKind::DataPack, &index)
     }

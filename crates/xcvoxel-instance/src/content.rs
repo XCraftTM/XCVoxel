@@ -47,7 +47,7 @@ impl ContentKind {
             ContentType::ResourcePack => Some(Self::ResourcePack),
             ContentType::Shader => Some(Self::Shader),
             ContentType::DataPack => Some(Self::DataPack),
-            ContentType::Modpack | ContentType::World | ContentType::Plugin => None,
+            ContentType::Modpack | ContentType::World => None,
         }
     }
 
@@ -115,7 +115,7 @@ impl ContentItem {
     }
 
     /// The oldest and the newest Minecraft release a pack says it is made for.
-    pub fn mc_versions(&self) -> Option<(&'static str, &'static str)> {
+    pub fn mc_versions(&self) -> Option<(String, String)> {
         pack_format::releases_for(self.kind, self.pack_formats()?)
     }
 

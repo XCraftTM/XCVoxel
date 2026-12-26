@@ -66,11 +66,6 @@ impl Api {
         serde_json::from_slice(&bytes).map_err(|err| StoreError::InvalidAnswer(err.to_string()))
     }
 
-    pub async fn get_bytes(&self, path: &str, ttl: i64) -> StoreResult<Vec<u8>> {
-        let url = self.url(path, &[])?;
-        self.net.get_bytes_cached_with(&url, &self.headers, ttl).await.map_err(StoreError::from_net)
-    }
-
     pub async fn post<B: Serialize + Sync, T: DeserializeOwned>(
         &self,
         path: &str,

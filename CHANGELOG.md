@@ -8,7 +8,7 @@ The first version.
 
 ### Play
 - Instances in categories, sorted by drag and drop, with icons and backgrounds from Minecraft or your own pictures, notes and playtime.
-- Shortcuts on the desktop, in the Start menu or anywhere else start a game directly, also right into a world or onto a server (Windows and Linux).
+- Shortcuts on the desktop, in the Start menu or anywhere else start a game directly, also right into a world or onto a server.
 - Fabric, Quilt, NeoForge, Forge, LiteLoader, Cleanroom, Legacy Fabric, Babric and Ornithe, from the oldest Minecraft versions to 26.x.
 - The right Java version is installed automatically, or you choose one for each range of Minecraft versions. Memory, arguments, window, log, commands, environment and more can be set for all games, and for single instances.
 - The parts of an instance can be changed freely: Minecraft, LWJGL and the mod loader, OptiFine, LiteLoader next to Forge, JARs inside Minecraft's own, Java agents, and components in Prism's format.
@@ -23,7 +23,7 @@ The first version.
 - When you played in the last 7 days, 30 days or 12 months, for all instances and for single ones.
 
 ### Content
-- Mods, modpacks, resource packs, shaders, data packs, worlds and server plugins from Modrinth, CurseForge, FTB, ATLauncher, Technic, Hangar and GitHub, in one search or one by one.
+- Mods, modpacks, resource packs, shaders, data packs and worlds from Modrinth, CurseForge, FTB, ATLauncher, Technic and GitHub, in one search or one by one.
 - Filters for versions, loaders, categories, licenses and more, which can also leave things out.
 - Several projects or updates at once, with a look at everything that comes along before it is installed. A click anywhere on an entry marks it, and so do Space and Enter after the arrow keys led there.
 - Pages of projects with their facts: compatibility, links, creators, dependencies, activity on GitHub or Codeberg, and the security check of Modgrade.

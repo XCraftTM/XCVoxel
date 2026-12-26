@@ -34,7 +34,7 @@ XCVoxel looks for it at the pasted address, at `<address>/xcstore.json` and at t
 | `auth?` | See [Sign-in](#sign-in) |
 | `publicKeyEd25519?` | See [Signatures](#signatures) |
 | `capabilities?` | For `dynamic`: `hash_sha512` if `/hashes/lookup` exists, `updates` if `/updates` exists |
-| `contentTypes?` | `mod`, `modpack`, `resourcepack`, `shader`, `datapack`, `world`, `plugin`. Without it: `mod` and `modpack` |
+| `contentTypes?` | `mod`, `modpack`, `resourcepack`, `shader`, `datapack`, `world`. Without it: `mod` and `modpack` |
 
 Addresses may be relative to the manifest, or in a catalog, relative to the catalog.
 

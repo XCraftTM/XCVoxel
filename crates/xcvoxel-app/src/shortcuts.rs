@@ -12,14 +12,11 @@ use xcvoxel_net::{HashAlgorithm, hash_bytes};
 use crate::error::{AppError, AppResult, blocking};
 use crate::launcher::Launcher;
 
-/// Whether the launcher can create shortcuts on this system.
-pub const HAS_SHORTCUTS: bool = cfg!(any(windows, target_os = "linux"));
-
 /// Where a shortcut goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutPlace {
     Desktop,
-    /// Start menu of Windows, or the menu with all programs.
+    /// Start menu of Windows, menu with all programs, or the user's folder for them on macOS.
     Programs,
     Folder(PathBuf),
 }
@@ -77,7 +74,6 @@ impl Launcher {
         let icons = icons(instance_dir);
         [ShortcutPlace::Desktop, ShortcutPlace::Programs]
             .iter()
-            .filter(|_| HAS_SHORTCUTS)
             .filter_map(|place| fs::read_dir(place.folder()?).ok())
             .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
             .filter(|file| has_icon(file, &icons))
@@ -107,11 +103,13 @@ fn file_name(name: &str) -> String {
     format!("{name}.{}", system::EXTENSION)
 }
 
-/// Whether a file is a shortcut whose icon has a path that starts like this.
+/// Whether a file is a shortcut whose icon has a path that starts like this. On macOS, shortcuts
+/// are folders with a script.
 fn has_icon(file: &Path, start: &str) -> bool {
     const MAX_BYTES: u64 = 64 * 1024;
     let is_shortcut =
         file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(system::EXTENSION));
+    let file = &if cfg!(target_os = "macos") { file.join(SCRIPT) } else { file.to_path_buf() };
     if !is_shortcut || !fs::metadata(file).is_ok_and(|info| info.len() < MAX_BYTES) {
         return false;
     }
@@ -194,9 +192,10 @@ mod system {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod system {
     use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt as _;
 
     use directories::BaseDirs;
     use image::{ImageFormat, ImageResult};
@@ -216,21 +215,114 @@ mod system {
         Ok(icon.into_inner())
     }
 
-    #[cfg(target_os = "linux")]
     pub fn save(file: &Path, name: &str, args: &[String], icon: &Path) -> AppResult<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let program = crate::links::program().map_err(other)?;
         write_file_atomic(file, desktop_entry(name, &program, args, icon).as_bytes())?;
         // Desktops ask for this before they start something.
         let permissions = fs::Permissions::from_mode(0o755);
         fs::set_permissions(file, permissions).map_err(AppError::io(file))
     }
+}
 
-    #[cfg(not(target_os = "linux"))]
-    pub fn save(_: &Path, _: &str, _: &[String], _: &Path) -> AppResult<()> {
-        Err(other("shortcuts are not possible on this system"))
+/// A small program of its own, which only opens the launcher.
+#[cfg(target_os = "macos")]
+mod system {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use directories::UserDirs;
+
+    use super::*;
+
+    pub const EXTENSION: &str = "app";
+    pub const ICON: &str = "icns";
+
+    pub fn programs() -> Option<PathBuf> {
+        Some(UserDirs::new()?.home_dir().join("Applications"))
     }
+
+    pub fn icon(picture: &RgbaImage) -> image::ImageResult<Vec<u8>> {
+        icns(picture)
+    }
+
+    pub fn save(file: &Path, name: &str, args: &[String], icon: &Path) -> AppResult<()> {
+        let program = std::env::current_exe().map_err(other)?;
+        if file.exists() {
+            fs::remove_dir_all(file).map_err(AppError::io(file))?;
+        }
+        let contents = file.join("Contents");
+        write_file_atomic(&contents.join("Info.plist"), property_list(name).as_bytes())?;
+        let picture = fs::read(icon).map_err(AppError::io(icon))?;
+        write_file_atomic(&contents.join("Resources/icon.icns"), &picture)?;
+        let script = file.join(SCRIPT);
+        write_file_atomic(&script, start_script(&program, args, icon).as_bytes())?;
+        let permissions = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&script, permissions).map_err(AppError::io(&script))
+    }
+}
+
+/// Where the script of a shortcut for macOS is.
+const SCRIPT: &str = "Contents/MacOS/start";
+
+/// Starts the launcher. If it is open already, the new one hands over to it.
+#[cfg(any(test, target_os = "macos"))]
+fn start_script(program: &Path, args: &[String], icon: &Path) -> String {
+    let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+    let bundle = program.ancestors().find(|path| path.extension().is_some_and(|ext| ext == "app"));
+    let mut command = match bundle {
+        Some(bundle) => format!("open -n -a {} --args", quoted(&bundle.display().to_string())),
+        None => quoted(&program.display().to_string()),
+    };
+    for arg in args {
+        command += " ";
+        command += &quoted(arg);
+    }
+    let icon = icon.display().to_string().replace(char::is_control, " ");
+    format!("#!/bin/sh\n# {icon}\nexec {command}\n")
+}
+
+/// Tells macOS what the program is called, and that it needs no place in the Dock.
+#[cfg(any(test, target_os = "macos"))]
+fn property_list(name: &str) -> String {
+    let name = name.replace(char::is_control, " ").replace('&', "&amp;").replace('<', "&lt;");
+    let entries = [
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleName", &name),
+        ("CFBundleExecutable", "start"),
+        ("CFBundleIconFile", "icon"),
+        ("CFBundleInfoDictionaryVersion", "6.0"),
+    ];
+    let entries = entries.map(|(key, value)| format!("<key>{key}</key><string>{value}</string>\n"));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n{}<key>LSUIElement</key><true/>\n</dict></plist>\n",
+        entries.concat()
+    )
+}
+
+/// An icon for macOS: pictures in several sizes, each behind its name and length.
+#[cfg(any(test, target_os = "macos"))]
+fn icns(picture: &RgbaImage) -> image::ImageResult<Vec<u8>> {
+    use std::io::Cursor;
+
+    use image::ImageFormat;
+    use image::imageops::FilterType;
+
+    use crate::render::scaled;
+
+    let sizes = [("ic11", 32), ("ic12", 64), ("ic07", 128), ("ic08", 256), ("ic09", 512)];
+    let mut parts = Vec::new();
+    for (name, size) in sizes {
+        let picture = scaled(picture.clone(), (size, size), FilterType::Lanczos3);
+        let mut png = Cursor::new(Vec::new());
+        picture.write_to(&mut png, ImageFormat::Png)?;
+        parts.extend(name.bytes());
+        parts.extend((png.get_ref().len() as u32 + 8).to_be_bytes());
+        parts.extend(png.into_inner());
+    }
+    let length = (parts.len() as u32 + 8).to_be_bytes();
+    Ok([b"icns".as_slice(), &length, &parts].concat())
 }
 
 /// Description of a program in the format of Linux desktops.
@@ -283,7 +375,8 @@ mod tests {
         let shortcut = |name: &str, text: &str| {
             let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let file = tmp.path().join(file_name(name));
-            fs::write(&file, wide).expect("write");
+            let content = if cfg!(target_os = "macos") { file.join(SCRIPT) } else { file.clone() };
+            write_file_atomic(&content, &wide).expect("write");
             file
         };
         assert_eq!(free("Fabric 26.3: World?"), file_name("Fabric 26.3- World-"));
@@ -308,6 +401,49 @@ mod tests {
              Exec=\"/opt/x v\" \"--world\" \"50%% \\\\\"new\\\\\"\\\\\\\\\\\\$\"\n\
              Icon=/i.png\nCategories=Game;\n"
         );
+    }
+
+    #[test]
+    fn shortcuts_for_macos_open_the_launcher() {
+        let args = ["--launch", "id", "--world", "It's"].map(String::from);
+        let script = |program| start_script(Path::new(program), &args, Path::new("/a b/i.icns"));
+        assert_eq!(
+            script("/Applications/XCVoxel.app/Contents/MacOS/xcvoxel"),
+            "#!/bin/sh\n# /a b/i.icns\nexec open -n -a '/Applications/XCVoxel.app' --args \
+             '--launch' 'id' '--world' 'It'\\''s'\n"
+        );
+        assert!(script("/opt/x v/xcvoxel").contains("\nexec '/opt/x v/xcvoxel' '--launch'"));
+        assert!(property_list("A & B").contains("<string>A &amp; B</string>"));
+
+        let icon = icns(&RgbaImage::new(64, 64)).expect("icon");
+        assert_eq!(icon[4..8], (icon.len() as u32).to_be_bytes());
+    }
+
+    /// The system itself has to understand the files.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reads_what_was_written() {
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let icon = tmp.path().join("shortcut-1.icns");
+        let picture = RgbaImage::from_pixel(256, 256, image::Rgba([30, 200, 220, 255]));
+        fs::write(&icon, system::icon(&picture).expect("icon")).expect("write");
+        let file = tmp.path().join("Überleben & mehr.app");
+        // The second one takes the place of the first.
+        for _ in 0..2 {
+            system::save(&file, "Überleben & mehr", &["--launch".into()], &icon).expect("save");
+        }
+        assert!(has_icon(&file, &icons(tmp.path())));
+        let works = |program: &str, args: &[&str], file: &Path| {
+            let done = Command::new(program).args(args).arg(file).output().expect(program);
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+            String::from_utf8_lossy(&done.stdout).into_owned()
+        };
+        works("plutil", &["-lint"], &file.join("Contents/Info.plist"));
+        works("sh", &["-n"], &file.join(SCRIPT));
+        let about = works("sips", &["-g", "pixelWidth"], &icon);
+        assert!(about.contains("512"), "{about}");
     }
 
     /// Windows itself has to understand the file.

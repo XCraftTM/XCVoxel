@@ -114,7 +114,6 @@ fn topic(content: ContentType) -> &'static str {
         ContentType::ResourcePack => "resource-pack",
         ContentType::Shader => "minecraft-shaders",
         ContentType::DataPack => "datapack",
-        ContentType::Plugin => "minecraft-plugin",
         ContentType::Mod | ContentType::World => "minecraft-mod",
     }
 }
@@ -131,8 +130,6 @@ fn content_of(topics: &[String]) -> ContentType {
         ContentType::Shader
     } else if has("datapack") {
         ContentType::DataPack
-    } else if has("plugin") {
-        ContentType::Plugin
     } else {
         ContentType::Mod
     }
@@ -148,7 +145,6 @@ fn is_wanted(name: &str, content: ContentType) -> bool {
     }
     match content {
         ContentType::Mod => name.ends_with(".jar") || name.ends_with(".litemod"),
-        ContentType::Plugin => name.ends_with(".jar"),
         ContentType::Modpack => name.ends_with(".mrpack") || name.ends_with(".zip"),
         _ => name.ends_with(".zip"),
     }
@@ -209,7 +205,6 @@ impl GitHub {
             ContentType::ResourcePack,
             ContentType::Shader,
             ContentType::DataPack,
-            ContentType::Plugin,
         ];
         Self {
             info: info_from(record, content_types, StoreCapabilities::default()),

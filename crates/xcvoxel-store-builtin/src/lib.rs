@@ -5,7 +5,6 @@ mod atlauncher;
 mod curseforge;
 mod ftb;
 mod github;
-mod hangar;
 mod modrinth;
 mod setup;
 mod technic;
@@ -13,6 +12,5 @@ pub mod xcstore;
 
 pub use curseforge::GAME_ID as CURSEFORGE_GAME_ID;
 pub use setup::{
-    AuthMethod, SecretNeed, StoreOptions, build_store, built_in_key, probe_store, secret_need,
-    store_options,
+    AuthMethod, SecretNeed, StoreOptions, build_store, probe_store, secret_need, store_options,
 };

@@ -13,7 +13,7 @@ use xcvoxel_core::{ContentType, InstanceRecord, LoaderKind};
 use xcvoxel_instance::{ContentKind, worlds};
 use xcvoxel_store::{InstallPlan, InstallReport, PlannedItem, ProjectSummary, Version};
 
-use super::{modpack, pick_folder, review};
+use super::{modpack, review};
 use crate::backend;
 use crate::components::{hint, icon_plate, list_item, local_icon, u};
 use crate::shell::{Job, XcVoxelShell};
@@ -38,7 +38,6 @@ pub fn start(
 ) {
     match (wanted.project.content_type, instance) {
         (ContentType::Modpack, _) => modpack::open_project(shell, wanted, window, cx),
-        (ContentType::Plugin, _) => save_plugin(shell, wanted, window, cx),
         (_, None) => {
             let (then, project) = (shell.clone(), wanted.clone());
             pick_instance(shell, vec![wanted], window, cx, move |id, window, cx| {
@@ -185,7 +184,7 @@ fn pick_world(
                 .child(div().min_w_0().truncate().child(world.name.clone()))
                 .on_click(move |_, window, cx| {
                     window.close_dialog(cx);
-                    save_into(&shell, wanted.clone(), Some(&id), folder.clone(), window, cx);
+                    save_into(&shell, wanted.clone(), &id, folder.clone(), window, cx);
                 })
         });
         dialog.title(title.clone()).w(px(480.0)).child(
@@ -340,22 +339,21 @@ fn install_world(
     download(
         shell,
         wanted,
-        Some(id),
+        id,
         shown,
         window,
         cx,
         |launcher, inst, version, progress| async move {
-            let inst = inst.ok_or_else(|| xcvoxel_app::AppError::NoInstance(String::new()))?;
             launcher.install_world(&inst, &version, progress.callback()).await
         },
     );
 }
 
-/// Save the main file of a project into a folder.
+/// Save the main file of a project into a folder of an instance.
 fn save_into(
     shell: &Entity<XcVoxelShell>,
     wanted: Wanted,
-    id: Option<&str>,
+    id: &str,
     folder: PathBuf,
     window: &mut Window,
     cx: &mut App,
@@ -373,38 +371,27 @@ fn save_into(
     );
 }
 
-/// Server plugins do not belong into the game, so the user says where they should go.
-fn save_plugin(shell: &Entity<XcVoxelShell>, wanted: Wanted, window: &mut Window, cx: &mut App) {
-    let shell = shell.clone();
-    pick_folder(window, cx, move |folder, window, cx| {
-        save_into(&shell, wanted, None, folder, window, cx);
-    });
-}
-
 /// Find the version to use and hand it to `work` in a job. Shows `then` afterwards.
 fn download<F>(
     shell: &Entity<XcVoxelShell>,
     Wanted { project, version }: Wanted,
-    id: Option<&str>,
+    id: &str,
     then: Option<(String, InstanceTab)>,
     window: &mut Window,
     cx: &mut App,
-    work: impl FnOnce(
-        xcvoxel_app::Launcher,
-        Option<InstanceRecord>,
-        Version,
-        backend::ProgressSender,
-    ) -> F
+    work: impl FnOnce(xcvoxel_app::Launcher, InstanceRecord, Version, backend::ProgressSender) -> F
     + Send
     + 'static,
 ) where
     F: Future<Output = xcvoxel_app::AppResult<PathBuf>> + Send + 'static,
 {
     shell.update(cx, |shell, cx| {
-        let inst = id.and_then(|id| shell.state.instance(id).cloned());
+        let Some(inst) = shell.state.instance(id).cloned() else {
+            return;
+        };
         let name = project.title.clone();
         let title = shell.state.tf("install.download_job", &[("name", &name)]);
-        let mut job = shell.new_job(title, id);
+        let mut job = shell.new_job(title, Some(id));
         job.projects = vec![(project.store_id.clone(), project.id.clone())];
         job.error_title = shell.state.tf("install.failed", &[("name", &name)]);
         shell.start_job(
@@ -412,7 +399,7 @@ fn download<F>(
             |launcher, progress| async move {
                 let version = match version {
                     Some(version) => version,
-                    None => launcher.newest_version(inst.as_ref(), &project).await?,
+                    None => launcher.newest_version(Some(&inst), &project).await?,
                 };
                 work(launcher, inst, version, progress).await
             },

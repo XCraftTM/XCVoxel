@@ -457,7 +457,7 @@ impl DiscoverPage {
 
     /// Projects the results have to need, or contain if they are modpacks.
     fn needs(&self, state: &LauncherState, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.fine_search(cx) || self.shown.content == ContentType::Plugin {
+        if !self.fine_search(cx) {
             return None;
         }
         let p = state.palette;

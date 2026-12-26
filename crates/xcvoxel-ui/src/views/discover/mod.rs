@@ -297,7 +297,7 @@ fn belongs_into(content: ContentType, inst: &InstanceRecord) -> bool {
     match content {
         ContentType::Mod | ContentType::Shader => inst.loader != LoaderKind::Vanilla,
         ContentType::ResourcePack | ContentType::DataPack | ContentType::World => true,
-        ContentType::Modpack | ContentType::Plugin => false,
+        ContentType::Modpack => false,
     }
 }
 

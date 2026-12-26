@@ -320,7 +320,6 @@ fn description(kind: StoreKind) -> &'static str {
         StoreKind::BuiltinFtb | StoreKind::BuiltinAtLauncher | StoreKind::BuiltinTechnic => {
             "stores.about_packs"
         }
-        StoreKind::BuiltinHangar => "stores.about_hangar",
         StoreKind::BuiltinGitHub => "stores.about_github",
         StoreKind::XcStoreV1
         | StoreKind::ModrinthCompat

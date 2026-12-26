@@ -360,7 +360,6 @@ fn class_id(content: ContentType) -> u32 {
         ContentType::Modpack => 4471,
         ContentType::Shader => 6552,
         ContentType::DataPack => 6945,
-        ContentType::Plugin => 5,
     }
 }
 
@@ -371,7 +370,6 @@ fn class_content(class: Option<u32>) -> ContentType {
         Some(4471) => ContentType::Modpack,
         Some(6552) => ContentType::Shader,
         Some(6945) => ContentType::DataPack,
-        Some(5) => ContentType::Plugin,
         _ => ContentType::Mod,
     }
 }

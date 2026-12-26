@@ -44,6 +44,6 @@ pub use project_facts::{Repository, SecurityCheck, SecurityResult};
 pub use render::{render_player, scaled};
 pub use request::{OpenTarget, StartRequest, project_of_page};
 pub use self_update::{NewVersion, VERSION};
-pub use shortcuts::{HAS_SHORTCUTS, ShortcutPlace};
+pub use shortcuts::ShortcutPlace;
 pub use skins::SavedSkin;
 pub use xcvoxel_update::Restart;

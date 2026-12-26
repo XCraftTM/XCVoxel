@@ -104,14 +104,6 @@ impl Database {
                 accent: "#3B82F6",
             },
             DefaultStoreSpec {
-                id: "hangar",
-                name: "Hangar (PaperMC)",
-                kind: StoreKind::BuiltinHangar,
-                enabled: false,
-                priority: 60,
-                accent: "#38BDF8",
-            },
-            DefaultStoreSpec {
                 id: "github-releases",
                 name: "GitHub Releases",
                 kind: StoreKind::BuiltinGitHub,
@@ -676,7 +668,7 @@ mod tests {
     fn seeds_builtin_stores_and_supports_external_store_crud() {
         let db = Database::open_in_memory().expect("in-memory db");
         let stores = db.list_stores().expect("list stores");
-        assert_eq!(stores.len(), 7);
+        assert_eq!(stores.len(), 6);
         assert_eq!(stores[0].id, "modrinth");
         assert!(stores[0].enabled);
         assert_eq!(stores[1].id, "curseforge");
@@ -696,7 +688,7 @@ mod tests {
         };
         db.upsert_store(&custom).expect("upsert external store");
         let after = db.list_stores().expect("list after upsert");
-        assert_eq!(after.len(), 8);
+        assert_eq!(after.len(), 7);
         assert_eq!(after[1].id, "custom:community-mods");
 
         db.set_store_enabled("curseforge", false).expect("toggle store");

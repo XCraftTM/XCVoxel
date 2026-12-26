@@ -120,7 +120,6 @@ fn account_row(
     let kind = state.t(match account.kind {
         AccountKind::Microsoft => "accounts.microsoft",
         AccountKind::Offline => "accounts.offline",
-        AccountKind::AuthlibInjector { .. } => "accounts.custom",
     });
     let entity = cx.entity();
 

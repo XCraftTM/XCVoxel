@@ -18,7 +18,6 @@ use crate::vault::{OsKeyringVault, SecretVault};
 pub enum AccountKind {
     Microsoft,
     Offline,
-    AuthlibInjector { api_url: String },
 }
 
 /// Public account metadata persisted in `accounts.json`.
@@ -293,18 +292,6 @@ impl AccountManager {
                     uuid: completed.uuid,
                     access_token: completed.mc_access_token,
                     user_type: "msa".to_string(),
-                })
-            }
-            AccountKind::AuthlibInjector { .. } => {
-                let token = self
-                    .vault
-                    .get_secret(&mc_access_key(&account.id))?
-                    .ok_or(AuthError::ReauthRequired)?;
-                Ok(LaunchAuth {
-                    username: account.username,
-                    uuid: account.uuid,
-                    access_token: token,
-                    user_type: "mojang".to_string(),
                 })
             }
         }

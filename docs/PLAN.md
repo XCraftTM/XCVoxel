@@ -15,7 +15,7 @@
 
 1. **Modrinth App's modern visual polish & effortless UX** — clean left icon rail, unified Play hub with Quick-Play, rich Discover & project detail views, built-in skin & cape management, and intuitive content toggling.
 2. **Prism Launcher's performance, transparency & power-user depth** — instant startup, low idle RAM (~20–35 MB target), strict instance isolation, editable version component stacks (Minecraft, LWJGL, mod loaders, custom patches), worlds/servers/screenshots/logs managers, custom wrappers/commands, portable mode, and zero telemetry or ads.
-3. **First-class modularity & External Store extensibility** — built-in stores (Modrinth, CurseForge, FTB, ATLauncher, Technic, Hangar, GitHub Releases) use the *exact same* `StoreProvider` abstraction as external, self-hosted, or community plugin stores (including zero-code self-hosted HTTP registries and sandboxed third-party store plugins).
+3. **First-class modularity & External Store extensibility** — built-in stores (Modrinth, CurseForge, FTB, ATLauncher, Technic, GitHub Releases) use the *exact same* `StoreProvider` abstraction as external, self-hosted, or community plugin stores (including zero-code self-hosted HTTP registries and sandboxed third-party store plugins).
 4. **Modern 2026 Minecraft readiness** — native support for Minecraft's year-based releases (**26.1–26.4+**), **Java 25** auto-provisioning, **Generational ZGC** presets, **Vulkan vs. OpenGL** graphics backend toggles per instance, and updated save layouts (`world/players/data/`).
 5. **Signature XC Design System** — an **Aqua, Blue & Deep Black Dark Style** (midnight blue surfaces paired with crisp `#00D8F0` Aqua), plus modular `.toml` theme packs and selectable UI density (including Touch-friendly scaling).
 
@@ -87,7 +87,7 @@ flowchart TD
         AUTH["xcvoxel-auth (accounts, skins, keyring)"]
         PACK["xcvoxel-pack (modpacks, import, export)"]
         STORE["xcvoxel-store (search, dependencies, updates)"]
-        BUILTIN["xcvoxel-store-builtin (Modrinth, CurseForge, FTB, ATLauncher, Technic, Hangar, GitHub, xcstore-v1)"]
+        BUILTIN["xcvoxel-store-builtin (Modrinth, CurseForge, FTB, ATLauncher, Technic, GitHub, xcstore-v1)"]
         PLUG["xcvoxel-plugin (sandboxed QuickJS plugins)"]
         UPDATE["xcvoxel-update (signed releases)"]
         DB["xcvoxel-db (SQLite)"]
@@ -159,11 +159,10 @@ pub trait StoreProvider: Send + Sync {
 | Store | API / Protocol | Hashing / Identification | Special Handling |
 | :--- | :--- | :--- | :--- |
 | **Modrinth** | Labrinth REST v2 (`/v2/search`, `/v2/project`, `/v2/projects`, `/v2/version_files`, `/v2/version_files/update`) + v3 where needed | `sha512`, `sha1` | Descriptive `User-Agent`, strict 300 req/min token-bucket rate limiter, always prefer batch endpoints |
-| **CurseForge** | Core API v1 (`api.curseforge.com/v1`, gameId `432`, classIds: Mods `6`, Resource Packs `12`, Worlds `17`, Modpacks `4471`, Shaders `6552`, Data Packs `6945`) | Murmur2 (seed `1`, bytes `0x09`, `0x0A`, `0x0D`, `0x20` stripped) via `/v1/fingerprints/432` | Requires `x-api-key` (build-time key or user-entered key in Keyring); honors `allowModDistribution == false` / `downloadUrl == null` with a **Browser-Assist Queue** that opens URLs, watches the user's `Downloads` folder, verifies hash, and auto-imports! |
+| **CurseForge** | Core API v1 (`api.curseforge.com/v1`, gameId `432`, classIds: Mods `6`, Resource Packs `12`, Worlds `17`, Modpacks `4471`, Shaders `6552`, Data Packs `6945`) | Murmur2 (seed `1`, bytes `0x09`, `0x0A`, `0x0D`, `0x20` stripped) via `/v1/fingerprints/432` | Requires `x-api-key` (entered by the user, kept in the Keyring); honors `allowModDistribution == false` / `downloadUrl == null` with a **Browser-Assist Queue** that opens URLs, watches the user's `Downloads` folder, verifies hash, and auto-imports! |
 | **FTB** | `api.feed-the-beast.com/v1/modpacks/` | SHA-1 / file manifest | Public & private pack codes, custom `User-Agent`, delegates CF-hosted files cleanly |
 | **ATLauncher** | `api.atlauncher.com/v1/` & GraphQL v2 | SHA-1 / MD5 | Pack catalog + optional mod selection dialog during install |
 | **Technic / Solder** | `api.technicpack.net` + arbitrary self-hosted Solder URLs | MD5 / SHA-1 | Supports public, hidden (by slug), and token-protected private Solder packs |
-| **Hangar (PaperMC)** | `hangar.papermc.io/api/v1` | SHA-256 | Plugins & server-pack content discovery |
 | **GitHub Releases** | `api.github.com/repos/{owner}/{repo}/releases` | SHA-256 / asset match | Subscribe to any GitHub repo as a tracked external mod source with automatic update checks & optional GitHub PAT for higher rate limits |
 
 #### Tier 2: Zero-Code External Stores (Paste URL → Instant Store!)
@@ -415,7 +414,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] **`xcvoxel-net`:** Concurrent HTTP/2 download engine with progress events, retries with exponential backoff, per-host token-bucket rate limiter, SHA-1/SHA-256/SHA-512/MD5 verification, SQLite ETag/TTL offline cache, and CAS blob store with reflink/hardlink support.
 - [x] **`xcvoxel-java`:** Cross-platform JVM discovery (`PATH`, `JAVA_HOME`, Windows/Linux/macOS standard paths, Mojang runtime dirs), fast `release` + `java -version` probing, and auto-download from Mojang Piston Runtime & Eclipse Adoptium API v3 (**Java 8, 17, 21, 25**).
 - [x] **`xcvoxel-meta`:** Mojang Piston Meta v2 parser (version manifest, client JAR, asset index, OS/arch/feature library & argument rules, natives handling) + offline cache with ETags and SHA-1 checks.
-- [x] **`xcvoxel-auth`:** Microsoft OAuth2 Device Code → XBL → XSTS → Minecraft Services → Profile flow with OS Keyring secret storage (`keyring`, zero plaintext tokens), silent refresh, standard Java-compatible Offline UUID provider, and Authlib-Injector model support. *(Submit Mojang Azure Client ID review via `aka.ms/mce-reviewappid` when ready for public release.)*
+- [x] **`xcvoxel-auth`:** Microsoft OAuth2 Device Code → XBL → XSTS → Minecraft Services → Profile flow with OS Keyring secret storage (`keyring`, zero plaintext tokens), silent refresh and standard Java-compatible Offline UUID provider. *(Submit Mojang Azure Client ID review via `aka.ms/mce-reviewappid` when ready for public release.)*
 - [x] **`xcvoxel-launch`:** Isolated instance preparation, full launch argument builder, JVM flag presets (Generational ZGC for Java 21/25, G1GC, Low-RAM), **MC 26.x Vulkan/OpenGL `options.txt` graphics toggle**, Quick Play flags, safe path-traversal-guarded natives extraction, live stdout/stderr streaming, crash hint detection (including `VK_ERROR_DEVICE_LOST` -> 1-click OpenGL fallback), playtime recording, and Force Kill.
 - [x] **UI Wiring:** Accounts manager (Microsoft Device Code + Custom Client ID override + Offline), Java runtimes & RAM settings, live Mojang version creator, Downloads progress queue, Play hub launch/kill/running state, and live Console/Logs view.
 - [x] **Exit Criteria:** Verified live against Mojang Piston Meta v2 (`26.4.1` Java 25 & `1.21.11` Java 21) and cold end-to-end download + boot + live log capture + Force Kill of real Vanilla Minecraft **26.4.1**.
@@ -435,7 +434,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 
 ### Phase 4 — External Stores & Plugins — **Completed**
 - [x] `xcstore-v1`, static and dynamic, with optional signatures, and servers with Modrinth's API.
-- [x] FTB, ATLauncher, Technic and Solder, Hangar, GitHub Releases.
+- [x] FTB, ATLauncher, Technic and Solder, GitHub Releases.
 - [x] Sandboxed plugins for stores, events, themes and translations, types in `sdk/` and two examples in `plugins/`.
 - [x] Adding stores by address, installing plugins with a look at their permissions, plugin settings.
 
@@ -467,7 +466,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Hints when something needs the internet.
 - [x] Whole entries to click on, arrow keys in lists, and a pointing hand on everything clickable.
 - [x] Names and versions of files from other launchers are looked up, so updates always show from which version to which.
-- [x] Minecraft versions a pack is made for, from its formats (`pack_format.rs` lists them for each release).
+- [x] Minecraft versions a pack is made for, from its formats (`pack_format.rs` lists them for each release and asks the game about newer ones).
 - [x] How long games have been running, and exact times under the mouse.
 - [x] Logs that scroll sideways or break long lines.
 - [x] Groups, filters and sorting for screenshots.
@@ -480,17 +479,14 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Search for the mod behind a problem, by halves and with dependencies in mind.
 - [x] Playtime of the last 7 days, 30 days and 12 months.
 - [x] Several instances selected at once, and shortcuts that can be changed.
+- [x] Formats of packs for Minecraft versions that are newer than the launcher, read from the game's own file.
+- [x] Shortcuts to games on macOS, as small programs in `~/Applications` or on the desktop.
 - [x] Diagnosis of logs and crash reports, also those of Java itself: cause, suspicious mods with reasons, changes since the last good game, messages in groups.
 
 ### Open
 - [ ] Approval of the client id by Mojang. The Microsoft sign-in can only be tested to its end after that.
-- [ ] A CurseForge key for official builds, see [`packaging/README.md`](../packaging/README.md).
 - [ ] First run of the packages for Linux and macOS. The code is checked for both systems, but has only been used on Windows so far.
 - [ ] Flatpak, and packages for ARM.
-- [ ] The formats of packs in `pack_format.rs` need a new line for each Minecraft release that changes them.
-- [ ] Shortcuts to games on macOS.
-- [ ] A picture in the corner of the library.
-- [ ] Sign-in with Authlib-Injector for servers with their own accounts.
 
 ### Measured
 
@@ -512,7 +508,7 @@ Release build on Windows 11 with a Ryzen 7 9800X3D and a GeForce RTX 4070 SUPER,
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
 | **Mojang Azure Client ID approval delay (`403 Invalid app registration`)** | Blocks out-of-the-box Microsoft login for public users until approved | Request the review as soon as the repository is public; support other client ids at build time and in the settings; offline accounts work independently |
-| **CurseForge `allowModDistribution: false` & API Key ToS** | Certain popular CF mods cannot be downloaded directly via API | Comply strictly with CurseForge ToS; build a smooth Browser-Assist Queue watching the Downloads folder with automatic Murmur2 hash verification; support user-supplied API keys alongside an approved launcher key |
+| **CurseForge `allowModDistribution: false` & API Key ToS** | Certain popular CF mods cannot be downloaded directly via API | Comply strictly with CurseForge ToS; build a smooth Browser-Assist Queue watching the Downloads folder with automatic Murmur2 hash verification; support user-supplied API keys |
 | **GPUI pre-1.0 API churn or legacy GPU compatibility (e.g. old AMD HD 5000)** | Build breakages or inability to run on very old hardware | Pin exact `gpui` / `gpui-component` revisions; keep UI strictly thin over headless Rust crates; test early in Phase 0 on Windows & Linux and retain Tauri v2 as a zero-engine-rewrite contingency |
 | **Minecraft 26.x Vulkan driver crashes (`VK_ERROR_DEVICE_LOST`)** | Game crashes on window resize on affected GPU drivers | Provide first-class per-instance Vulkan/OpenGL override in Launch Settings + automatic Crash Analyzer detection with one-click OpenGL retry |
 | **Forge / NeoForge installer format drift across MC versions** | Loader installation breaks on new Minecraft drops | Keep `LoaderProvider` modular with both upstream installer processor execution and `meta.prismlauncher.org` fallback; cover real installer fixtures in CI |
@@ -528,7 +524,7 @@ Decided at the start:
 1. **UI Stack:** **Pure Rust with `gpui` + `gpui-component`** (with a Phase 0 validation gate covering startup speed, idle RAM, HiDPI/touch scaling, and Windows/Linux rendering; Tauri v2 remains a clean fallback thanks to the headless Rust core).
 2. **Tier-3 External Store Plugin Runtime:** **QuickJS (`rquickjs`)** with strict `plugin.toml` capability sandboxing (`net_hosts`, Keyring secrets, memory/time caps); optional WASM Component Model support deferred to a later phase.
 3. **Public-Clean External Stores Policy:** XCVoxel is a **public open-source launcher** and ships **zero hardcoded private or personal services**. Private/self-hosted stores are added exclusively by users at runtime via generic, open mechanisms (`xcstore-v1`, Modrinth-compatible endpoints with optional Bearer/OAuth/API-Key auth, or `.xcvplugin` adapters).
-4. **License & API Key Strategy:** **GPL-3.0-only** public repository. Use runtime/compile-time overrides for Microsoft MSA Client ID and CurseForge API key during development, and submit official XCVoxel approvals (`aka.ms/mce-reviewappid` and CurseForge Studio API) early in Phase 1 ahead of public releases.
+4. **License & API Key Strategy:** **GPL-3.0-only** public repository. The Microsoft client ID can be replaced at compile time and needs the approval of Mojang (`aka.ms/mce-reviewappid`). CurseForge needs a key of the user's own: XCVoxel has none, and applying for one is not planned.
 
 Decided along the way:
 

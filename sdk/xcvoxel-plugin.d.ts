@@ -54,7 +54,7 @@ export interface Response {
 }
 
 export type ContentType =
-  | "mod" | "modpack" | "resourcepack" | "shader" | "datapack" | "world" | "plugin";
+  | "mod" | "modpack" | "resourcepack" | "shader" | "datapack" | "world";
 export type Loader =
   | "fabric" | "quilt" | "forge" | "neoforge" | "liteloader"
   | "legacy_fabric" | "babric" | "ornithe";

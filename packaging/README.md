@@ -36,16 +36,6 @@ is signed, and the launcher only accepts releases with the right signature.
 3. Store `update.key` in a safe place outside of the repository, for example in a password manager.
    Without it, launchers that are already installed cannot get another update.
 
-## CurseForge without entering a key
-
-CurseForge only answers requests with a key. Users can enter their own one in the settings. To
-spare them that, a key for XCVoxel can be built into the packages:
-
-1. [Apply for a key](https://support.curseforge.com/en/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key)
-   for XCVoxel. CurseForge looks at the project and answers by mail.
-2. Add it to the secrets of the repository as `XCVOXEL_CURSEFORGE_API_KEY`. It must not appear in
-   the source code, and the terms do not allow to use the key of another project.
-
 ## Publish a version
 
 1. Raise `version` in `Cargo.toml`, run `cargo check`, and give the notes under `Unreleased` in

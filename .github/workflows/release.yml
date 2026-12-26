@@ -17,8 +17,6 @@ env:
   # Without the key, for example in a fork, the programs do not look for updates.
   XCVOXEL_UPDATE_KEY: ${{ vars.XCVOXEL_UPDATE_KEY }}
   XCVOXEL_UPDATE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update.json
-  # Without this key, users have to enter their own one to use CurseForge.
-  XCVOXEL_CURSEFORGE_API_KEY: ${{ secrets.XCVOXEL_CURSEFORGE_API_KEY }}
 
 jobs:
   packages:

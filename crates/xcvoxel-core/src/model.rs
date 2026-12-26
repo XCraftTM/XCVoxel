@@ -191,19 +191,11 @@ pub enum ContentType {
     Shader,
     DataPack,
     World,
-    Plugin,
 }
 
 impl ContentType {
-    pub const ALL: [Self; 7] = [
-        Self::Modpack,
-        Self::Mod,
-        Self::ResourcePack,
-        Self::Shader,
-        Self::DataPack,
-        Self::World,
-        Self::Plugin,
-    ];
+    pub const ALL: [Self; 6] =
+        [Self::Modpack, Self::Mod, Self::ResourcePack, Self::Shader, Self::DataPack, Self::World];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -213,7 +205,6 @@ impl ContentType {
             Self::Shader => "shader",
             Self::DataPack => "data_pack",
             Self::World => "world",
-            Self::Plugin => "plugin",
         }
     }
 }
@@ -274,7 +265,6 @@ pub enum StoreKind {
     BuiltinFtb,
     BuiltinAtLauncher,
     BuiltinTechnic,
-    BuiltinHangar,
     BuiltinGitHub,
     XcStoreV1,
     ModrinthCompat,
@@ -291,7 +281,6 @@ impl StoreKind {
             Self::BuiltinFtb => "builtin_ftb",
             Self::BuiltinAtLauncher => "builtin_atlauncher",
             Self::BuiltinTechnic => "builtin_technic",
-            Self::BuiltinHangar => "builtin_hangar",
             Self::BuiltinGitHub => "builtin_github",
             Self::XcStoreV1 => "xcstore_v1",
             Self::ModrinthCompat => "modrinth_compat",
@@ -307,7 +296,6 @@ impl StoreKind {
             "builtin_ftb" => Self::BuiltinFtb,
             "builtin_atlauncher" => Self::BuiltinAtLauncher,
             "builtin_technic" => Self::BuiltinTechnic,
-            "builtin_hangar" => Self::BuiltinHangar,
             "builtin_github" => Self::BuiltinGitHub,
             "modrinth_compat" => Self::ModrinthCompat,
             "solder" => Self::Solder,
@@ -323,7 +311,6 @@ impl StoreKind {
             | Self::BuiltinFtb
             | Self::BuiltinAtLauncher
             | Self::BuiltinTechnic
-            | Self::BuiltinHangar
             | Self::BuiltinGitHub => "Built-in",
             Self::XcStoreV1 => "xcstore-v1",
             Self::ModrinthCompat => "Modrinth API",

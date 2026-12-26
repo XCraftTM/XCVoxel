@@ -228,7 +228,6 @@ impl Modrinth {
             ContentType::ResourcePack,
             ContentType::Shader,
             ContentType::DataPack,
-            ContentType::Plugin,
         ];
         let capabilities = StoreCapabilities {
             batch_updates: true,
@@ -363,7 +362,6 @@ fn project_type(content: ContentType) -> &'static str {
         ContentType::ResourcePack => "resourcepack",
         ContentType::Shader => "shader",
         ContentType::DataPack => "datapack",
-        ContentType::Plugin => "plugin",
         ContentType::Mod | ContentType::World => "mod",
     }
 }
@@ -374,19 +372,16 @@ fn content_type(project_type: &str, loaders: &[String]) -> ContentType {
         "resourcepack" => ContentType::ResourcePack,
         "shader" => ContentType::Shader,
         "datapack" => ContentType::DataPack,
-        "plugin" => ContentType::Plugin,
-        // Data packs and plugins also appear as "mod"; the loaders tell them apart.
+        // Data packs also appear as "mod"; the loaders tell them apart.
         _ if loaders.is_empty() || loaders.iter().any(|name| parse_loader(name).is_some()) => {
             ContentType::Mod
         }
         _ if loaders.iter().any(|name| name == "datapack") => ContentType::DataPack,
-        _ if loaders.iter().any(|name| PLUGIN_LOADERS.contains(&name.as_str())) => {
-            ContentType::Plugin
-        }
         _ => ContentType::Mod,
     }
 }
 
+/// Servers that take plugins. Some mods are plugins as well.
 const PLUGIN_LOADERS: [&str; 6] = ["paper", "spigot", "bukkit", "purpur", "folia", "velocity"];
 
 fn loader_name(loader: LoaderKind) -> &'static str {
@@ -403,7 +398,6 @@ fn loader_filter(content: ContentType, loaders: &[LoaderKind]) -> Option<Vec<&'s
             Some(loaders.iter().map(|loader| loader_name(*loader)).collect())
         }
         ContentType::DataPack => Some(vec!["datapack"]),
-        ContentType::Plugin => Some(PLUGIN_LOADERS.to_vec()),
         _ => None,
     }
 }
@@ -651,7 +645,7 @@ impl StoreProvider for Modrinth {
 
     async fn filters(&self, content_type: ContentType) -> StoreResult<Vec<FilterGroup>> {
         let wanted = match content_type {
-            ContentType::DataPack | ContentType::Plugin => "mod",
+            ContentType::DataPack => "mod",
             other => project_type(other),
         };
         let tags: Vec<CategoryTag> = self.api.get("/tag/category", &[], LONG).await?;
@@ -784,13 +778,12 @@ mod tests {
     }
 
     #[test]
-    fn data_packs_and_plugins_are_told_apart_from_mods() {
+    fn data_packs_are_told_apart_from_mods() {
         let of = |loaders: &[&str]| {
             content_type("mod", &loaders.iter().map(ToString::to_string).collect::<Vec<_>>())
         };
         assert_eq!(of(&["fabric", "datapack"]), ContentType::Mod);
         assert_eq!(of(&["datapack"]), ContentType::DataPack);
-        assert_eq!(of(&["paper", "folia"]), ContentType::Plugin);
         assert_eq!(title_case("kitchen-sink"), "Kitchen Sink");
     }
 }

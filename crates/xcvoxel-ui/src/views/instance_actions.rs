@@ -6,7 +6,7 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Div, Entity, SharedString, Stateful, Window, div};
-use xcvoxel_app::{HAS_SHORTCUTS, ShortcutPlace};
+use xcvoxel_app::ShortcutPlace;
 use xcvoxel_core::InstanceRecord;
 use xcvoxel_launch::QuickPlay;
 
@@ -282,7 +282,7 @@ pub fn shortcut_menu(
 ) -> PopupMenu {
     let state = &shell.read(cx).state;
     let is_possible = |inst: &&InstanceRecord| goal.is_none() || supports_quick_play(inst);
-    let Some(inst) = state.instance(id).filter(|_| HAS_SHORTCUTS).filter(is_possible) else {
+    let Some(inst) = state.instance(id).filter(is_possible) else {
         return menu;
     };
     let (goal, name) = match goal {
