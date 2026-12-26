@@ -14,9 +14,10 @@ use xcvoxel_core::{
 use xcvoxel_instance::InstanceSettings;
 use xcvoxel_java::{JavaInstallation, ensure_java_runtime, probe_java_executable};
 use xcvoxel_meta::{
-    AssetIndex, ComponentPatch, InstallerRun, LaunchProfile, Library, LibraryFile, LoaderInstaller,
-    MINECRAFT_UID, MavenCoord, MojangMetaClient, RuleContext, TRAIT_LEGACY_FML, fetch_component,
-    fetch_loader, library_downloads, loader_versions, lwjgl_uid, preferred_version,
+    ArchKind, AssetIndex, ComponentPatch, InstallerRun, LaunchProfile, Library, LibraryFile,
+    LoaderInstaller, MINECRAFT_UID, MavenCoord, MojangMetaClient, OsKind, RuleContext,
+    TRAIT_LEGACY_FML, fetch_component, fetch_loader, library_downloads, loader_versions, lwjgl_uid,
+    lwjgl_version, preferred_version,
 };
 use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash, NetClient};
 
@@ -144,10 +145,16 @@ where
         profile.apply(&minecraft);
     }
     let uid = lwjgl_uid(&profile.libraries);
+    let mut system = RuleContext::current();
     if let Some(lwjgl) = own(uid) {
         profile.replace_lwjgl(&lwjgl);
     } else if let Some(version) = cfg.settings.lwjgl_version.as_deref().filter(|v| !v.is_empty()) {
         profile.replace_lwjgl(&fetch_component(net, uid, version).await?);
+    } else if (system.os, system.arch) == (OsKind::Linux, ArchKind::Arm64)
+        && let Some(version) = lwjgl_version(&profile.libraries, &system)
+    {
+        // Mojang has no files for these computers.
+        profile.replace_lwjgl(&fetch_component(net, uid, &version).await?);
     }
     let own_loader = cfg.instance.loader.component_uid().and_then(own);
     let (loader_version, installer) = apply_loader(net, cfg, own_loader, &mut profile).await?;
@@ -157,8 +164,8 @@ where
 
     // 2. Java
     on_stage(LaunchStage::CheckingJava);
-    let java =
-        find_java(net, cfg, &options.java, &profile, concurrency, on_progress.clone()).await?;
+    system.arch = profile.arch(&system);
+    let java = find_java(net, cfg, &options.java, &profile, &system, on_progress.clone()).await?;
     info!(java = %java.path.display(), version = %java.version_string, "selected Java runtime");
 
     // 3. Client JAR. The file name has to match `${version_name}`: Forge ignores the JAR of that
@@ -174,10 +181,9 @@ where
 
     // 4. Libraries
     on_stage(LaunchStage::DownloadingLibraries);
-    let ctx = RuleContext::current();
     let mut plan = LibraryPlan::default();
-    for library in profile.libraries.iter().filter(|library| library.is_allowed(&ctx)) {
-        plan.add(library, &ctx, &libraries_dir, &instance_dir)?;
+    for library in profile.libraries.iter().filter(|library| library.is_allowed(&system)) {
+        plan.add(library, &system, &libraries_dir, &instance_dir)?;
     }
     let local_dir = instance_dir.join("libraries");
     let own_jar = match &profile.main_jar {
@@ -367,7 +373,7 @@ async fn find_java<P>(
     cfg: &PrepareConfig,
     options: &JavaOptions,
     profile: &LaunchProfile,
-    concurrency: usize,
+    system: &RuleContext,
     on_progress: P,
 ) -> LaunchResult<JavaInstallation>
 where
@@ -390,7 +396,8 @@ where
         &cfg.paths,
         needed,
         profile.java_component.as_deref(),
-        concurrency,
+        system.arch.name(),
+        usize::from(cfg.launcher.max_concurrent_downloads).max(1),
         on_progress,
     )
     .await?)

@@ -5,8 +5,10 @@ use xcvoxel_net::NetClient;
 
 use super::{LIST_TTL_SECS, PROFILE_TTL_SECS};
 use crate::error::MetaResult;
+use crate::maven::MavenCoord;
 use crate::mojang::Library;
 use crate::profile::ComponentPatch;
+use crate::rules::RuleContext;
 
 const PRISM_META: &str = "https://meta.prismlauncher.org/v1";
 
@@ -117,6 +119,15 @@ pub fn lwjgl_uid(libraries: &[Library]) -> &'static str {
     } else {
         LWJGL3_UID
     }
+}
+
+/// The version of LWJGL in a list of libraries. Some list another one for macOS.
+pub fn lwjgl_version(libraries: &[Library], system: &RuleContext) -> Option<String> {
+    let allowed = libraries.iter().filter(|library| library.is_allowed(system));
+    let mut names = allowed.filter_map(|library| MavenCoord::parse(&library.name));
+    let is_lwjgl =
+        |name: &MavenCoord| name.group.starts_with("org.lwjgl") && name.artifact == "lwjgl";
+    names.find(is_lwjgl).map(|name| name.version)
 }
 
 #[cfg(test)]

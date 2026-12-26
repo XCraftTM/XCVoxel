@@ -14,7 +14,7 @@ use crate::mojang::{
     ArgumentEntry, Arguments, AssetIndexRef, DownloadArtifact, JavaVersionRef, Library,
     VersionDetails, VersionDownloads, default_legacy_jvm_args, resolve_argument_entries,
 };
-use crate::rules::RuleContext;
+use crate::rules::{ArchKind, OsKind, RuleContext};
 
 const PLAYER_NAME: &str = "${auth_player_name}";
 
@@ -209,6 +209,23 @@ impl LaunchProfile {
         self.apply(patch);
     }
 
+    /// The processor the game has files for. Older versions know nothing of ARM, but Windows and
+    /// macOS also run programs for Intel.
+    pub fn arch(&self, system: &RuleContext) -> ArchKind {
+        let names = match system.os {
+            OsKind::Windows => ["windows-arm64"; 2],
+            OsKind::Osx => ["macos-arm64", "osx-arm64"],
+            OsKind::Linux => return system.arch,
+        };
+        let is_for_arm = |library: &Library| {
+            let keys = library.natives.iter().flat_map(|natives| natives.keys());
+            let mut texts = keys.chain([&library.name]);
+            texts.any(|text| names.iter().any(|name| text.contains(name)))
+        };
+        let translated = system.arch == ArchKind::Arm64 && !self.libraries.iter().any(is_for_arm);
+        if translated { ArchKind::X64 } else { system.arch }
+    }
+
     fn prepend_libraries<'a>(&mut self, incoming: impl Iterator<Item = &'a Library>) {
         let incoming: Vec<Library> = incoming.cloned().collect();
         let mut keys = HashSet::new();
@@ -267,6 +284,7 @@ fn contains_argument(entries: &[ArgumentEntry], wanted: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loaders::lwjgl_version;
 
     fn vanilla(arguments: &str) -> VersionDetails {
         let json = format!(
@@ -315,6 +333,27 @@ mod tests {
         let ctx = RuleContext::current();
         assert_eq!(profile.resolve_jvm_args(&ctx), ["-cp", "${classpath}", "-Dfabric=1"]);
         assert_eq!(profile.resolve_game_args(&ctx), ["--demo"]);
+    }
+
+    #[test]
+    fn versions_without_files_for_arm_run_translated() {
+        let system = |os, arch| RuleContext { os, arch, ..RuleContext::current() };
+        let mut profile = LaunchProfile::from_vanilla(&vanilla(r#""arguments": {}"#));
+        let mac = system(OsKind::Osx, ArchKind::Arm64);
+        assert_eq!(profile.arch(&mac), ArchKind::X64);
+        assert_eq!(profile.arch(&system(OsKind::Windows, ArchKind::Arm64)), ArchKind::X64);
+        assert_eq!(profile.arch(&system(OsKind::Windows, ArchKind::X86)), ArchKind::X86);
+        // Linux gets files from somewhere else.
+        assert_eq!(profile.arch(&system(OsKind::Linux, ArchKind::Arm64)), ArchKind::Arm64);
+
+        let patch = br#"{"libraries": [
+            {"name": "org.lwjgl:lwjgl:3.2.1", "rules": [{"action": "allow", "os": {"name": "osx"}}]},
+            {"name": "org.lwjgl:lwjgl:3.2.2", "natives": {"osx-arm64": "natives-osx-arm64"}}]}"#;
+        profile.replace_lwjgl(&ComponentPatch::parse(patch).expect("patch"));
+        assert_eq!(profile.arch(&mac), ArchKind::Arm64);
+        let version = |os| lwjgl_version(&profile.libraries, &system(os, ArchKind::X64));
+        assert_eq!(version(OsKind::Osx).as_deref(), Some("3.2.1"));
+        assert_eq!(version(OsKind::Linux).as_deref(), Some("3.2.2"));
     }
 
     #[test]

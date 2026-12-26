@@ -50,6 +50,15 @@ impl ArchKind {
         }
     }
 
+    /// The name Rust uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X64 => "x86_64",
+            Self::Arm64 => "aarch64",
+        }
+    }
+
     pub fn bits_str(self) -> &'static str {
         match self {
             Self::X86 => "32",

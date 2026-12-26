@@ -14,7 +14,7 @@ mod system;
 pub mod trace;
 
 pub use crash::{CrashAction, CrashHint, CrashKind, analyze_crash, find_causes, read_crash_report};
-pub use error::{LaunchError, LaunchResult};
+pub use error::{LaunchError, LaunchResult, NEEDS_ROSETTA};
 pub use jvm::JvmPreset;
 pub use log_share::{scrub_log, share_log};
 pub use messages::{Header, Level, MessageGroup, group_messages};

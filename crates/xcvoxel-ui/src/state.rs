@@ -16,7 +16,7 @@ use xcvoxel_core::{
 use xcvoxel_db::DbResult;
 use xcvoxel_instance::{ContentKind, InstanceSettings};
 use xcvoxel_java::JavaInstallation;
-use xcvoxel_launch::{CrashHint, LaunchStage, LogStream};
+use xcvoxel_launch::{CrashHint, LaunchStage, LogStream, NEEDS_ROSETTA};
 use xcvoxel_meta::VersionManifestV2;
 use xcvoxel_net::{DownloadProgress, OFFLINE};
 use xcvoxel_plugin::InstalledPlugin;
@@ -474,7 +474,11 @@ impl LauncherState {
     /// An error as text for the user.
     pub fn explain(&self, err: &impl std::fmt::Display) -> String {
         let text = err.to_string();
-        let known = [(OFFLINE, "offline.error"), (IN_USE, "notice.in_use")];
+        let known = [
+            (OFFLINE, "offline.error"),
+            (IN_USE, "notice.in_use"),
+            (NEEDS_ROSETTA, "notice.needs_rosetta"),
+        ];
         match known.iter().find(|(message, _)| text.ends_with(message)) {
             Some((_, key)) => self.t(key).to_string(),
             None => text,

@@ -10,7 +10,8 @@ use xcvoxel_core::LoaderKind;
 use xcvoxel_net::NetClient;
 
 pub use prism::{
-    LWJGL2_UID, LWJGL3_UID, MINECRAFT_UID, PrismVersion, fetch_component, lwjgl_uid, prism_versions,
+    LWJGL2_UID, LWJGL3_UID, MINECRAFT_UID, PrismVersion, fetch_component, lwjgl_uid, lwjgl_version,
+    prism_versions,
 };
 
 use crate::error::MetaResult;

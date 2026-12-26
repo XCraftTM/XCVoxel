@@ -14,8 +14,8 @@ pub use installer::{InstallProfile, InstallerRun, LoaderInstaller, run_java};
 pub use libraries::library_downloads;
 pub use loaders::{
     LWJGL2_UID, LWJGL3_UID, LoaderBundle, LoaderVersion, MINECRAFT_UID, PrismVersion,
-    fetch_component, fetch_loader, loader_versions, lwjgl_uid, preferred_version, prism_versions,
-    supported_versions,
+    fetch_component, fetch_loader, loader_versions, lwjgl_uid, lwjgl_version, preferred_version,
+    prism_versions, supported_versions,
 };
 pub use maven::MavenCoord;
 pub use mojang::{

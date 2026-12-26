@@ -962,6 +962,7 @@ name = "English"
 "notice.save_failed" = "Could not save the change"
 "notice.delete_failed" = "Could not delete it"
 "notice.in_use" = "Another program still uses some of these files. Close it and try again. Others may be in the recycle bin already."
+"notice.needs_rosetta" = "This version was made for Intel processors and needs Rosetta from Apple. Enter this in the Terminal: softwareupdate --install-rosetta"
 "notice.job_failed" = "That did not work"
 
 # Shortcuts

@@ -22,6 +22,16 @@ impl JavaInstallation {
         let lower = self.arch.to_ascii_lowercase();
         lower.contains("64") || lower.contains("aarch64") || lower.contains("amd64")
     }
+
+    /// Whether it is made for a processor: `x86_64`, `aarch64` or `x86`, as Rust calls them.
+    pub fn is_for(&self, arch: &str) -> bool {
+        let own = match self.arch.to_ascii_lowercase().as_str() {
+            "amd64" | "x64" | "x86_64" => "x86_64",
+            "aarch64" | "arm64" => "aarch64",
+            _ => "x86",
+        };
+        own == arch
+    }
 }
 
 /// File in the folder of a runtime that is not complete yet.
@@ -94,14 +104,15 @@ pub fn detect_installations(paths: &LauncherPaths) -> Vec<JavaInstallation> {
 }
 
 /// Select an exact major-version JVM match (preferred for Minecraft compatibility).
-pub fn select_exact_runtime(
-    installations: &[JavaInstallation],
+pub fn select_exact_runtime<'a>(
+    installations: &'a [JavaInstallation],
     required_major: u32,
-) -> Option<&JavaInstallation> {
+    arch: &str,
+) -> Option<&'a JavaInstallation> {
     installations
         .iter()
-        .filter(|j| j.major == required_major)
-        .max_by_key(|j| (j.is_64_bit(), j.managed, j.version_string.clone()))
+        .filter(|j| j.major == required_major && j.is_for(arch))
+        .max_by_key(|j| (j.managed, j.version_string.clone()))
 }
 
 /// Inspect a `java` binary, preferring the fast `<home>/release` file before falling back
@@ -388,8 +399,9 @@ OpenJDK 64-Bit Server VM (build 25.412-b08, mixed mode)"#;
             },
         ];
 
-        assert_eq!(select_exact_runtime(&list, 25).unwrap().major, 25);
-        assert_eq!(select_exact_runtime(&list, 21).unwrap().major, 21);
-        assert!(select_exact_runtime(&list, 17).is_none());
+        assert_eq!(select_exact_runtime(&list, 25, "x86_64").unwrap().major, 25);
+        assert_eq!(select_exact_runtime(&list, 21, "x86_64").unwrap().major, 21);
+        assert!(select_exact_runtime(&list, 17, "x86_64").is_none());
+        assert!(select_exact_runtime(&list, 21, "aarch64").is_none());
     }
 }

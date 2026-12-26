@@ -320,12 +320,14 @@ pub async fn start_prepared_instance(
         command.env(if cfg!(windows) { "APPDATA" } else { "HOME" }, home);
     }
     // Closing the launcher must not take the game with it, so there is no `kill_on_drop`.
-    let mut child = command
-        .envs(linux_env)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(LaunchError::io(Path::new(&parts[0])))?;
+    let mut child =
+        command.envs(linux_env).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(
+            |err| match err.raw_os_error() {
+                // A program for Intel on a Mac that cannot run those.
+                Some(86) if cfg!(target_os = "macos") => LaunchError::NeedsRosetta,
+                _ => LaunchError::io(Path::new(&parts[0]))(err),
+            },
+        )?;
 
     let pid = child.id();
     let started_at = unix_now();

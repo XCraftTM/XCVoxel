@@ -9,8 +9,8 @@ use xcvoxel_auth::{
 use xcvoxel_core::GameOptions;
 use xcvoxel_instance::settings::split_command_line;
 use xcvoxel_java::{
-    JavaInstallation, component_for_java_major, detect_installations, ensure_java_runtime,
-    probe_java_executable,
+    JavaInstallation, arch_for_java, component_for_java_major, detect_installations,
+    ensure_java_runtime, probe_java_executable,
 };
 use xcvoxel_launch::jvm::build_gc_flags;
 use xcvoxel_meta::{MojangMetaClient, VersionManifestV2};
@@ -41,6 +41,7 @@ impl Launcher {
             self.paths(),
             major,
             component,
+            arch_for_java(major),
             concurrency,
             on_progress,
         );

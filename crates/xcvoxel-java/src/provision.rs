@@ -30,51 +30,46 @@ pub fn component_for_java_major(major: u32) -> Option<&'static str> {
     }
 }
 
-fn mojang_platform_key() -> &'static str {
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    {
-        "windows-arm64"
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86"))]
-    {
-        "windows-x86"
-    }
-    #[cfg(all(target_os = "windows", not(any(target_arch = "aarch64", target_arch = "x86"))))]
-    {
-        "windows-x64"
-    }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        "mac-os-arm64"
-    }
-    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
-    {
-        "mac-os"
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), target_arch = "x86"))]
-    {
-        "linux-i386"
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_arch = "x86")))]
-    {
-        "linux"
-    }
+/// The processor to install a Java version for. Java 8 and 16 were never made for Apple's
+/// processors or Windows on ARM, but both also run programs for Intel.
+pub fn arch_for_java(major: u32) -> &'static str {
+    let own = std::env::consts::ARCH;
+    let is_translated = own == "aarch64" && !cfg!(target_os = "linux") && major < 17;
+    if is_translated { "x86_64" } else { own }
 }
 
-fn adoptium_os_arch() -> (&'static str, &'static str) {
-    let os = if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "mac"
-    } else {
-        "linux"
+/// What Mojang calls this system on a processor. It has no Java for ARM on Linux.
+fn mojang_platform_key(arch: &str) -> Option<&'static str> {
+    Some(match (std::env::consts::OS, arch) {
+        ("windows", "aarch64") => "windows-arm64",
+        ("windows", "x86") => "windows-x86",
+        ("windows", _) => "windows-x64",
+        ("macos", "aarch64") => "mac-os-arm64",
+        ("macos", _) => "mac-os",
+        (_, "x86") => "linux-i386",
+        (_, "x86_64") => "linux",
+        _ => return None,
+    })
+}
+
+fn adoptium_os_arch(arch: &str) -> (&'static str, &'static str) {
+    let os = match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "mac",
+        _ => "linux",
     };
-    let arch = match std::env::consts::ARCH {
+    let arch = match arch {
         "aarch64" => "aarch64",
         "x86" => "x32",
         _ => "x64",
     };
     (os, arch)
+}
+
+/// Folder of a runtime. Those for another processor than the computer's have it in their name.
+fn runtime_dir(paths: &LauncherPaths, name: &str, arch: &str) -> PathBuf {
+    let is_own = arch == std::env::consts::ARCH;
+    paths.runtimes_dir().join(if is_own { name.into() } else { format!("{name}-{arch}") })
 }
 
 /// Ensure a compatible Java runtime of `required_major` is installed locally,
@@ -85,6 +80,7 @@ pub async fn ensure_java_runtime<F>(
     paths: &LauncherPaths,
     required_major: u32,
     preferred_component: Option<&str>,
+    arch: &str,
     max_concurrency: usize,
     on_progress: F,
 ) -> JavaResult<JavaInstallation>
@@ -96,14 +92,14 @@ where
         .await
         .unwrap_or_default();
 
-    if let Some(found) = select_exact_runtime(&existing, required_major) {
+    if let Some(found) = select_exact_runtime(&existing, required_major, arch) {
         return Ok(found.clone());
     }
 
     let component = preferred_component.or_else(|| component_for_java_major(required_major));
     if let Some(comp) = component {
-        match provision_mojang_runtime(net, paths, comp, max_concurrency, on_progress.clone()).await
-        {
+        let progress = on_progress.clone();
+        match provision_mojang_runtime(net, paths, comp, arch, max_concurrency, progress).await {
             Ok(installed) => return Ok(installed),
             Err(err) => {
                 warn!(component = comp, %err, "Mojang Java runtime provisioning failed; falling back to Eclipse Adoptium");
@@ -111,7 +107,12 @@ where
         }
     }
 
-    provision_adoptium_runtime(net, paths, required_major, on_progress).await
+    // Nobody has Java 16 for ARM. Games that ask for it also run with the next one.
+    let major = if arch == "aarch64" && required_major == 16 { 17 } else { required_major };
+    if let Some(found) = select_exact_runtime(&existing, major, arch) {
+        return Ok(found.clone());
+    }
+    provision_adoptium_runtime(net, paths, major, arch, on_progress).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,13 +156,14 @@ pub async fn provision_mojang_runtime<F>(
     net: &NetClient,
     paths: &LauncherPaths,
     component: &str,
+    arch: &str,
     max_concurrency: usize,
     on_progress: F,
 ) -> JavaResult<JavaInstallation>
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
-    let platform = mojang_platform_key();
+    let platform = mojang_platform_key(arch).unwrap_or(arch);
     let all: HashMap<String, HashMap<String, Vec<MojangRuntimeEntry>>> =
         net.get_json_cached(MOJANG_JAVA_RUNTIME_MANIFEST, 6 * 3600, None).await?;
 
@@ -178,7 +180,7 @@ where
         .get_json_cached(&entry.manifest.url, 30 * 24 * 3600, Some(&entry.manifest.sha1))
         .await?;
 
-    let runtime_root = paths.runtimes_dir().join(component);
+    let runtime_root = runtime_dir(paths, component, arch);
     begin(&runtime_root)?;
 
     let mut requests = Vec::new();
@@ -281,12 +283,14 @@ pub async fn provision_adoptium_runtime<F>(
     net: &NetClient,
     paths: &LauncherPaths,
     major: u32,
+    arch: &str,
     on_progress: F,
 ) -> JavaResult<JavaInstallation>
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
-    let (os, arch) = adoptium_os_arch();
+    let folder = runtime_dir(paths, &format!("temurin-{major}"), arch);
+    let (os, arch) = adoptium_os_arch(arch);
     let url = format!(
         "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?os={os}&architecture={arch}&image_type=jre"
     );
@@ -304,7 +308,7 @@ where
         .size(Some(pkg.size));
     net.download_batch(vec![archive], 1, on_progress).await?;
 
-    let dest_root = paths.runtimes_dir().join(format!("temurin-{major}"));
+    let dest_root = folder;
     let archive_for_extract = archive_path.clone();
     let dest_for_extract = dest_root.clone();
     let pkg_name = pkg.name.clone();

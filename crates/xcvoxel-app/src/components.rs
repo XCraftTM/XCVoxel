@@ -7,9 +7,9 @@ use serde_json::json;
 use xcvoxel_core::{InstanceRecord, LoaderKind, McVersion, ZipReader};
 use xcvoxel_instance::{Component, JarUse, set_agent_argument};
 use xcvoxel_meta::{
-    ComponentPatch, LWJGL2_UID, LWJGL3_UID, MINECRAFT_UID, MavenCoord, MojangMetaClient,
-    VersionDetails, fetch_component, fetch_loader, loader_versions, preferred_version,
-    prism_versions,
+    ComponentPatch, LWJGL2_UID, LWJGL3_UID, MINECRAFT_UID, MojangMetaClient, RuleContext,
+    VersionDetails, fetch_component, fetch_loader, loader_versions, lwjgl_version,
+    preferred_version, prism_versions,
 };
 use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash};
 
@@ -30,13 +30,6 @@ pub enum Part {
 fn lwjgl_uid(mc_version: &str) -> &'static str {
     let parse = |version: &str| version.parse::<McVersion>().ok();
     if parse(mc_version) < parse("1.13") { LWJGL2_UID } else { LWJGL3_UID }
-}
-
-fn own_lwjgl(details: &VersionDetails) -> Option<String> {
-    let names = details.libraries.iter().filter_map(|library| MavenCoord::parse(&library.name));
-    let is_lwjgl =
-        |name: &MavenCoord| name.group.starts_with("org.lwjgl") && name.artifact == "lwjgl";
-    names.into_iter().find(is_lwjgl).map(|name| name.version)
 }
 
 /// The component an instance uses instead of the published `part`, if it has one.
@@ -72,7 +65,10 @@ impl Launcher {
     ) -> AppResult<(Vec<String>, Option<String>)> {
         let details = MojangMetaClient::new().fetch_version_details(self.net(), mc_version).await?;
         let versions = prism_versions(self.net(), lwjgl_uid(mc_version)).await?;
-        Ok((versions.into_iter().map(|one| one.version).collect(), own_lwjgl(&details)))
+        Ok((
+            versions.into_iter().map(|one| one.version).collect(),
+            lwjgl_version(&details.libraries, &RuleContext::current()),
+        ))
     }
 
     /// Add a file the way it is meant to be used: descriptions of components as they are, Java
@@ -163,7 +159,10 @@ impl Launcher {
                 ("Minecraft", mc_version.clone(), ComponentPatch::parse(&raw)?)
             }
             Part::Lwjgl => {
-                let version = self.settings(inst)?.lwjgl_version.or_else(|| own_lwjgl(&details));
+                let version = self
+                    .settings(inst)?
+                    .lwjgl_version
+                    .or_else(|| lwjgl_version(&details.libraries, &RuleContext::current()));
                 let version = version.ok_or_else(nothing)?;
                 let patch = fetch_component(net, uid, &version).await?;
                 ("LWJGL", version, patch)

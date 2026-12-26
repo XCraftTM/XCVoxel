@@ -3,6 +3,9 @@ use thiserror::Error;
 
 pub type LaunchResult<T> = Result<T, LaunchError>;
 
+pub const NEEDS_ROSETTA: &str =
+    "this version needs Rosetta, which `softwareupdate --install-rosetta` installs";
+
 #[derive(Debug, Error)]
 pub enum LaunchError {
     #[error("core error: {0}")]
@@ -44,6 +47,9 @@ pub enum LaunchError {
 
     #[error("the command before the start failed: {0}")]
     PreLaunchCommand(String),
+
+    #[error("{NEEDS_ROSETTA}")]
+    NeedsRosetta,
 
     #[error("the log service answered: {0}")]
     LogUpload(String),

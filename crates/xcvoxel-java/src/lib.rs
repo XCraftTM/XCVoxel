@@ -11,6 +11,6 @@ pub use detect::{
 };
 pub use error::{JavaError, JavaResult};
 pub use provision::{
-    MOJANG_JAVA_RUNTIME_MANIFEST, component_for_java_major, ensure_java_runtime,
+    MOJANG_JAVA_RUNTIME_MANIFEST, arch_for_java, component_for_java_major, ensure_java_runtime,
     provision_adoptium_runtime, provision_mojang_runtime,
 };
