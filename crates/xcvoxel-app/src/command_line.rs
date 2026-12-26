@@ -100,15 +100,15 @@ mod system {
     }
 
     /// Tell running programs that variables changed. Otherwise terminals would only notice after
-    /// the next sign-in.
+    /// the next sign-in. This takes seconds if one of them does not answer, so nobody waits for it.
     pub fn announce() -> io::Result<()> {
         // .NET does it after each change, even when there was nothing to remove.
         let script = "[Environment]::SetEnvironmentVariable('XCVOXEL_CHANGED', $null, 'User')";
         Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()?;
-        Ok(())
+            .spawn()
+            .map(drop)
     }
 
     #[cfg(test)]
