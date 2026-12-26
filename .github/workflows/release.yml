@@ -42,6 +42,8 @@ jobs:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install build dependencies
         if: runner.os == 'Linux'
@@ -51,7 +53,7 @@ jobs:
             pkg-config libfontconfig1-dev libfreetype6-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libwayland-dev libvulkan-dev libfuse2 flatpak flatpak-builder elfutils
+            libwayland-dev libvulkan-dev libfuse2 flatpak
 
       - name: Install packaging tools
         run: |
@@ -95,11 +97,18 @@ jobs:
           chmod 755 "$tools/AppRun-${ARCH}"
           cargo packager --release --formats deb,appimage --packages xcvoxel-ui
           cargo generate-rpm -p crates/xcvoxel-ui -o dist/
+
+      - name: Package for Flatpak
+        if: runner.os == 'Linux'
+        run: |
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse \
-            --repo=target/flatpak target/flatpak-build packaging/linux/dev.xcrafttm.xcvoxel.yml
+          # The builder of this Ubuntu is too old for the newest runtime.
+          flatpak install --user --noninteractive flathub org.flatpak.Builder
+          dbus-run-session -- flatpak run org.flatpak.Builder --user --install-deps-from=flathub \
+            --disable-rofiles-fuse --repo=target/flatpak target/flatpak-build \
+            packaging/linux/dev.xcrafttm.xcvoxel.yml
           flatpak build-bundle target/flatpak "dist/xcvoxel_${VERSION}_${ARCH}.flatpak" \
-            dev.xcrafttm.xcvoxel
+            dev.xcrafttm.xcvoxel stable
 
       - name: Package for macOS
         if: runner.os == 'macOS'
@@ -107,20 +116,23 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli --target "$target"
           done
-          mkdir -p target/universal
+          # Where cargo-packager looks for programs for both processors.
+          both=target/universal-apple-darwin/release
+          mkdir -p "$both"
           for program in xcvoxel xcvoxel-cli; do
-            lipo -create -output "target/universal/$program" \
+            lipo -create -output "$both/$program" \
               "target/aarch64-apple-darwin/release/$program" \
               "target/x86_64-apple-darwin/release/$program"
           done
-          cargo packager --formats app,dmg --packages xcvoxel-ui \
-            --target universal-apple-darwin --binaries-dir "$PWD/target/universal"
+          cargo packager --release --formats app,dmg --packages xcvoxel-ui \
+            --target universal-apple-darwin
           cargo xtask mac-update dist/XCVoxel.app "dist/xcvoxel_${VERSION}_universal.app.zip"
           codesign --verify --deep --strict dist/XCVoxel.app
           XCVOXEL_DATA_DIR="$RUNNER_TEMP/data" \
             dist/XCVoxel.app/Contents/MacOS/xcvoxel --smoke-exit-ms 5000
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: packages-${{ matrix.os }}
           if-no-files-found: error
