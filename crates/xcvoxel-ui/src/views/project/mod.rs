@@ -3,6 +3,7 @@
 mod cards;
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -104,12 +105,18 @@ impl ProjectPage {
 
     fn load(store: &str, id: &str, cx: &mut Context<Self>) -> Task<()> {
         let (launcher, store, id) = (backend::launcher(cx), store.to_string(), id.to_string());
-        let work = async move {
-            let details = launcher.registry().get(&store)?.project(&id).await?;
-            let description = RichText::read(&details.body);
-            Ok((details, description))
+        let question = move || {
+            let (launcher, store, id) = (launcher.clone(), store.clone(), id.clone());
+            async move {
+                let details = launcher.registry().get(&store)?.project(&id).await?;
+                let description = RichText::read(&details.body);
+                Ok((details, description))
+            }
         };
-        backend::run(cx, work, |this, loaded: AppResult<_>, cx| {
+        backend::ask(cx, Duration::ZERO, question, |this, loaded: AppResult<_>, is_new, cx| {
+            if !is_new && loaded.is_err() {
+                return;
+            }
             let (details, description) = match loaded {
                 Ok((details, description)) => (Ok(details), Some(description)),
                 Err(err) => (Err(err), None),

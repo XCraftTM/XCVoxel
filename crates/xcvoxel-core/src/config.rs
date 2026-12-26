@@ -173,7 +173,7 @@ impl Default for LauncherConfig {
             playtime: PlaytimeConfig::default(),
             java_paths: BTreeMap::new(),
             use_hardlinks: true,
-            max_concurrent_downloads: 8,
+            max_concurrent_downloads: 32,
             download_folder: None,
             waits_for_approval: false,
             look_for_updates: true,

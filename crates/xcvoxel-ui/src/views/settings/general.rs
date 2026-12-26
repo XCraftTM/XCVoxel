@@ -34,7 +34,7 @@ const MOTIONS: [(Motion, &str); 3] = [
     (Motion::None, "settings.motion_none"),
 ];
 
-const PARALLEL_DOWNLOADS: [u8; 4] = [4, 8, 16, 32];
+const PARALLEL_DOWNLOADS: [u8; 4] = [8, 16, 32, 64];
 
 pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
     let state = &shell.state;

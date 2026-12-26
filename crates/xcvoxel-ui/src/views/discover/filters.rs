@@ -560,7 +560,7 @@ impl DiscoverPage {
             group(FilterKind::Environment, Ways::On),
         ];
         let second = [
-            self.groups_task.is_some().then(|| outline(p)),
+            (self.groups_task.is_some() && self.groups.is_empty()).then(|| outline(p)),
             group(FilterKind::Category, Ways::Both),
             group(FilterKind::Feature, Ways::Both),
             group(FilterKind::Resolution, Ways::Both),

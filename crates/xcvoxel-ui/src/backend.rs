@@ -11,7 +11,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use xcvoxel_app::Launcher;
-use xcvoxel_net::DownloadProgress;
+use xcvoxel_net::{DownloadProgress, from_disk};
 
 struct Backend {
     launcher: Launcher,
@@ -92,6 +92,31 @@ pub fn run<V: 'static, T: Send + 'static>(
             done(view, result, cx);
             cx.notify();
         });
+    })
+}
+
+/// Ask stores something. What they said the last time is there at once and comes first, then
+/// what they say now, after `pause`. The view is told whether an answer is the new one.
+pub fn ask<V: 'static, T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+    cx: &mut Context<V>,
+    pause: Duration,
+    question: impl Fn() -> F,
+    answered: impl Fn(&mut V, T, bool, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let old = start(cx, from_disk(question()));
+    let question = question();
+    let new = start(cx, async move {
+        tokio::time::sleep(pause).await;
+        question.await
+    });
+    cx.spawn(async move |this, cx| {
+        for (answer, is_new) in [(old, false), (new, true)] {
+            let answer = answer.await;
+            let _ = this.update(cx, |view, cx| {
+                answered(view, answer, is_new, cx);
+                cx.notify();
+            });
+        }
     })
 }
 

@@ -7,7 +7,7 @@ use wiremock::matchers::{header, header_exists, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use xcvoxel_net::{
     DownloadProgress, DownloadRequest, ExpectedHash, HashAlgorithm, Headers, NetClient, NetError,
-    hash_bytes,
+    from_disk, hash_bytes,
 };
 
 /// Nothing listens here.
@@ -88,6 +88,27 @@ async fn cached_answers_survive_an_outage_but_not_a_404() {
     drop(server);
     let offline: Vec<u8> = net.get_json_cached(&url, 0, None).await.expect("offline");
     assert_eq!(offline, [1, 2]);
+}
+
+#[tokio::test]
+async fn old_answers_come_from_the_disk_without_a_request() {
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let answer = ResponseTemplate::new(200).set_body_string("old");
+    Mock::given(path("/project")).respond_with(answer).expect(1).mount(&server).await;
+    let net = client(&tmp);
+    let url = format!("{}/project", server.uri());
+    // Already too old when it arrives.
+    let ask = |url: String| {
+        let net = net.clone();
+        async move { net.get_bytes_cached_with(&url, &Headers::new(), 0).await }
+    };
+
+    assert!(matches!(from_disk(ask(url.clone())).await, Err(NetError::Offline)));
+    ask(url.clone()).await.expect("answer");
+    assert_eq!(from_disk(ask(url.clone())).await.expect("from the disk"), b"old");
+    assert!(matches!(from_disk(net.get_bytes(&url)).await, Err(NetError::Offline)));
+    assert!(net.is_online());
 }
 
 #[tokio::test]

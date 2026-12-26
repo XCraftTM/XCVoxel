@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::{Host, Url};
 use xcvoxel_core::{ContentType, StoreConfigRecord, parse_rfc3339};
-use xcvoxel_net::{FileHashes, Headers, NetClient};
+use xcvoxel_net::{FileHashes, Headers, NetClient, NetError, is_from_disk};
 use xcvoxel_store::{
     Category, Creator, DependencyKind, FileSource, FilterGroup, FormattedText, GalleryImage,
     LinkKind, LocalFile, ProjectDetails, ProjectSummary, ReleaseChannel, SearchPage, SearchQuery,
@@ -443,6 +443,8 @@ impl XcStore {
     async fn ask<T: DeserializeOwned>(&self, question: Question) -> StoreResult<T> {
         match &self.source {
             Source::Server(api) => api.get(&question.path, &question.params, question.ttl).await,
+            // Nobody knows whether a plugin needs the internet for its answer.
+            Source::Script(_) if is_from_disk() => Err(StoreError::from_net(NetError::Offline)),
             Source::Script(script) => {
                 let answer = script.call(question.function, question.args).await?;
                 serde_json::from_value(answer).map_err(|err| {
@@ -480,7 +482,10 @@ impl XcStore {
         let catalog: Catalog = serde_json::from_slice(&bytes)
             .map_err(|err| StoreError::InvalidAnswer(err.to_string()))?;
         let catalog = Arc::new(catalog);
-        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), catalog.clone()));
+        if !is_from_disk() {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), catalog.clone()));
+        }
         Ok(Some(catalog))
     }
 

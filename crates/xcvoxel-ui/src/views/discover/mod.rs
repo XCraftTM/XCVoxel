@@ -48,11 +48,15 @@ pub struct DiscoverPage {
     needs_task: Option<Task<()>>,
     page: usize,
     results: Option<UnifiedSearch>,
+    /// The results are what the stores said the last time, until they answer.
+    is_old: bool,
     /// How many searches there were, and when the results of the last one arrived.
     arrived: (usize, Instant),
     /// The results came without a connection, so there are more once it is back.
     is_offline: bool,
     task: Option<Task<()>>,
+    /// Loads the page of the project the mouse rests on.
+    ahead: Option<backend::Work<()>>,
     /// Projects in the instance, as `(store id, project id)`.
     installed: HashSet<(String, String)>,
     seen_files: Option<u64>,
@@ -111,9 +115,11 @@ impl DiscoverPage {
             needs_task: None,
             page: 0,
             results: None,
+            is_old: false,
             arrived: (0, Instant::now()),
             is_offline: false,
             task: None,
+            ahead: None,
             installed: HashSet::new(),
             seen_files: None,
             installed_task: None,
@@ -207,14 +213,22 @@ impl DiscoverPage {
             return;
         };
         let (launcher, content) = (backend::launcher(cx), self.shown.content);
-        let work = async move {
-            let registry = launcher.registry();
-            registry.get(&store).ok()?.filters(content).await.ok()
+        let question = move || {
+            let (launcher, store) = (launcher.clone(), store.clone());
+            async move {
+                let registry = launcher.registry();
+                registry.get(&store).ok()?.filters(content).await.ok()
+            }
         };
-        self.groups_task = Some(backend::run(cx, work, |this, groups, _| {
-            this.groups_task = None;
-            this.groups = groups.unwrap_or_default();
-        }));
+        self.groups_task =
+            Some(backend::ask(cx, Duration::ZERO, question, |this, groups, is_new, _| {
+                if is_new {
+                    this.groups_task = None;
+                }
+                if let Some(groups) = groups {
+                    this.groups = groups;
+                }
+            }));
     }
 
     fn query(&self, cx: &Context<Self>) -> SearchQuery {
@@ -255,17 +269,28 @@ impl DiscoverPage {
 
     fn request(&mut self, pause: Duration, cx: &mut Context<Self>) {
         let (query, store, launcher) = (self.query(cx), self.store(cx), backend::launcher(cx));
-        let work = async move {
-            tokio::time::sleep(pause).await;
-            launcher.registry().search(&query, store.as_deref()).await
+        let question = move || {
+            let (launcher, query, store) = (launcher.clone(), query.clone(), store.clone());
+            async move { launcher.registry().search(&query, store.as_deref()).await }
         };
-        self.task = Some(backend::run(cx, work, |this, found, cx| {
-            this.task = None;
-            this.is_offline = !this.shell.read(cx).state.is_online();
+        self.is_old = false;
+        self.task = Some(backend::ask(cx, pause, question, |this, found, is_new, cx| {
+            // A part of the stores would only make the rest jump in between later.
+            if !is_new && found.stores.iter().any(|store| store.error.is_some()) {
+                return;
+            }
+            // Whoever already looks at the old results stays where they are.
+            if !this.is_old {
+                this.arrived = (this.arrived.0 + 1, Instant::now());
+                this.keys.set(None);
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
             this.results = Some(found);
-            this.arrived = (this.arrived.0 + 1, Instant::now());
-            this.keys.set(None);
-            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            this.is_old = !is_new;
+            if is_new {
+                this.task = None;
+                this.is_offline = !this.shell.read(cx).state.is_online();
+            }
         }));
         cx.notify();
     }

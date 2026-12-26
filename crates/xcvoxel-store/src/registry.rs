@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use tracing::warn;
 use xcvoxel_core::ContentType;
+use xcvoxel_net::is_from_disk;
 
 use crate::error::{StoreError, StoreResult};
 use crate::model::{ProjectSummary, SearchPage, SearchQuery, SortBy};
@@ -102,7 +103,9 @@ impl StoreRegistry {
             let (page, error) = match answer {
                 Ok(page) => (page, None),
                 Err(err) => {
-                    warn!(store = store_id, error = %err, "store search failed");
+                    if !is_from_disk() {
+                        warn!(store = store_id, error = %err, "store search failed");
+                    }
                     (SearchPage::default(), Some(err))
                 }
             };

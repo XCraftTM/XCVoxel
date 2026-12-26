@@ -861,11 +861,18 @@ impl XcVoxelShell {
     pub fn load_minecraft_versions(&mut self, cx: &mut Context<Self>) {
         self.state.manifest_loading = true;
         let launcher = backend::launcher(cx);
-        backend::run(cx, async move { launcher.minecraft_versions().await }, |shell, result, _| {
-            shell.state.manifest_loading = false;
+        let question = move || {
+            let launcher = launcher.clone();
+            async move { launcher.minecraft_versions().await }
+        };
+        backend::ask(cx, Duration::ZERO, question, |shell, result, is_new, _| {
+            if is_new {
+                shell.state.manifest_loading = false;
+            }
             match result {
                 Ok(manifest) => shell.state.mojang_manifest = Some(manifest),
-                Err(err) => tracing::warn!(%err, "could not load the version list"),
+                Err(err) if is_new => tracing::warn!(%err, "could not load the version list"),
+                Err(_) => {}
             }
         })
         .detach();

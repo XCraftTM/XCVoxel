@@ -22,6 +22,7 @@ use xcvoxel_store::{ProjectSummary, SearchHit, SortBy};
 use super::DiscoverPage;
 use super::filters::PANEL_WIDTH;
 use crate::assets::instance_icon;
+use crate::backend;
 use crate::components::{
     Disableable as _, HoverUnless as _, ListScroll as _, NeedsInternet as _, Pressable, button,
     choice, cover, empty_state, hint, icon_button, notice_box, page_width, pick_box,
@@ -44,6 +45,8 @@ const CARD_HEIGHT: f32 = 330.0;
 const CARD_WIDTH: f32 = 280.0;
 const PICTURE_HEIGHT: f32 = 140.0;
 const GAP: f32 = 8.0;
+/// The mouse only passes over projects it leaves sooner.
+const REST: Duration = Duration::from_millis(90);
 /// Room for the scrollbar next to the results.
 const SCROLLBAR: f32 = 10.0;
 /// More tags are behind a number.
@@ -82,7 +85,7 @@ impl DiscoverPage {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let outdated = self.results.is_some() && self.task.is_some();
+        let outdated = self.results.is_some() && self.task.is_some() && !self.is_old;
         v_flex()
             .flex_1()
             .min_w_0()
@@ -328,6 +331,7 @@ impl DiscoverPage {
         match self.keys.press(event, self.hits().len(), columns, window, cx) {
             Some(ListKey::Moved(ix)) => {
                 self.scroll.scroll_to_item(ix / columns, ScrollStrategy::Nearest);
+                self.look_ahead(Some(ix), cx);
             }
             Some(ListKey::Pressed(ix)) => self.choose(ix, cx),
             Some(ListKey::Above) => {
@@ -418,6 +422,24 @@ impl DiscoverPage {
         });
     }
 
+    /// Load the page of a project soon, so that it is there with the click.
+    fn look_ahead(&mut self, ix: Option<usize>, cx: &Context<Self>) {
+        let launcher = backend::launcher(cx);
+        let project = ix.and_then(|ix| self.hits().get(ix)).map(|hit| &hit.project);
+        self.ahead = project.map(|project| {
+            let (store, id) = (project.store_id.clone(), project.id.clone());
+            backend::start(cx, async move {
+                tokio::time::sleep(REST).await;
+                let registry = launcher.registry();
+                if let Ok(store) = registry.get(&store)
+                    && store.info().kind.is_cached()
+                {
+                    let _ = store.project(&id).await;
+                }
+            })
+        });
+    }
+
     /// Surface of a project.
     fn entry(
         &self,
@@ -436,6 +458,9 @@ impl DiscoverPage {
             .rounded(p.radius_md)
             .bg(if highlighted { p.bg_elevated } else { p.bg_surface })
             .when(picked && !highlighted, |el| el.border_color(p.accent_aqua.alpha(0.6)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.look_ahead(hovered.then_some(ix), cx);
+            }))
             .map(|el| match does_nothing {
                 true => el.cursor_default(),
                 false => el

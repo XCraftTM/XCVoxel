@@ -9,7 +9,9 @@ pub mod rate_limit;
 pub mod signature;
 
 pub use cas::CasStore;
-pub use client::{DownloadProgress, DownloadRequest, Headers, NetClient, USER_AGENT};
+pub use client::{
+    DownloadProgress, DownloadRequest, Headers, NetClient, USER_AGENT, from_disk, is_from_disk,
+};
 pub use error::{NetError, NetResult, OFFLINE};
 pub use hash::{
     ExpectedHash, FileHashes, HashAlgorithm, StreamHasher, curseforge_fingerprint, hash_bytes,

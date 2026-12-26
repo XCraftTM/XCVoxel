@@ -274,6 +274,12 @@ pub enum StoreKind {
 }
 
 impl StoreKind {
+    /// Whether its answers are kept on the disk. CurseForge does not allow that, and plugins look
+    /// after it themselves.
+    pub fn is_cached(self) -> bool {
+        !matches!(self, Self::BuiltinCurseForge | Self::PluginQuickJs)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BuiltinModrinth => "builtin_modrinth",

@@ -66,7 +66,7 @@ async fn launch(loader: LoaderKind, mc_version: &str, loader_marker: &str) -> Ve
             },
             ..InstanceSettings::default()
         },
-        launcher: LauncherConfig { max_concurrent_downloads: 12, ..LauncherConfig::default() },
+        launcher: LauncherConfig::default(),
         paths,
         quick_play: None,
     };

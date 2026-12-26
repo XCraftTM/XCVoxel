@@ -81,7 +81,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `state.rs` | `LauncherState`: everything the views show, without GPUI types where possible (unit tested) |
 | `shell.rs` | Root view, key bindings, jobs, background events, messages |
 | `main_window.rs` | Opens the window again while games run without it, restarts after an update |
-| `backend.rs` | Runs work on Tokio and brings results back to the views |
+| `backend.rs` | Runs work on Tokio and brings results back to the views. `ask` is for questions to stores: the old answer from the disk comes first, then the new one |
 | `chrome.rs` | Title bar with the way to the page, left rail |
 | `components.rs` | Shared building blocks (`pressable`, `pickable_entry`, `segmented`, `card`, `setting_row`, ...). Lengths go through `u(px)` so they follow the interface size. Use `button`, `switch`, `checkbox` and `MenuItem` instead of the library's, which have no pointing hand; Clippy checks that. Texts like "3 h ago" go through `time_ago` or `exact_time`, and things to choose from get their highlight with `hover_unless`. Menus are a `Menu`, which opens behind the three dots of a `more_button` and with a right click on the whole element. Lists get their scroll bar from `list_scrollbar`, which also makes the middle mouse button work, and `tiles_per_line` tells how many tiles fit |
 | `views/`, `dialogs/` | Pages and dialogs. `views/game_options.rs` shows the options of the launcher and of single instances, `views/diagnosis.rs` what a log says about problems, `views/setup.rs` the setup that is shown until somebody signed in, `views/culprit.rs` the search for the mod behind one |

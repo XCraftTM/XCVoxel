@@ -30,6 +30,21 @@ const MAX_REDIRECTS: usize = 10;
 /// Seconds after which answers of stores are deleted.
 const KEEP_STORE_ANSWERS: i64 = 30 * 24 * 3600;
 
+tokio::task_local! {
+    static ONLY_FROM_DISK: ();
+}
+
+/// Let `work` have cached answers no matter how old they are. Nothing is sent: whatever is not
+/// there fails as if there was no connection.
+pub async fn from_disk<T>(work: impl Future<Output = T>) -> T {
+    ONLY_FROM_DISK.scope((), work).await
+}
+
+/// Whether this is part of the work of [`from_disk`].
+pub fn is_from_disk() -> bool {
+    ONLY_FROM_DISK.try_with(|()| ()).is_ok()
+}
+
 /// An address no game can start without. It tells a missing connection from a server that is
 /// down.
 const CONNECTION_CHECK: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -355,7 +370,9 @@ impl NetClient {
                     Some(entry)
                         if !definite && verify_optional_sha1(&entry.body, expected_sha1) =>
                     {
-                        warn!(url, %err, "network request failed; serving stale cached metadata");
+                        if !is_from_disk() {
+                            warn!(url, %err, "network request failed; serving stale metadata");
+                        }
                         Ok(entry.body)
                     }
                     _ => Err(err),
@@ -630,6 +647,9 @@ impl NetClient {
         headers: &Headers,
         body: Option<Vec<u8>>,
     ) -> NetResult<reqwest::Response> {
+        if is_from_disk() {
+            return Err(NetError::Offline);
+        }
         let max_attempts = if self.is_online() { max_attempts } else { 1 };
         for attempt in 1..=max_attempts {
             let sent = self
