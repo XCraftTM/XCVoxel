@@ -71,11 +71,12 @@ def main():
         command, _, name = step.partition(" ")
         if command == "picture":
             picture = pictures / f"{name}.png"
-            answer = send(f'screenshot "{picture.resolve().as_posix()}"')
-            if not answer.get("ok") and sys.platform == "linux":
+            if sys.platform == "linux":
                 # GPUI cannot draw into a file there.
                 subprocess.run(["import", "-window", "root", picture], check=True)
                 answer = {"ok": True}
+            else:
+                answer = send(f'screenshot "{picture.resolve().as_posix()}"')
         elif command:
             answer = send(step)
         else:
@@ -85,7 +86,7 @@ def main():
     app.stdin.write("quit\n")
     app.stdin.close()
     code = app.wait(20)
-    print("ended with", code)
+    print("ended with", code, flush=True)
     # A timer would keep the script alive.
     os._exit(1 if failed or code else 0)
 

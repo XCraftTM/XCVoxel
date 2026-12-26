@@ -19,14 +19,9 @@ use xcvoxel_instance::InstanceSettings;
 use xcvoxel_launch::{LaunchEvent, PrepareConfig, prepare_instance, start_prepared_instance};
 use xcvoxel_net::NetClient;
 
-/// Lines that only appear once the game's own code runs with the loader in place.
-const RUNNING_MARKERS: [&str; 5] = [
-    "Setting user:",
-    "Backend library: LWJGL",
-    "LWJGL Version",
-    "LWJGL version",
-    "Starting up SoundSystem",
-];
+/// Lines that only appear once the game has opened its window, so its libraries fit the computer.
+const RUNNING_MARKERS: [&str; 4] =
+    ["Backend library: LWJGL", "LWJGL Version", "LWJGL version", "Starting up SoundSystem"];
 
 /// Prepare and start an instance, wait until the game runs, end it. Returns the log.
 async fn launch(loader: LoaderKind, mc_version: &str, loader_marker: &str) -> Vec<String> {
