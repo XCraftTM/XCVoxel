@@ -26,14 +26,16 @@ use gpui_kit::{
     linear_gradient, px, rems, transparent_black,
 };
 use xcvoxel_auth::AccountRecord;
+use xcvoxel_core::StoreConfigRecord;
 use xcvoxel_store::Side;
+use xcvoxel_store_builtin::icon_url;
 
 use crate::assets::{backdrop, instance_icon, is_complete};
 use crate::chrome::RAIL_WIDTH;
 use crate::motion;
 use crate::plates::Backdrop;
 use crate::state::LauncherState;
-use crate::theme_bridge::XcPalette;
+use crate::theme_bridge::{XcPalette, parse_hsla};
 use crate::web_image::{player_head, web_image};
 
 /// Design length at normal interface size. All lengths scale with the interface size setting.
@@ -456,6 +458,39 @@ pub fn remote_icon(url: Option<&str>, name: &str, size: f32, p: XcPalette) -> Di
             Some(url) => el.child(cover(web_image(url.to_string(), size as u32 * 2), radius)),
             None => el.child(initial),
         })
+}
+
+/// Icon of a store, or the first letter of its name while there is none.
+pub fn store_icon(store: &StoreConfigRecord, size: f32, p: XcPalette) -> AnyElement {
+    let accent = parse_hsla(&store.accent_color);
+    let initial: String = store.name.chars().take(1).flat_map(char::to_uppercase).collect();
+    let letter = move || {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(u(size))
+            .rounded(p.radius_sm)
+            .bg(accent.alpha(0.18))
+            .text_size(u(size * 0.44))
+            .line_height(u(size))
+            .text_color(accent)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(initial.clone())
+            .into_any_element()
+    };
+    match icon_url(store) {
+        Some(url) => img(web_image(url, 96))
+            .flex_none()
+            .size(u(size))
+            .rounded(p.radius_sm)
+            .object_fit(ObjectFit::Contain)
+            .with_loading(letter.clone())
+            .with_fallback(letter)
+            .into_any_element(),
+        None => letter(),
+    }
 }
 
 /// Picture from the disk, or an icon while there is none.

@@ -12,5 +12,6 @@ pub mod xcstore;
 
 pub use curseforge::GAME_ID as CURSEFORGE_GAME_ID;
 pub use setup::{
-    AuthMethod, SecretNeed, StoreOptions, build_store, probe_store, secret_need, store_options,
+    AuthMethod, SecretNeed, StoreOptions, build_store, icon_url, probe_store, secret_need,
+    store_options,
 };

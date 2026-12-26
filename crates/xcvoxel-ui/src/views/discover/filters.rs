@@ -16,7 +16,8 @@ use super::{DiscoverPage, TYPING_PAUSE, releases};
 use crate::assets::instance_icon;
 use crate::backend;
 use crate::components::{
-    button, card, hint, icon_button, icon_plate, list_item, pressable, remote_icon, small_icon, u,
+    button, card, hint, icon_button, icon_plate, list_item, pressable, remote_icon, small_icon,
+    store_icon, u,
 };
 use crate::skeleton;
 use crate::state::LauncherState;
@@ -379,6 +380,7 @@ impl DiscoverPage {
         let all = (None, state.t("discover.all_stores"));
         let named = stores.into_iter().map(|id| (Some(id.clone()), state.store_name(&id)));
         let chips = named.chain([all]).enumerate().map(|(ix, (store, name))| {
+            let icon = store.as_ref().and_then(|id| state.store(id));
             let is_current = store == current;
             pressable(("store", ix), name.clone(), p)
                 .aria_selected(is_current)
@@ -386,8 +388,10 @@ impl DiscoverPage {
                 .items_center()
                 .h(u(28.0))
                 .px(u(9.0))
+                .gap(u(6.0))
                 .rounded(p.radius_sm)
                 .text_size(u(13.0))
+                .children(icon.map(|store| store_icon(store, 15.0, p)))
                 .map(|el| match is_current {
                     true => el.bg(p.accent_aqua_soft).text_color(p.accent_aqua),
                     false => el

@@ -17,6 +17,7 @@ mod reorder;
 mod rich_text;
 mod shell;
 mod skeleton;
+mod smooth_scroll;
 mod state;
 mod theme_bridge;
 mod views;

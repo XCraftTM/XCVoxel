@@ -26,7 +26,7 @@ use crate::backend;
 use crate::components::{
     Disableable as _, HoverUnless as _, ListScroll as _, NeedsInternet as _, Pressable, button,
     choice, cover, empty_state, hint, icon_button, notice_box, page_width, pick_box,
-    pickable_entry, pressable, remote_icon, reverse_button, side_look, small_icon, tag,
+    pickable_entry, pressable, remote_icon, reverse_button, side_look, small_icon, store_icon, tag,
     tiles_per_line, title_link, u,
 };
 use crate::dialogs::install::{self, Wanted};
@@ -683,7 +683,9 @@ impl DiscoverPage {
         if self.filters.all_stores {
             let stores = std::iter::once(project).chain(&hit.also_in);
             tags.extend(
-                stores.map(|one| (Some(symbol(IconName::Store)), state.store_name(&one.store_id))),
+                stores
+                    .filter_map(|one| state.store(&one.store_id))
+                    .map(|store| (Some(store_icon(store, 13.0, p)), store.name.clone().into())),
             );
         }
         tags.extend(project.side.map(|side| {

@@ -381,7 +381,7 @@ impl ProjectPage {
                 // Without a key of the user, CurseForge is only there as a link.
                 let mut known = extras.elsewhere.iter().chain([project]);
                 let is_known = known.any(|project| {
-                    let store = state.stores.iter().find(|store| store.id == project.store_id);
+                    let store = state.store(&project.store_id);
                     store.is_some_and(|store| store.kind == StoreKind::BuiltinCurseForge)
                 });
                 let id = extras.security.as_ref().and_then(|check| check.curseforge_id);
@@ -457,7 +457,7 @@ impl ProjectPage {
                 }))
                 .into_any_element()
         };
-        let store = state.stores.iter().find(|store| store.id == project.store_id);
+        let store = state.store(&project.store_id);
         let packwiz = match store.map(|store| store.kind) {
             Some(StoreKind::BuiltinModrinth) => Some("modrinth"),
             Some(StoreKind::BuiltinCurseForge) => Some("curseforge"),

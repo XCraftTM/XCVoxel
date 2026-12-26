@@ -40,7 +40,6 @@ xcvoxel-store-builtin.workspace = true
 xcvoxel-update.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-image = { workspace = true, features = ["ico"] }
 windows-registry.workspace = true
 winsafe = { workspace = true, features = ["shell"] }
 

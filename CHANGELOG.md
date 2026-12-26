@@ -48,7 +48,7 @@ The first version.
 
 ### Launcher
 - Back and Forward like in a browser, also with the side buttons of the mouse.
-- A right click anywhere on an entry opens the same menu as its three dots, and the middle mouse button scrolls every list like in a browser.
+- A right click anywhere on an entry opens the same menu as its three dots, and the middle mouse button scrolls every list like in a browser. The mouse wheel scrolls smoothly.
 - Several instances can be selected at once to move, pin or delete them.
 - Pages, tabs, tiles and pictures move gently to their place. The settings reduce that to fading, or turn it off.
 - What a store said the last time is there at once and gets updated in the background, and pages of projects load while the mouse rests on them. Where nothing is known yet, an outline shows what is about to appear. Downloads show their progress as a ring in the side bar, and the list of them opens from there.

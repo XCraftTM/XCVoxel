@@ -31,6 +31,7 @@ XCVoxel downloads these when they are needed. They are not part of the source co
 - The mod loaders, from the servers of their projects. Forge and NeoForge are set up with their own installers. Forge asks users to [support the project](https://www.patreon.com/LexManos).
 - Old libraries for Forge before Minecraft 1.6 and metadata of rare loaders, from Prism Launcher.
 - [LegacyFix](https://github.com/betacraftuk/legacyfix) by Betacraft (GPL-3.0), if a user turns on the repairs for old versions.
+- The icons of the stores, from their own websites. They are trademarks of their owners and only show which store is meant.
 - Java, from Mojang or [Eclipse Adoptium](https://adoptium.net).
 
 OptiFine is never downloaded. XCVoxel only sets up the file that users got from its website themselves.

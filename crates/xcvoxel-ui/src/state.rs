@@ -1013,10 +1013,12 @@ impl LauncherState {
         (self.themes, self.locales) = appearance_files(&self.launcher);
     }
 
-    /// Name and accent color of a store.
+    pub fn store(&self, id: &str) -> Option<&StoreConfigRecord> {
+        self.stores.iter().find(|store| store.id == id)
+    }
+
     pub fn store_name(&self, id: &str) -> SharedString {
-        let store = self.stores.iter().find(|store| store.id == id);
-        store.map_or_else(|| id.to_string(), |store| store.name.clone()).into()
+        self.store(id).map_or_else(|| id.to_string(), |store| store.name.clone()).into()
     }
 }
 

@@ -64,7 +64,8 @@ fn moving(cx: &App) -> Option<&Moving> {
     cx.try_global::<Moving>()
 }
 
-fn moves(cx: &App) -> bool {
+/// Whether things change their place, and do not only fade.
+pub fn moves(cx: &App) -> bool {
     moving(cx).is_none_or(|moving| moving.level == Motion::Full)
 }
 

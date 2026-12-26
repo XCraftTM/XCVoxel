@@ -36,6 +36,7 @@ use crate::main_window;
 use crate::middle_scroll::MiddleScroll;
 use crate::motion;
 use crate::reorder::Reorder;
+use crate::smooth_scroll::smooth_wheel;
 use crate::state::{
     Browse, FocusTarget, InstanceRunState, InstanceTab, LauncherState, Notice, NoticeKind, Page,
     SettingsSection, TaskKind, UpdateCheck,
@@ -1275,6 +1276,7 @@ impl Render for XcVoxelShell {
                 .bg(p.bg_void)
                 .text_color(p.text_primary)
                 .text_sm()
+                .child(smooth_wheel())
                 .child(chrome::bare_title_bar(self, cx))
                 .child(views::setup::render(self, cx))
                 .into_any_element();
@@ -1345,6 +1347,7 @@ impl Render for XcVoxelShell {
             .bg(p.bg_void)
             .text_color(p.text_primary)
             .text_sm()
+            .child(smooth_wheel())
             .child(self.middle_scroll.clone())
             .child(chrome::title_bar(self, window, cx))
             .child(

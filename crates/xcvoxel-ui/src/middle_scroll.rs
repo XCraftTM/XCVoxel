@@ -7,12 +7,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, CursorStyle, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, Subscription, Window,
-    anchored, canvas, deferred, div, point,
+    App, Context, CursorStyle, DispatchPhase, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Subscription, Window, anchored,
+    canvas, deferred, div, point,
 };
 
 use crate::components::{small_icon, u};
+use crate::smooth_scroll;
 
 /// Nothing moves while the mouse is this close to where the button was pressed.
 const DEAD_ZONE: f32 = 14.0;
@@ -52,9 +53,8 @@ fn way(start: Point<Pixels>, mouse: Point<Pixels>) -> Point<f32> {
 /// Turn the mouse wheel at a place. Returns whether something took it.
 fn scroll(at: Point<Pixels>, by: Point<f32>, window: &mut Window, cx: &mut App) -> bool {
     let line = f32::from(window.line_height());
-    let delta = ScrollDelta::Lines(point(by.x / line, by.y / line));
-    let event = ScrollEvent { position: at, delta, ..ScrollEvent::default() };
-    !window.dispatch_event(PlatformInput::Scroll(event), cx).propagate
+    let lines = point(by.x / line, by.y / line);
+    smooth_scroll::scroll(at, lines, Modifiers::default(), window, cx)
 }
 
 impl MiddleScroll {

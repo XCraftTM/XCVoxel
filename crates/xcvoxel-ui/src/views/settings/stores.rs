@@ -5,7 +5,7 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Anchor, AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div};
+use gpui_kit::{Anchor, AnyElement, App, Context, Entity, SharedString, Window, div};
 use xcvoxel_app::StoreLinks;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_core::{StoreConfigRecord, StoreKind, StoreTrustTier};
@@ -14,13 +14,12 @@ use xcvoxel_store_builtin::{SecretNeed, secret_need, store_options};
 use crate::backend;
 use crate::components::{
     Menu, MenuItem, NeedsInternet as _, badge, button, card, card_row, hint, more_button,
-    section_title, setting_row, small_icon, switch, u,
+    section_title, setting_row, small_icon, store_icon, switch, u,
 };
 use crate::dialogs::prompt::{self, Prompt};
 use crate::dialogs::{self};
 use crate::shell::XcVoxelShell;
 use crate::state::{LauncherState, NoticeKind};
-use crate::theme_bridge::parse_hsla;
 
 /// Page where everyone can get their own CurseForge key.
 const CURSEFORGE_KEY_PAGE: &str = "https://console.curseforge.com/";
@@ -100,7 +99,7 @@ fn store_place(
     let p = shell.state.palette;
     let (id, target) = (store.id.clone(), store.id.clone());
     let draw = move |shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>| {
-        let store = shell.state.stores.iter().find(|store| store.id == id);
+        let store = shell.state.store(&id);
         store.map_or_else(
             || div().into_any_element(),
             |store| store_row(&shell.state, store, cx).into_any_element(),
@@ -123,8 +122,6 @@ fn store_row(
 ) -> impl IntoElement + use<> {
     let p = state.palette;
     let (id, name) = (store.id.clone(), store.name.clone());
-    let accent = parse_hsla(&store.accent_color);
-    let initial: String = store.name.chars().take(1).flat_map(char::to_uppercase).collect();
     let problem = state.store_problems.iter().find(|(id, _)| *id == store.id).map(|(_, p)| p);
     let needs_secret = matches!(problem, Some(StoreProblem::NeedsSecret));
     let detail: AnyElement = match problem {
@@ -156,19 +153,7 @@ fn store_row(
     let row = card_row(p)
         .id(SharedString::from(format!("store-row-{id}")))
         .child(small_icon(IconName::GripVertical).flex_none().text_color(p.text_muted))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(u(34.0))
-                .rounded(p.radius_sm)
-                .bg(accent.alpha(0.18))
-                .text_color(accent)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(initial),
-        )
+        .child(store_icon(store, 34.0, p))
         .child(
             v_flex()
                 .flex_1()

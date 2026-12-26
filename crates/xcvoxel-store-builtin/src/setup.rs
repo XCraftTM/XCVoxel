@@ -75,6 +75,22 @@ pub fn store_options(record: &StoreConfigRecord) -> StoreOptions {
     serde_json::from_str(&record.config_json).unwrap_or_default()
 }
 
+/// The icon of a store on its own website. These are trademarks, and some of their owners do not let
+/// others pass them on. So none of them is part of the launcher, which loads them like a browser.
+pub fn icon_url(record: &StoreConfigRecord) -> Option<String> {
+    let url = match record.kind {
+        StoreKind::BuiltinModrinth => "https://cdn.modrinth.com/modrinth-new.png",
+        StoreKind::BuiltinCurseForge => "https://static-beta.curseforge.com/images/favicon.ico",
+        StoreKind::BuiltinFtb => "https://www.feed-the-beast.com/fav/android-icon-192x192.png",
+        StoreKind::BuiltinAtLauncher => "https://atlauncher.com/favicon.ico",
+        StoreKind::BuiltinTechnic => "https://www.technicpack.net/favicon.ico",
+        StoreKind::BuiltinGitHub => "https://github.githubassets.com/favicons/favicon-dark.svg",
+        StoreKind::XcStoreV1 => return store_options(record).manifest?.icon_url,
+        StoreKind::ModrinthCompat | StoreKind::Solder | StoreKind::PluginQuickJs => return None,
+    };
+    Some(url.to_string())
+}
+
 /// Whether the user has to give a key or token to a store.
 pub fn secret_need(record: &StoreConfigRecord) -> SecretNeed {
     let from = |optional| if optional { SecretNeed::Optional } else { SecretNeed::Required };
