@@ -975,7 +975,7 @@ name = "Deutsch"
 "setup.look_around_hint" = "Spiele starten erst nach der Freigabe."
 
 "accounts.code_title" = "Mit dem Handy scannen oder die Seite hier öffnen"
-"accounts.code_hint" = "Falls {page} nach einem Code fragt, ist es dieser."
+"accounts.code_hint" = "Gib auf {page} diesen Code ein."
 "accounts.code_open" = "Code kopieren und Seite öffnen"
 "accounts.remove_title" = "Konto „{name}“ entfernen?"
 "accounts.remove_body" = "XCVoxel vergisst dieses Konto. Deine Welten bleiben erhalten."

@@ -975,7 +975,7 @@ name = "English"
 "setup.look_around_hint" = "Games only start after the approval."
 
 "accounts.code_title" = "Scan it with your phone, or open the page here"
-"accounts.code_hint" = "Microsoft may ask for this code on {page}."
+"accounts.code_hint" = "Enter this code on {page}."
 "accounts.code_open" = "Copy code and open page"
 "accounts.remove_title" = "Remove account “{name}”?"
 "accounts.remove_body" = "XCVoxel forgets this account. Your worlds stay untouched."

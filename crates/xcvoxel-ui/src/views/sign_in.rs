@@ -72,7 +72,7 @@ fn device_code(
     cx: &mut Context<XcVoxelShell>,
 ) -> impl IntoElement {
     let p = state.palette;
-    let (code, link) = (prompt.user_code.clone(), prompt.link());
+    let (code, link) = (prompt.user_code.clone(), prompt.verification_uri.clone());
     let page = prompt.verification_uri.trim_start_matches("https://www.");
     let here = v_flex()
         .flex_1()

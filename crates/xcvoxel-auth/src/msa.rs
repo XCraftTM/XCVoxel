@@ -31,24 +31,14 @@ pub fn msa_client_id() -> &'static str {
 pub struct DeviceCodePrompt {
     pub device_code: String,
     pub user_code: String,
+    /// Page on which the user enters the code. `?otc=` with the code would fill it in, but Microsoft
+    /// refuses that for this launcher: "users are not permitted to consent".
     pub verification_uri: String,
     pub expires_in: u64,
     #[serde(default = "default_interval")]
     pub interval: u64,
     #[serde(default)]
     pub message: String,
-}
-
-impl DeviceCodePrompt {
-    /// Address of the page to sign in on, with the code already filled in where that is possible.
-    pub fn link(&self) -> String {
-        let page = &self.verification_uri;
-        if page == "https://www.microsoft.com/link" {
-            format!("{page}?otc={}", self.user_code)
-        } else {
-            page.clone()
-        }
-    }
 }
 
 fn default_interval() -> u64 {
@@ -392,20 +382,6 @@ mod tests {
 
         let child = map_xsts_error(2148916238, "");
         assert!(child.to_string().contains("Family"));
-    }
-
-    #[test]
-    fn the_link_brings_the_code_along() {
-        let prompt = |page: &str| {
-            let answer = format!(
-                r#"{{ "device_code": "d", "user_code": "ABCD1234", "verification_uri": "{page}", "expires_in": 900 }}"#
-            );
-            serde_json::from_str::<DeviceCodePrompt>(&answer).expect("answer").link()
-        };
-        let page = "https://www.microsoft.com/link";
-        assert_eq!(prompt(page), "https://www.microsoft.com/link?otc=ABCD1234");
-        // Another page may not know that.
-        assert_eq!(prompt("https://example.com/device"), "https://example.com/device");
     }
 
     #[test]
