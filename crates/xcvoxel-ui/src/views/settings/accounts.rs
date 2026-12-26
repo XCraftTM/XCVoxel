@@ -9,7 +9,7 @@ use gpui_kit::{AnyElement, ClipboardItem, Context, SharedString, div};
 use xcvoxel_auth::{AccountRecord, DeviceCodePrompt};
 
 use crate::components::{
-    NeedsInternet as _, account_head, badge, button, card, card_row, hint, icon_button, input_row,
+    NeedsInternet as _, account_head, badge, button, card, card_row, hint, icon_button,
     setting_row, u,
 };
 use crate::dialogs;
@@ -72,13 +72,6 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
             state.t("accounts.add_microsoft"),
             Some(state.t("accounts.add_microsoft_hint")),
             microsoft,
-            p,
-        )))
-        .child(card(p).child(input_row(
-            state.t("accounts.client_id"),
-            state.t("accounts.client_id_hint"),
-            &shell.client_id_input,
-            320.0,
             p,
         )))
         .into_any_element()

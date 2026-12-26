@@ -165,11 +165,7 @@ impl Launcher {
         let config = self.config();
         let auth = self
             .accounts()
-            .resolve_launch_auth(
-                self.net().raw_client(),
-                config.custom_msa_client_id.as_deref(),
-                request.account_id.as_deref(),
-            )
+            .resolve_launch_auth(self.net().raw_client(), request.account_id.as_deref())
             .await?;
         let (tx, mut events) = mpsc::unbounded_channel();
         let handle = tokio::select! {

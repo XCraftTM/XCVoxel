@@ -21,16 +21,10 @@ const MSA_SCOPE: &str = "XboxLive.signin offline_access";
 /// public client without a secret. Forks have to register their own.
 const DEFAULT_CLIENT_ID: &str = "6faaee1e-21de-4945-95f4-c56e1322816d";
 
-/// The client ID to sign in with: the one from the settings, else the one given at build time in
-/// `XCVOXEL_MSA_CLIENT_ID`, else XCVoxel's own.
-pub fn resolve_msa_client_id(config_override: Option<&str>) -> String {
-    [config_override, option_env!("XCVOXEL_MSA_CLIENT_ID")]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|id| !id.is_empty())
-        .unwrap_or(DEFAULT_CLIENT_ID)
-        .to_string()
+/// The client ID to sign in with: the one given at build time in `XCVOXEL_MSA_CLIENT_ID`, else
+/// XCVoxel's own.
+pub fn msa_client_id() -> &'static str {
+    option_env!("XCVOXEL_MSA_CLIENT_ID").filter(|id| !id.is_empty()).unwrap_or(DEFAULT_CLIENT_ID)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -400,12 +394,5 @@ mod tests {
             let licenses: McLicenses = serde_json::from_str(&answer).expect("answer");
             assert_eq!(licenses.include_java_edition(), owned, "{items}");
         }
-    }
-
-    #[test]
-    fn client_id_resolution_respects_runtime_override() {
-        assert_eq!(resolve_msa_client_id(Some("  test-client-id  ")), "test-client-id");
-        assert!(Uuid::parse_str(&resolve_msa_client_id(Some(" "))).is_ok());
-        assert!(Uuid::parse_str(&resolve_msa_client_id(None)).is_ok());
     }
 }

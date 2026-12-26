@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use xcvoxel_auth::{
-    AccountRecord, DeviceCodePrompt, complete_minecraft_auth, poll_device_code,
-    resolve_msa_client_id, start_device_code,
+    AccountRecord, DeviceCodePrompt, complete_minecraft_auth, msa_client_id, poll_device_code,
+    start_device_code,
 };
 use xcvoxel_core::GameOptions;
 use xcvoxel_instance::settings::split_command_line;
@@ -81,10 +81,10 @@ impl Launcher {
         on_code: impl FnOnce(DeviceCodePrompt) + Send,
     ) -> AppResult<AccountRecord> {
         let http = self.net().raw_client();
-        let client_id = resolve_msa_client_id(self.config().custom_msa_client_id.as_deref());
-        let prompt = start_device_code(http, &client_id).await?;
+        let client_id = msa_client_id();
+        let prompt = start_device_code(http, client_id).await?;
         on_code(prompt.clone());
-        let tokens = poll_device_code(http, &client_id, &prompt).await?;
+        let tokens = poll_device_code(http, client_id, &prompt).await?;
         let account = complete_minecraft_auth(http, &tokens.access_token).await?;
         let refresh_token = tokens.refresh_token.as_deref();
         Ok(self.accounts().save_microsoft_account(&account, refresh_token)?)

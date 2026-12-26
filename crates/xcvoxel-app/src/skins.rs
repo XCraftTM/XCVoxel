@@ -136,9 +136,8 @@ impl Launcher {
     }
 
     async fn player_token(&self) -> AppResult<String> {
-        let client_id = self.config().custom_msa_client_id;
         let http = self.net().raw_client();
-        let auth = self.accounts().resolve_launch_auth(http, client_id.as_deref(), None).await?;
+        let auth = self.accounts().resolve_launch_auth(http, None).await?;
         Ok(auth.access_token)
     }
 

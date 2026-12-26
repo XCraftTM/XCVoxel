@@ -959,8 +959,6 @@ name = "English"
 "accounts.no_player_name" = "This account owns the game but has no player name yet. Choose one on minecraft.net, then sign in again."
 "accounts.code_title" = "Enter this code on the Microsoft page"
 "accounts.code_open" = "Copy code and open page"
-"accounts.client_id" = "Azure client ID"
-"accounts.client_id_hint" = "Leave empty to use the one of XCVoxel."
 "accounts.remove_title" = "Remove account “{name}”?"
 "accounts.remove_body" = "XCVoxel forgets this account. Your worlds stay untouched."
 

@@ -133,8 +133,6 @@ pub struct LauncherConfig {
     /// Folder that is watched for files the user downloads in the browser. `None` for the
     /// system's download folder.
     pub download_folder: Option<PathBuf>,
-    /// Microsoft client ID to use instead of XCVoxel's own.
-    pub custom_msa_client_id: Option<String>,
     /// Look for a new version of the launcher when it starts.
     pub look_for_updates: bool,
     /// Launcher version that ran last, to notice an update.
@@ -161,7 +159,6 @@ impl Default for LauncherConfig {
             use_hardlinks: true,
             max_concurrent_downloads: 8,
             download_folder: None,
-            custom_msa_client_id: None,
             look_for_updates: true,
             last_version: String::new(),
             keys: BTreeMap::new(),

@@ -74,7 +74,6 @@ pub struct Job {
 pub struct XcVoxelShell {
     pub state: LauncherState,
     pub search_input: Entity<InputState>,
-    pub client_id_input: Entity<InputState>,
     /// Options that apply to all games.
     pub game_options: Entity<GameOptionsView>,
     /// Where the library page started in the window when it was drawn last.
@@ -95,11 +94,8 @@ pub struct XcVoxelShell {
 
 impl XcVoxelShell {
     pub fn new(state: LauncherState, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = &state.config;
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(state.t("library.search")));
-        let client_id = config.custom_msa_client_id.clone().unwrap_or_default();
-        let client_id_input = cx.new(|cx| InputState::new(window, cx).default_value(client_id));
         let (shell, automatic) = (cx.entity(), state.t("settings.window_auto"));
         let game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
 
@@ -108,13 +104,6 @@ impl XcVoxelShell {
                 if matches!(event, InputEvent::Change) {
                     this.state.search = input.read(cx).value().to_string();
                     cx.notify();
-                }
-            }),
-            cx.subscribe(&client_id_input, |this, input, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let id = Some(input.read(cx).value().trim().to_string());
-                    this.state.config.custom_msa_client_id = id.filter(|id| !id.is_empty());
-                    this.state.save_config();
                 }
             }),
             cx.on_focus_lost(window, Self::take_focus),
@@ -135,7 +124,6 @@ impl XcVoxelShell {
         let mut this = Self {
             state,
             search_input,
-            client_id_input,
             game_options,
             library_top: Rc::default(),
             instance_order: Reorder::new("instances"),

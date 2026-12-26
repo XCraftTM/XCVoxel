@@ -292,7 +292,7 @@ sequenceDiagram
 > [!IMPORTANT]
 > **Mojang has to approve the app** ([`aka.ms/mce-reviewappid`](https://aka.ms/mce-reviewappid))
 > XCVoxel has its own registration at Microsoft Entra, and its client id is part of the source code, as it is not a secret. Until Mojang has approved it, the last step (`login_with_xbox`) is answered with *Invalid app registration*, and the launcher explains that.
-> - Forks have to register their own app and set `XCVOXEL_MSA_CLIENT_ID` at compile time. Users can enter another id under *Settings → Accounts*.
+> - Forks have to register their own app and set `XCVOXEL_MSA_CLIENT_ID` at compile time.
 > - Client ids of other launchers are never used.
 > - The rules of that review: the game has to be owned and the player signed in before anything starts, whatever the server allows. Therefore there are no offline accounts, and none will be added. Without the internet, the last sign-in counts.
 
@@ -416,7 +416,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] **`xcvoxel-meta`:** Mojang Piston Meta v2 parser (version manifest, client JAR, asset index, OS/arch/feature library & argument rules, natives handling) + offline cache with ETags and SHA-1 checks.
 - [x] **`xcvoxel-auth`:** Microsoft OAuth2 Device Code → XBL → XSTS → Minecraft Services → Profile flow with OS Keyring secret storage (`keyring`, zero plaintext tokens), silent refresh and the check that the account owns the game.
 - [x] **`xcvoxel-launch`:** Isolated instance preparation, full launch argument builder, JVM flag presets (Generational ZGC for Java 21/25, G1GC, Low-RAM), **MC 26.x Vulkan/OpenGL `options.txt` graphics toggle**, Quick Play flags, safe path-traversal-guarded natives extraction, live stdout/stderr streaming, crash hint detection (including `VK_ERROR_DEVICE_LOST` -> 1-click OpenGL fallback), playtime recording, and Force Kill.
-- [x] **UI Wiring:** Accounts manager (Microsoft Device Code + Custom Client ID override), Java runtimes & RAM settings, live Mojang version creator, Downloads progress queue, Play hub launch/kill/running state, and live Console/Logs view.
+- [x] **UI Wiring:** Accounts manager (Microsoft Device Code), Java runtimes & RAM settings, live Mojang version creator, Downloads progress queue, Play hub launch/kill/running state, and live Console/Logs view.
 - [x] **Exit Criteria:** Verified live against Mojang Piston Meta v2 (`26.4.1` Java 25 & `1.21.11` Java 21) and cold end-to-end download + boot + live log capture + Force Kill of real Vanilla Minecraft **26.4.1**.
 
 ### Phase 2 — Mod Loaders & Components — **Completed**
@@ -509,7 +509,7 @@ Release build on Windows 11 with a Ryzen 7 9800X3D and a GeForce RTX 4070 SUPER,
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| **Mojang Azure Client ID approval delay (`403 Invalid app registration`)** | Blocks out-of-the-box Microsoft login for public users until approved | Request the review as soon as the repository is public; follow the rules of the review form (no way to play without owning the game); support other client ids at build time and in the settings |
+| **Mojang Azure Client ID approval delay (`403 Invalid app registration`)** | Blocks out-of-the-box Microsoft login for public users until approved | Request the review as soon as the repository is public; follow the rules of the review form (no way to play without owning the game); support other client ids at build time |
 | **CurseForge `allowModDistribution: false` & API Key ToS** | Certain popular CF mods cannot be downloaded directly via API | Comply strictly with CurseForge ToS; build a smooth Browser-Assist Queue watching the Downloads folder with automatic Murmur2 hash verification; support user-supplied API keys |
 | **GPUI pre-1.0 API churn or legacy GPU compatibility (e.g. old AMD HD 5000)** | Build breakages or inability to run on very old hardware | Pin exact `gpui` / `gpui-component` revisions; keep UI strictly thin over headless Rust crates; test early in Phase 0 on Windows & Linux and retain Tauri v2 as a zero-engine-rewrite contingency |
 | **Minecraft 26.x Vulkan driver crashes (`VK_ERROR_DEVICE_LOST`)** | Game crashes on window resize on affected GPU drivers | Provide first-class per-instance Vulkan/OpenGL override in Launch Settings + automatic Crash Analyzer detection with one-click OpenGL retry |

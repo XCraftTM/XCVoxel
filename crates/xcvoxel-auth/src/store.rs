@@ -8,7 +8,7 @@ use xcvoxel_core::{unix_now, write_file_atomic};
 
 use crate::error::{AuthError, AuthResult};
 use crate::msa::{
-    CompletedMinecraftAuth, complete_minecraft_auth, refresh_msa_token, resolve_msa_client_id,
+    CompletedMinecraftAuth, complete_minecraft_auth, msa_client_id, refresh_msa_token,
 };
 use crate::vault::{OsKeyringVault, SecretVault};
 
@@ -180,7 +180,6 @@ impl AccountManager {
     pub async fn resolve_launch_auth(
         &self,
         http: &reqwest::Client,
-        msa_client_id_override: Option<&str>,
         account_id: Option<&str>,
     ) -> AuthResult<LaunchAuth> {
         let account = match account_id {
@@ -206,9 +205,8 @@ impl AccountManager {
             .vault
             .get_secret(&msa_refresh_key(&account.id))?
             .ok_or(AuthError::ReauthRequired)?;
-        let client_id = resolve_msa_client_id(msa_client_id_override);
         let renew = async {
-            let msa = refresh_msa_token(http, &client_id, &refresh).await?;
+            let msa = refresh_msa_token(http, msa_client_id(), &refresh).await?;
             let completed = complete_minecraft_auth(http, &msa.access_token).await?;
             AuthResult::Ok((msa, completed))
         };
@@ -312,7 +310,7 @@ mod tests {
         accounts.save_microsoft_account(&expired, Some("refresh")).expect("save");
         let nowhere = reqwest::Proxy::all("http://127.0.0.1:9").expect("proxy");
         let http = reqwest::Client::builder().proxy(nowhere).build().expect("client");
-        let auth = accounts.resolve_launch_auth(&http, None, None).await.expect("auth");
+        let auth = accounts.resolve_launch_auth(&http, None).await.expect("auth");
         assert_eq!((auth.username.as_str(), auth.access_token.as_str()), ("Steve", "old"));
     }
 
