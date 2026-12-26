@@ -123,6 +123,8 @@ jobs:
             lipo -create -output "$both/$program" \
               "target/aarch64-apple-darwin/release/$program" \
               "target/x86_64-apple-darwin/release/$program"
+            # macOS signs the app only if everything inside of it is signed already.
+            codesign --force -s - "$both/$program"
           done
           cargo packager --release --formats app,dmg --packages xcvoxel-ui \
             --target universal-apple-darwin
