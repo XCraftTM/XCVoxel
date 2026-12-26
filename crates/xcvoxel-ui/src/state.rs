@@ -552,6 +552,11 @@ impl LauncherState {
         self.focus_request = None;
     }
 
+    /// Where the open page is among those that were opened.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
     /// Whether a page is about an instance that was deleted.
     fn is_gone(&self, page: &Page) -> bool {
         let id = match page {

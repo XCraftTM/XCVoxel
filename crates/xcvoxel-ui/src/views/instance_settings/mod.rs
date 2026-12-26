@@ -17,7 +17,7 @@ use super::game_options::{GameOptionsView, GameSection};
 use crate::backend;
 use crate::components::{
     Disableable as _, button, card, icon_button, icon_plate, input_row, section_entry,
-    section_title, segmented, setting_row, u,
+    section_list, section_title, segmented, setting_row, u,
 };
 use crate::dialogs::new_instance::category_choice;
 use crate::dialogs::{self, pick_folder};
@@ -323,17 +323,16 @@ impl Render for SettingsTab {
         let Some(inst) = state.instance(&self.id) else {
             return div().into_any_element();
         };
-        let nav =
-            v_flex().flex_none().w(u(204.0)).h_full().pl(u(28.0)).pt(u(8.0)).gap(u(2.0)).children(
-                SECTIONS.map(|(section, key, icon)| {
-                    section_entry(key, state.t(key), icon, section == self.section, p).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.section = section;
-                            cx.notify();
-                        }),
-                    )
-                }),
-            );
+        let nav = section_list(p).w(u(204.0)).pl(u(28.0)).pt(u(8.0)).children(SECTIONS.map(
+            |(section, key, icon)| {
+                section_entry(key, state.t(key), icon, section == self.section, p).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.section = section;
+                        cx.notify();
+                    }),
+                )
+            },
+        ));
         let body = match self.section {
             Section::General => self.general(state, inst),
             Section::Version => self.version(state, inst, cx),

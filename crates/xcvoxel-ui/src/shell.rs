@@ -34,6 +34,7 @@ use crate::keys::{
 };
 use crate::main_window;
 use crate::middle_scroll::MiddleScroll;
+use crate::motion;
 use crate::reorder::Reorder;
 use crate::state::{
     Browse, FocusTarget, InstanceRunState, InstanceTab, LauncherState, Notice, NoticeKind, Page,
@@ -77,6 +78,10 @@ pub struct XcVoxelShell {
     pub search_input: Entity<InputState>,
     /// Options that apply to all games.
     pub game_options: Entity<GameOptionsView>,
+    /// Page that was drawn last, where it is among all that were opened, and the side it came from.
+    drawn: Option<(Page, usize, f32)>,
+    /// Side from which the open page of the setup came.
+    pub setup_side: f32,
     /// Where the library page started in the window when it was drawn last.
     pub library_top: Rc<Cell<f32>>,
     pub instance_order: Reorder,
@@ -126,6 +131,8 @@ impl XcVoxelShell {
             state,
             search_input,
             game_options,
+            drawn: None,
+            setup_side: 1.0,
             library_top: Rc::default(),
             instance_order: Reorder::new("instances"),
             group_order: Reorder::new("groups"),
@@ -1167,6 +1174,24 @@ impl XcVoxelShell {
         cx.notify();
     }
 
+    /// Notice when another page is open. The way back leads to the left.
+    fn side_of_page(&mut self, cx: &mut Context<Self>) -> f32 {
+        let (page, position) = (self.state.page(), self.state.position());
+        match &mut self.drawn {
+            Some((drawn, at, side)) if views::share_a_view(drawn, page) => {
+                *at = position;
+                *side
+            }
+            drawn => {
+                let is_back = drawn.as_ref().is_some_and(|(_, at, _)| position < *at);
+                let side = if is_back { -1.0 } else { 1.0 };
+                *drawn = Some((page.clone(), position, side));
+                motion::page_opened(cx);
+                side
+            }
+        }
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use InstanceTab::{Content, Log, Screenshots};
         let has_search = matches!(
@@ -1217,6 +1242,7 @@ impl Render for XcVoxelShell {
         self.show_notices(window, cx);
         let p = self.state.palette;
         if self.state.needs_setup() {
+            self.drawn = None;
             return v_flex()
                 .track_focus(&self.focus)
                 .size_full()
@@ -1228,6 +1254,7 @@ impl Render for XcVoxelShell {
                 .into_any_element();
         }
 
+        let side = self.side_of_page(cx);
         let page = match self.state.page() {
             Page::Library => views::library::render(self, window, cx),
             Page::Downloads => views::downloads::render(self, cx),
@@ -1238,6 +1265,12 @@ impl Render for XcVoxelShell {
             | Page::Skins
             | Page::Playtime => self.pages.clone().into_any_element(),
         };
+        let page = motion::enter(
+            div().size_full().child(page),
+            ("page", motion::page(cx)),
+            (side * 18.0, 0.0),
+            cx,
+        );
         let [back, forward] =
             [NavigationDirection::Back, NavigationDirection::Forward].map(MouseButton::Navigate);
 

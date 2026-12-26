@@ -52,10 +52,10 @@ impl PageHost {
 }
 
 /// Whether one view shows both pages.
-fn share_a_view(a: &Page, b: &Page) -> bool {
+pub fn share_a_view(a: &Page, b: &Page) -> bool {
     match (a, b) {
         (Page::Instance(a, _), Page::Instance(b, _)) => a == b,
-        (Page::Discover(_), Page::Discover(_)) => true,
+        (Page::Discover(_), Page::Discover(_)) | (Page::Settings(_), Page::Settings(_)) => true,
         _ => a == b,
     }
 }

@@ -1,5 +1,6 @@
 //! Library: the instance to continue with, then all instances by category.
 
+use std::f32::consts::FRAC_PI_2;
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
@@ -12,7 +13,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, ClickEvent, Context, Div, Entity, FontWeight, SharedString, Stateful,
-    Window, canvas, div, px,
+    Window, canvas, div, px, radians,
 };
 use xcvoxel_core::{ContentType, DEFAULT_GROUP_NAME, InstanceRecord, LibraryLayout, LoaderKind};
 
@@ -23,6 +24,7 @@ use crate::components::{
     pick_box, pressable, progress_bar, section_title, small_icon, tiles_per_line, title_link, u,
 };
 use crate::dialogs;
+use crate::motion;
 use crate::plates::Backdrop;
 use crate::shell::XcVoxelShell;
 use crate::state::{
@@ -54,6 +56,8 @@ struct Nearby {
     gap: f32,
     /// Where the instances of the current category start.
     top: f32,
+    /// How many were drawn so far.
+    drawn: usize,
 }
 
 /// Instances per line, the height of a line and the gap below it.
@@ -78,13 +82,13 @@ impl Nearby {
         let (columns, height, gap) = lines(state, columns);
         // Panel, tool bar and the gaps between them.
         let top = if state.search.trim().is_empty() { 256.0 } else { 82.0 };
-        Self { visible, columns, height, gap, top }
+        Self { visible, columns, height, gap, top, drawn: 0 }
     }
 
     /// Only the first few instances of a single category.
     fn top_of(state: &LauncherState, columns: usize) -> Self {
         let (columns, height, gap) = lines(state, columns);
-        Self { visible: 0.0..500.0, columns, height, gap, top: 0.0 }
+        Self { visible: 0.0..500.0, columns, height, gap, top: 0.0, drawn: 0 }
     }
 
     /// Go to the instances of the next category.
@@ -168,7 +172,10 @@ pub fn render(
     v_flex()
         .size_full()
         .child(div().flex_1().min_h_0().child(page))
-        .children((!state.marked.is_empty()).then(|| marked_bar(state, cx)))
+        .children((!state.marked.is_empty()).then(|| {
+            let bar = div().flex_none().child(marked_bar(state, cx));
+            motion::enter(bar, "marked-in", (0.0, 20.0), cx)
+        }))
         .into_any_element()
 }
 
@@ -536,7 +543,14 @@ fn render_section(
     if !section.group.collapsed {
         for (ix, inst) in section.instances.iter().enumerate() {
             instances.push(match nearby.contains(ix) {
-                true => place(shell, inst, cx),
+                true => {
+                    nearby.drawn += 1;
+                    let entry = div().min_w_0().child(place(shell, inst, cx));
+                    let id = SharedString::from(format!("in-{}", inst.id));
+                    let opened = motion::opened(cx);
+                    motion::enter_in_turn(entry, id, nearby.drawn - 1, opened, cx)
+                        .into_any_element()
+                }
                 false => div().h(u(nearby.height)).into_any_element(),
             });
         }
@@ -585,8 +599,10 @@ fn render_section(
         .group_order
         .handle(name.clone(), p, cx, draw)
         .child(section_header(state, &section, cx));
-    let section =
-        v_flex().w_full().gap(u(12.0)).child(header).when(!collapsed, |el| el.child(content));
+    let section = v_flex().w_full().gap(u(12.0)).child(header).when(!collapsed, |el| {
+        let id = SharedString::from(format!("open-{name}"));
+        el.child(motion::enter_later(div().child(content), id, (0.0, -10.0), cx))
+    });
     if collapsed || is_empty {
         // Nothing in there makes room, so the category itself takes instances in.
         let area = shell.instance_order.area(name.clone(), cx, move |shell, id, _| {
@@ -628,14 +644,13 @@ fn section_header(
                 .px(u(8.0))
                 .rounded(p.radius_sm)
                 .hover(move |s| s.bg(p.bg_surface))
-                .child(
-                    small_icon(if collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .text_color(p.text_muted),
-                )
+                .child(motion::switch_over(
+                    small_icon(IconName::ChevronRight).text_color(p.text_muted),
+                    SharedString::from(format!("chevron-{name}")),
+                    !collapsed,
+                    cx,
+                    |icon, open| icon.rotate(radians(open * FRAC_PI_2)),
+                ))
                 .child(section_title(label, p))
                 .child(div().text_color(p.text_muted).child(section.instances.len().to_string()))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -873,7 +888,10 @@ fn tile(
         .relative()
         .min_w_0()
         .h(u(TILE_HEIGHT))
-        .child(instance_menu(&cx.entity(), &inst.id).on(tile))
+        .child(motion::lift(
+            SharedString::from(format!("lift-{}", inst.id)),
+            instance_menu(&cx.entity(), &inst.id).on(tile),
+        ))
         .into_any_element()
 }
 
@@ -981,8 +999,14 @@ mod tests {
 
     #[test]
     fn only_lines_near_the_window_are_drawn() {
-        let mut nearby =
-            Nearby { visible: 300.0..900.0, columns: 3, height: 178.0, gap: 18.0, top: 256.0 };
+        let mut nearby = Nearby {
+            visible: 300.0..900.0,
+            columns: 3,
+            height: 178.0,
+            gap: 18.0,
+            top: 256.0,
+            drawn: 0,
+        };
         nearby.enter();
         // Lines start at 300, 496, 692, 888 and 1084.
         let drawn: Vec<usize> = (0..15).filter(|ix| nearby.contains(*ix)).collect();

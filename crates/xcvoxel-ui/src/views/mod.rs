@@ -20,4 +20,4 @@ pub mod skins;
 pub mod version_picker;
 pub mod worlds;
 
-pub use host::PageHost;
+pub use host::{PageHost, share_a_view};

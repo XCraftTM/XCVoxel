@@ -4,7 +4,7 @@ mod filters;
 mod results;
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -48,6 +48,8 @@ pub struct DiscoverPage {
     needs_task: Option<Task<()>>,
     page: usize,
     results: Option<UnifiedSearch>,
+    /// How many searches there were, and when the results of the last one arrived.
+    arrived: (usize, Instant),
     /// The results came without a connection, so there are more once it is back.
     is_offline: bool,
     task: Option<Task<()>>,
@@ -109,6 +111,7 @@ impl DiscoverPage {
             needs_task: None,
             page: 0,
             results: None,
+            arrived: (0, Instant::now()),
             is_offline: false,
             task: None,
             installed: HashSet::new(),
@@ -259,6 +262,7 @@ impl DiscoverPage {
             this.task = None;
             this.is_offline = !this.shell.read(cx).state.is_online();
             this.results = Some(found);
+            this.arrived = (this.arrived.0 + 1, Instant::now());
             this.keys.set(None);
             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }));

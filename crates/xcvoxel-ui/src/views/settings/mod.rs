@@ -14,7 +14,8 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, div};
 
-use crate::components::{page_title, section_entry, u};
+use crate::components::{page_title, section_entry, section_list, u};
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::{Page, SettingsSection};
 use crate::views::game_options::GameSection;
@@ -48,16 +49,15 @@ pub fn render(
     let state = &shell.state;
     let p = state.palette;
 
-    let nav =
-        v_flex().flex_none().w(u(212.0)).h_full().pl(u(20.0)).pt(u(24.0)).gap(u(2.0)).children(
-            SECTIONS.map(|(section, key, icon)| {
-                let active = section == current;
-                let label = state.t(key);
-                section_entry(key, label, icon, active, p).on_click(
-                    cx.listener(move |this, _, _, cx| this.open_page(Page::Settings(section), cx)),
-                )
-            }),
-        );
+    let nav = section_list(p).w(u(212.0)).pl(u(20.0)).pt(u(24.0)).children(SECTIONS.map(
+        |(section, key, icon)| {
+            let active = section == current;
+            let label = state.t(key);
+            section_entry(key, label, icon, active, p).on_click(
+                cx.listener(move |this, _, _, cx| this.open_page(Page::Settings(section), cx)),
+            )
+        },
+    ));
 
     let title = section_label(current);
     let body = match current {
@@ -74,23 +74,28 @@ pub fn render(
         SettingsSection::About => about::render(shell, cx),
     };
 
+    let content = v_flex()
+        .w_full()
+        .max_w(u(800.0))
+        .px(u(28.0))
+        .pt(u(26.0))
+        .pb(u(40.0))
+        .gap(u(20.0))
+        .child(page_title(state.t(title), p))
+        .child(body);
     div()
         .flex()
         .size_full()
         .child(nav)
         .child(
             // Named after the section, so each one starts at the top.
-            v_flex().flex_1().min_w_0().h_full().overflow_y_scrollbar().id(title).child(
-                v_flex()
-                    .w_full()
-                    .max_w(u(800.0))
-                    .px(u(28.0))
-                    .pt(u(26.0))
-                    .pb(u(40.0))
-                    .gap(u(20.0))
-                    .child(page_title(state.t(title), p))
-                    .child(body),
-            ),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scrollbar()
+                .id(title)
+                .child(motion::enter_later(content, "section", (0.0, 10.0), cx)),
         )
         .into_any_element()
 }

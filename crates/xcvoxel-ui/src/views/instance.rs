@@ -31,6 +31,7 @@ use crate::components::{
     segmented, small_icon, time_ago, u,
 };
 use crate::dialogs;
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::{ActiveTask, InstanceTab, LauncherState, Page};
 use crate::views::instance_actions::{instance_menu, open_folder, play_button, running_since};
@@ -104,7 +105,12 @@ impl Render for InstancePage {
                 culprit_bar(state, inst, &self.shell)
                     .map(|bar| div().flex_none().px(u(28.0)).pb(u(8.0)).child(bar)),
             )
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().child(motion::enter_later(
+                div().size_full().child(body),
+                tab_label(tab),
+                (0.0, 10.0),
+                cx,
+            )))
             .into_any_element()
     }
 }

@@ -9,7 +9,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, Pixels, Point, SharedString, Window, div, point, px,
+    Anchor, AnyElement, App, Context, ElementId, FontWeight, Pixels, Point, SharedString, Window,
+    div, point, px,
 };
 use xcvoxel_core::ContentType;
 
@@ -19,6 +20,7 @@ use crate::components::{
     icon_surface, pressable, small_icon, u,
 };
 use crate::dialogs;
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::{
     ActiveTask, Browse, InstanceTab, LauncherState, Page, SettingsSection, TaskKind,
@@ -67,10 +69,21 @@ pub fn title_bar(
             .child(forward)
             .child(breadcrumbs(state, cx))
             .child(div().flex_1())
-            .children(offline(state, cx))
-            .children(activity(shell, cx))
-            .children(new_version(shell, cx)),
+            .children(offline(state, cx).map(|pill| arrive("offline-in".into(), pill, cx)))
+            .children(
+                activity(shell, cx)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, pill)| arrive(("activity-in", ix).into(), pill, cx))
+                    .collect::<Vec<_>>(),
+            )
+            .children(new_version(shell, cx).map(|pill| arrive("version-in".into(), pill, cx))),
     )
+}
+
+/// Something new in the title bar.
+fn arrive(id: ElementId, pill: impl IntoElement, cx: &App) -> impl IntoElement {
+    motion::enter(div().flex_none().child(pill), id, (14.0, 0.0), cx)
 }
 
 /// Title bar of the setup, which has no pages to go to.
@@ -316,6 +329,7 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
         .collect();
 
     v_flex()
+        .relative()
         .flex_none()
         .w(u(RAIL_WIDTH))
         .h_full()
@@ -323,6 +337,7 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
         .pt(u(8.0))
         .pb(u(12.0))
         .gap(u(6.0))
+        .child(motion::highlight("rail", p.accent_aqua_soft, p.radius_md, true))
         .child(rail_item(shell, "library", IconName::LayoutGrid, on_library, Page::Library, cx))
         .child(rail_item(shell, "discover", IconName::Compass, on_discover, discover, cx))
         .child(rail_item(shell, "skins", IconName::Shirt, *page == Page::Skins, Page::Skins, cx))
@@ -386,7 +401,7 @@ fn rail_item(
         .size(u(44.0))
         .rounded(p.radius_md)
         .text_color(if active { p.accent_aqua } else { p.text_secondary })
-        .when(active, |el| el.bg(p.accent_aqua_soft))
+        .when(active, |el| el.child(motion::selected("rail")))
         .hover_unless(active, move |s| s.bg(p.bg_surface).text_color(p.text_primary))
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .child(Icon::new(icon).size(u(21.0)))

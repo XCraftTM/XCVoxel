@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, Asset, Global, ImageCacheError, ImageSource, ImgResourceLoader, RenderImage, Resource,
-    SharedString, Window,
+    App, Asset, Global, ImageCacheError, ImageId, ImageSource, ImgResourceLoader, RenderImage,
+    Resource, SharedString, Window,
 };
 use image::{Frame, RgbaImage};
 use xcvoxel_app::AppResult;
@@ -19,11 +19,30 @@ use crate::backend;
 /// Memory for decoded pictures. GPUI would keep all of them until the launcher ends.
 const MEMORY: usize = 64 * 1024 * 1024;
 
+/// Gives a picture as soon as it is there.
+pub type PictureLoader =
+    Arc<dyn Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>>>;
+
 /// Decoded pictures by their file, with their size in memory and when they were last shown.
 #[derive(Default)]
 struct Decoded {
     pictures: HashMap<Arc<Path>, (usize, Instant)>,
     bytes: usize,
+}
+
+/// When pictures were shown for the first time, for those that have just appeared.
+#[derive(Default)]
+struct FirstShown(HashMap<ImageId, Instant>);
+
+impl Global for FirstShown {}
+
+/// How long ago a picture was shown for the first time.
+pub fn shown_for(picture: &RenderImage, cx: &mut App) -> Duration {
+    let first = cx.default_global::<FirstShown>();
+    if first.0.len() > 4096 {
+        first.0.retain(|_, since| since.elapsed() < Duration::from_secs(1));
+    }
+    first.0.entry(picture.id).or_insert_with(Instant::now).elapsed()
 }
 
 impl Global for Decoded {}

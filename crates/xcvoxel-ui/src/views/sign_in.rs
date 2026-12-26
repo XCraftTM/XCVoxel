@@ -12,6 +12,7 @@ use qrcode::{Color, QrCode};
 use xcvoxel_auth::DeviceCodePrompt;
 
 use crate::components::{NeedsInternet as _, button, card, hint, section_title, setting_row, u};
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
 
@@ -41,14 +42,18 @@ pub fn sign_in(state: &LauncherState, cx: &mut Context<XcVoxelShell>) -> impl In
         .w_full()
         .gap(u(20.0))
         .children(state.auth_error.clone().map(|error| {
-            div()
+            let error = div()
                 .px(u(16.0))
                 .py(u(12.0))
                 .rounded(p.radius_md)
                 .bg(p.status_danger.alpha(0.12))
-                .child(error)
+                .child(error);
+            motion::enter(error, "auth-error", (0.0, -10.0), cx)
         }))
-        .children(state.device_code_prompt.as_ref().map(|code| device_code(state, code, cx)))
+        .children(state.device_code_prompt.as_ref().map(|code| {
+            let code = div().child(device_code(state, code, cx));
+            motion::enter(code, "device-code", (0.0, -10.0), cx)
+        }))
         .child(card(p).child(setting_row(
             state.t("accounts.add_microsoft"),
             Some(state.t("accounts.add_microsoft_hint")),

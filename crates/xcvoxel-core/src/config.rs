@@ -9,6 +9,17 @@ use crate::model::GraphicsBackend;
 use crate::options::{GameOptions, MemoryOptions};
 use crate::paths::write_file_atomic;
 
+/// How much of the interface moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    #[default]
+    Full,
+    /// Things fade in and out, but stay in their place.
+    Less,
+    None,
+}
+
 /// Global UI spacing and hit-target density preset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +128,7 @@ pub struct LauncherConfig {
     pub theme_id: String,
     pub locale: String,
     pub density: UiDensity,
+    pub motion: Motion,
     pub library_layout: LibraryLayout,
     pub discover: DiscoverConfig,
     pub project_cards: CardsConfig,
@@ -150,6 +162,7 @@ impl Default for LauncherConfig {
             theme_id: "midnight-aqua".to_string(),
             locale: "en".to_string(),
             density: UiDensity::Default,
+            motion: Motion::Full,
             library_layout: LibraryLayout::Grid,
             discover: DiscoverConfig::default(),
             project_cards: CardsConfig::default(),

@@ -31,6 +31,7 @@ use crate::components::{
 use crate::dialogs::install::{self, Wanted};
 use crate::format;
 use crate::list_keys::ListKey;
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::{LauncherState, Page};
 use crate::theme_bridge::XcPalette;
@@ -322,15 +323,17 @@ impl DiscoverPage {
                 }
             })
             .collect();
-        div()
+        let entries = div()
             .w_full()
             .grid()
             .grid_cols(shape.columns as u16)
             .gap(u(GAP))
             .pb(u(GAP))
             .pr(u(SCROLLBAR))
-            .children(entries)
-            .into_any_element()
+            .children(entries);
+        let (search, since) = self.arrived;
+        let id = SharedString::from(format!("line-{search}-{line}"));
+        motion::enter_in_turn(entries, id, line, since, cx).into_any_element()
     }
 
     // ---- A project --------------------------------------------------------------------------

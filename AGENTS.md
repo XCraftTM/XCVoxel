@@ -75,6 +75,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `reorder.rs` | Moving entries of a list or grid with the mouse |
 | `list_keys.rs` | Moving through a list with the arrow keys and marking entries |
 | `middle_scroll.rs` | Scrolling with the middle mouse button |
+| `motion.rs` | Everything that moves: pages, highlights, tiles, pictures. New movements use it, so they follow the setting for animations and stop when nothing happens |
 | `rich_text.rs` | Markdown and HTML of descriptions |
 | `state.rs` | `LauncherState`: everything the views show, without GPUI types where possible (unit tested) |
 | `shell.rs` | Root view, key bindings, jobs, background events, messages |

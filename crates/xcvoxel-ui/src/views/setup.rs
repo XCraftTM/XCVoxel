@@ -10,6 +10,7 @@ use gpui_kit::{AnyElement, Context, SharedString, div, px};
 
 use crate::assets::{backdrop, logo};
 use crate::components::{HoverUnless as _, button, hint, page_title, pressable, small_icon, u};
+use crate::motion;
 use crate::plates::Backdrop;
 use crate::shell::XcVoxelShell;
 use crate::state::{LauncherState, SetupStep};
@@ -32,6 +33,7 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
 
     let go = |id: &'static str, label: &str, to: SetupStep, cx: &mut Context<XcVoxelShell>| {
         button(id).label(state.t(label)).on_click(cx.listener(move |this, _, _, cx| {
+            this.setup_side = if id == "setup-back" { -1.0 } else { 1.0 };
             this.state.setup = to;
             cx.notify();
         }))
@@ -42,9 +44,11 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
         Account => (Some(Theme), None),
     };
     let dots = [Language, Theme, Account].map(|one| {
-        let is_open = one == step;
-        let color = if is_open { p.accent_aqua } else { p.border_strong };
-        div().h(u(6.0)).w(u(if is_open { 20.0 } else { 6.0 })).rounded_full().bg(color)
+        let dot = div().h(u(6.0)).rounded_full();
+        motion::switch_over(dot, ("dot", one as usize), one == step, cx, move |dot, open| {
+            let color = p.border_strong.blend(p.accent_aqua.opacity(open.clamp(0.0, 1.0)));
+            dot.w(u(6.0 + 14.0 * open)).bg(color)
+        })
     });
     let footer = h_flex()
         .flex_none()
@@ -63,23 +67,27 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
         .items_center()
         .justify_center()
         .child(backdrop(Backdrop::Plate, BLOCKS, "", px(0.0)))
-        .child(div().relative().child(logo(u(120.0))));
-    let page = v_flex().id(title).flex_1().min_h_0().overflow_y_scrollbar().child(
-        v_flex()
-            .w_full()
-            .max_w(u(700.0))
-            .px(u(48.0))
-            .pt(u(56.0))
-            .pb(u(24.0))
-            .gap(u(24.0))
-            .child(
-                v_flex()
-                    .gap(u(6.0))
-                    .child(page_title(state.t(title), p))
-                    .child(hint(state.t(explanation), p)),
-            )
-            .child(content),
-    );
+        .child(motion::enter(div().child(logo(u(120.0))), "logo", (0.0, 26.0), cx));
+    let page = v_flex()
+        .w_full()
+        .max_w(u(700.0))
+        .px(u(48.0))
+        .pt(u(56.0))
+        .pb(u(24.0))
+        .gap(u(24.0))
+        .child(
+            v_flex()
+                .gap(u(6.0))
+                .child(page_title(state.t(title), p))
+                .child(hint(state.t(explanation), p)),
+        )
+        .child(content);
+    let page = v_flex()
+        .id("setup-page")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .child(motion::enter(page, title, (shell.setup_side * 32.0, 0.0), cx));
     h_flex()
         .flex_1()
         .min_h_0()

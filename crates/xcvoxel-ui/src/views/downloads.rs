@@ -11,6 +11,7 @@ use crate::components::{
     small_icon, time_ago, u,
 };
 use crate::format;
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::{ActiveTask, FinishedTask, LauncherState, TaskKind};
 
@@ -44,11 +45,10 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
                         v_flex()
                             .gap(u(12.0))
                             .child(section_title(state.t("downloads.active"), p))
-                            .child(
-                                card(p).children(
-                                    rows.map(|(ix, task)| active_row(state, ix, task, cx)),
-                                ),
-                            ),
+                            .child(card(p).children(rows.map(|(ix, task)| {
+                                let row = div().child(active_row(state, ix, task, cx));
+                                motion::enter_later(row, ("task-in", ix), (0.0, -8.0), cx)
+                            }))),
                     )
                 })
                 .when(!state.finished_tasks.is_empty(), |el| {

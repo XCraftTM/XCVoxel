@@ -15,8 +15,8 @@ pub mod version;
 
 pub use archive::{ZipBuilder, ZipReader, list_files};
 pub use config::{
-    CardsConfig, DiscoverConfig, LauncherConfig, LibraryLayout, PlaytimeConfig, ScreenshotGroups,
-    ScreenshotOrder, ScreenshotsConfig, UiDensity,
+    CardsConfig, DiscoverConfig, LauncherConfig, LibraryLayout, Motion, PlaytimeConfig,
+    ScreenshotGroups, ScreenshotOrder, ScreenshotsConfig, UiDensity,
 };
 pub use error::{CoreError, CoreResult};
 pub use instance_dir::{ContentFolder, InstanceOverview, Screenshot, copy_game_dir};

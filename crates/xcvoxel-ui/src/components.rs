@@ -31,6 +31,7 @@ use xcvoxel_store::Side;
 
 use crate::assets::{backdrop, instance_icon, is_complete};
 use crate::chrome::RAIL_WIDTH;
+use crate::motion;
 use crate::plates::Backdrop;
 use crate::state::LauncherState;
 use crate::theme_bridge::XcPalette;
@@ -480,12 +481,17 @@ pub fn local_icon(path: Option<&Path>, fallback: IconName, size: f32, p: XcPalet
 ///
 /// It is positioned itself, not inside a filling div: there the image would keep its own aspect
 /// ratio, overflow the parent and lose its rounded bottom corners.
-pub fn cover(
-    source: impl Into<ImageSource>,
-    corners: impl Into<Corners<Pixels>>,
-) -> impl IntoElement {
-    let picture = img(source).absolute().inset_0().size_full().object_fit(ObjectFit::Cover);
-    picture.corner_radii(corners.into())
+pub fn cover(source: impl Into<ImageSource>, corners: impl Into<Corners<Pixels>>) -> AnyElement {
+    let source = source.into();
+    let picture = |source: ImageSource| {
+        let picture = img(source).absolute().inset_0().size_full().object_fit(ObjectFit::Cover);
+        picture.corner_radii(corners.into())
+    };
+    match source.clone() {
+        // These have to be loaded first.
+        ImageSource::Custom(load) => motion::arriving(picture(source), load).into_any_element(),
+        _ => picture(source).into_any_element(),
+    }
 }
 
 /// Large heading of a page.
@@ -619,17 +625,19 @@ pub fn segmented(
             .px(u(13.0))
             .rounded(p.radius_sm)
             .text_color(if is_selected { p.text_primary } else { p.text_secondary })
-            .when(is_selected, |el| el.bg(p.bg_input))
+            .when(is_selected, |el| el.relative().child(motion::selected(id)))
             .hover_unless(is_selected, move |s| s.text_color(p.text_primary))
             .child(label)
             .on_click(move |_, window, cx| on_select(&ix, window, cx))
     });
     h_flex()
+        .relative()
         .flex_none()
         .p(u(3.0))
         .gap(u(2.0))
         .rounded(p.radius_sm + px(3.0))
         .bg(p.bg_void.alpha(0.6))
+        .child(motion::highlight(id, p.bg_input, p.radius_sm, false))
         .children(options)
 }
 
@@ -762,7 +770,17 @@ pub fn input_row(
     setting_row(title, explanation, input, p)
 }
 
-/// Entry of the section list next to a page of settings.
+/// Holds the entries of the section list next to a page of settings.
+pub fn section_list(p: XcPalette) -> Div {
+    v_flex().relative().flex_none().h_full().gap(u(2.0)).child(motion::highlight(
+        "sections",
+        p.bg_surface,
+        p.radius_sm,
+        false,
+    ))
+}
+
+/// Entry of a [`section_list`].
 pub fn section_entry(
     id: &'static str,
     label: SharedString,
@@ -779,7 +797,8 @@ pub fn section_entry(
         .gap(u(12.0))
         .rounded(p.radius_sm)
         .text_color(p.text_secondary)
-        .when(active, |el| el.bg(p.bg_surface).text_color(p.text_primary))
+        .when(active, |el| el.relative().text_color(p.text_primary))
+        .when(active, |el| el.child(motion::selected("sections")))
         .hover_unless(active, move |s| s.bg(p.bg_surface.alpha(0.6)))
         .child(Icon::new(icon).size(u(17.0)).when(active, |icon| icon.text_color(p.accent_aqua)))
         .child(label)

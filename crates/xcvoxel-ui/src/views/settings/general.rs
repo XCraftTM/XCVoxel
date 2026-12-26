@@ -5,7 +5,7 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, SharedString, div, px};
-use xcvoxel_core::{ThemeManifest, UiDensity};
+use xcvoxel_core::{Motion, ThemeManifest, UiDensity};
 
 use crate::backend;
 use crate::components::{
@@ -14,6 +14,7 @@ use crate::components::{
 };
 use crate::dialogs::pick_folder;
 use crate::format;
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
 use crate::theme_bridge::XcPalette;
@@ -25,6 +26,12 @@ const SIZES: [(UiDensity, &str); 3] = [
     (UiDensity::Compact, "settings.size_compact"),
     (UiDensity::Default, "settings.size_default"),
     (UiDensity::Touch, "settings.size_touch"),
+];
+
+const MOTIONS: [(Motion, &str); 3] = [
+    (Motion::Full, "settings.motion_full"),
+    (Motion::Less, "settings.motion_less"),
+    (Motion::None, "settings.motion_none"),
 ];
 
 const PARALLEL_DOWNLOADS: [u8; 4] = [4, 8, 16, 32];
@@ -41,6 +48,19 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
         cx.listener(|this, ix: &usize, window, cx| {
             this.state.config.density = SIZES[*ix].0;
             this.apply_appearance(window, cx);
+        }),
+    );
+
+    let motion = segmented(
+        "motion",
+        MOTIONS.map(|(_, key)| state.t(key)),
+        MOTIONS.iter().position(|(motion, _)| *motion == state.config.motion),
+        p,
+        cx.listener(|this, ix: &usize, _, cx| {
+            this.state.config.motion = MOTIONS[*ix].0;
+            this.state.save_config();
+            motion::set(this.state.config.motion, cx);
+            cx.notify();
         }),
     );
 
@@ -75,12 +95,15 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
                 .child(theme_cards(state, cx)),
         )
         .child(
-            card(p).child(setting_row(state.t("settings.size"), None, size, p)).child(setting_row(
-                state.t("settings.language"),
-                None,
-                language,
-                p,
-            )),
+            card(p)
+                .child(setting_row(state.t("settings.size"), None, size, p))
+                .child(setting_row(
+                    state.t("settings.motion"),
+                    Some(state.t("settings.motion_hint")),
+                    motion,
+                    p,
+                ))
+                .child(setting_row(state.t("settings.language"), None, language, p)),
         )
         .into_any_element()
 }

@@ -11,6 +11,7 @@ mod keys;
 mod list_keys;
 mod main_window;
 mod middle_scroll;
+mod motion;
 mod plates;
 mod reorder;
 mod rich_text;
@@ -139,6 +140,7 @@ fn run(start: Instant) -> AppResult<()> {
             error!(%err, "failed to register bundled fonts");
         }
         state.palette = apply_theme(&active_theme, state.config.density, cx);
+        motion::set(state.config.motion, cx);
         keys::bind(&state.config, cx);
         main_window::start(state, request, cx);
         cx.spawn(async move |cx| {
