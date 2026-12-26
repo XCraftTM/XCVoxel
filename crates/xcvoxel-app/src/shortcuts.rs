@@ -196,6 +196,7 @@ mod system {
 mod system {
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
 
     use image::{ImageFormat, ImageResult};
     use xcvoxel_core::user_data_dir;
@@ -220,7 +221,11 @@ mod system {
         write_file_atomic(file, desktop_entry(name, &program, args, icon).as_bytes())?;
         // Desktops ask for this before they start something.
         let permissions = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(file, permissions).map_err(AppError::io(file))
+        fs::set_permissions(file, permissions).map_err(AppError::io(file))?;
+        // GNOME also wants to know that the user trusts it. Others do not have this program.
+        let trust = ["metadata::trusted", "true"];
+        let _ = Command::new("gio").arg("set").arg(file).args(trust).output();
+        Ok(())
     }
 }
 

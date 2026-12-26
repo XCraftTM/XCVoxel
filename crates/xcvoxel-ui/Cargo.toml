@@ -57,6 +57,7 @@ publisher = "XCraftTM"
 homepage = "https://github.com/XCraftTM/XCVoxel"
 copyright = "GPL-3.0-only"
 category = "Game"
+long-description = "Keeps every Minecraft version and modpack in an instance of its own and installs mods, resource packs, shaders and modpacks from Modrinth, CurseForge and other stores."
 out-dir = "../../dist"
 binaries = [{ path = "xcvoxel", main = true }, { path = "xcvoxel-cli" }]
 icons = ["../../packaging/icons/*"]
@@ -93,6 +94,7 @@ sidebar-image = "../../packaging/windows/sidebar.bmp"
 header-image = "../../packaging/windows/header.bmp"
 
 [package.metadata.packager.deb]
+package-name = "xcvoxel"
 section = "games"
 desktop-template = "../../packaging/linux/xcvoxel.desktop"
 depends = [

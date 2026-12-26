@@ -90,6 +90,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli
+          # cargo-packager fetches this without the right for everybody to start it, and the tool
+          # for AppImages refuses that.
+          tools=~/.cache/.cargo-packager/AppImage
+          source=https://github.com/tauri-apps/binary-releases/releases/download/apprun-old
+          curl -sSfL --create-dirs -o "$tools/AppRun-${{ matrix.arch }}" "$source/AppRun-${{ matrix.arch }}"
+          chmod 755 "$tools/AppRun-${{ matrix.arch }}"
           cargo packager --release --formats deb,appimage --packages xcvoxel-ui
           cargo generate-rpm -p crates/xcvoxel-ui -o dist/
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
