@@ -89,9 +89,22 @@ fn predicate_matches(predicate: &str, version: &Version) -> bool {
         .find_map(|op| Some((*op, predicate.strip_prefix(op)?.trim())))
         .unwrap_or(("", predicate));
 
-    // `1.20.x` and `1.20.*` accept everything that starts with 1.20.
+    // What follows a plus does not count, not even an x at its end.
+    let operand = operand.split('+').next().unwrap_or(operand);
+
+    // `1.20.x` and `1.20.*` stand for everything that starts with 1.20.
     if let Some(prefix) = operand.strip_suffix(".x").or_else(|| operand.strip_suffix(".*")) {
-        return Version::parse(prefix).is_none_or(|p| same_prefix(&p, version, p.numbers.len()));
+        return Version::parse(prefix).is_none_or(|prefix| {
+            let is_one = same_prefix(&prefix, version, prefix.numbers.len());
+            let ordering = version.compare(&prefix);
+            match operator {
+                ">=" => is_one || ordering == Ordering::Greater,
+                "<=" => is_one || ordering == Ordering::Less,
+                ">" => !is_one && ordering == Ordering::Greater,
+                "<" => !is_one && ordering == Ordering::Less,
+                _ => is_one,
+            }
+        });
     }
     // Mod authors write `<2.0-` to also exclude pre-releases of 2.0.
     let operand = operand.strip_suffix('-').map_or(operand.to_string(), |base| format!("{base}-0"));
@@ -163,6 +176,13 @@ mod tests {
             ("^2.0", "3.0", false),
             ("1.20.x", "1.20.4", true),
             ("1.20.x", "1.21", false),
+            (">=1.20.x", "1.21", true),
+            (">=1.20.x", "1.19.4", false),
+            ("<=1.20.x", "1.20.4", true),
+            (">1.20.x", "1.20.4", false),
+            ("<1.20.x", "1.19.4", true),
+            (">=2.3.1+26.3.x", "2.3.2+26.3.x", true),
+            (">=2.3.1+26.3.x", "2.3.0+26.3.x", false),
             ("1.21.1", "1.21.1+build.7", true),
             ("<0.6.0", "0.6.0-beta.1", true),
             ("<0.6.0-", "0.6.0-beta.1", false),
