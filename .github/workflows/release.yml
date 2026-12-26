@@ -116,6 +116,9 @@ jobs:
           cargo packager --formats app,dmg --packages xcvoxel-ui \
             --target universal-apple-darwin --binaries-dir "$PWD/target/universal"
           cargo xtask mac-update dist/XCVoxel.app "dist/xcvoxel_${VERSION}_universal.app.zip"
+          codesign --verify --deep --strict dist/XCVoxel.app
+          XCVOXEL_DATA_DIR="$RUNNER_TEMP/data" \
+            dist/XCVoxel.app/Contents/MacOS/xcvoxel --smoke-exit-ms 5000
 
       - uses: actions/upload-artifact@v4
         with:

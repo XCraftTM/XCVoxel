@@ -1,5 +1,5 @@
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{Anchor, App, Hsla, Pixels, Rgba, px};
+use gpui_kit::{Anchor, App, Hsla, Pixels, Rgba, WindowAppearance, px};
 use xcvoxel_core::{RgbaColor, ThemeManifest, UiDensity};
 
 use crate::assets::{MONO_FONT, UI_FONT};
@@ -74,7 +74,12 @@ pub fn parse_hsla(hex: &str) -> Hsla {
 
 /// Apply an XCVoxel theme and interface size to `gpui-component`'s global `Theme`.
 pub fn apply_theme(manifest: &ThemeManifest, density: UiDensity, cx: &mut App) -> XcPalette {
-    let mode = if manifest.is_dark() { ThemeMode::Dark } else { ThemeMode::Light };
+    let (mode, appearance) = match manifest.is_dark() {
+        true => (ThemeMode::Dark, WindowAppearance::Dark),
+        false => (ThemeMode::Light, WindowAppearance::Light),
+    };
+    // What the system draws has to fit, such as the buttons of the window on macOS.
+    cx.set_window_appearance(Some(appearance));
     Theme::change(mode, None, cx);
 
     let p = XcPalette::from_manifest(manifest);
