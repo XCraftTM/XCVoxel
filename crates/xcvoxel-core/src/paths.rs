@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-use directories::ProjectDirs;
+use directories::{BaseDirs, ProjectDirs};
 use tempfile::NamedTempFile;
 
 use crate::error::{CoreError, CoreResult};
@@ -209,6 +209,19 @@ pub fn write_file_atomic(target: &Path, contents: &[u8]) -> CoreResult<()> {
     temp.persist(target)
         .map_err(|err| CoreError::Io { path: target.to_path_buf(), source: err.error })?;
     Ok(())
+}
+
+/// Whether the launcher runs in the sandbox of Flatpak.
+pub fn is_flatpak() -> bool {
+    Path::new("/.flatpak-info").exists()
+}
+
+/// Where the programs of this user keep their data. In a sandbox, `BaseDirs` only knows the
+/// folder of the launcher itself.
+pub fn user_data_dir() -> Option<PathBuf> {
+    let dirs = BaseDirs::new()?;
+    let hidden = is_flatpak().then(|| dirs.home_dir().join(".local/share"));
+    Some(hidden.unwrap_or_else(|| dirs.data_dir().to_path_buf()))
 }
 
 #[cfg(test)]

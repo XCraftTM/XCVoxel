@@ -28,9 +28,17 @@ jobs:
         include:
           - name: Windows
             os: windows-latest
+            arch: x64
+          - name: Windows on ARM
+            os: windows-11-arm
+            arch: arm64
           # An older system, so the programs also run on older distributions.
           - name: Linux
             os: ubuntu-22.04
+            arch: x86_64
+          - name: Linux on ARM
+            os: ubuntu-22.04-arm
+            arch: aarch64
           - name: macOS
             os: macos-latest
             targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -54,7 +62,7 @@ jobs:
             pkg-config libfontconfig1-dev libfreetype6-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libwayland-dev libvulkan-dev libfuse2
+            libwayland-dev libvulkan-dev libfuse2 flatpak flatpak-builder
 
       - name: Install packaging tools
         run: |
@@ -76,7 +84,7 @@ jobs:
           cargo packager --release --formats nsis --packages xcvoxel-ui
           cargo xtask portable --programs target/release \
             --with LICENSE --with THIRD_PARTY_NOTICES.md --with dist/LICENSES.txt \
-            "dist/xcvoxel_${VERSION}_x64_portable.zip"
+            "dist/xcvoxel_${VERSION}_${{ matrix.arch }}_portable.zip"
 
       - name: Package for Linux
         if: runner.os == 'Linux'
@@ -84,6 +92,11 @@ jobs:
           cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli
           cargo packager --release --formats deb,appimage --packages xcvoxel-ui
           cargo generate-rpm -p crates/xcvoxel-ui -o dist/
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse \
+            --repo=target/flatpak target/flatpak-build packaging/linux/dev.xcrafttm.xcvoxel.yml
+          flatpak build-bundle target/flatpak "dist/xcvoxel_${VERSION}_${{ matrix.arch }}.flatpak" \
+            dev.xcrafttm.xcvoxel
 
       - name: Package for macOS
         if: runner.os == 'macOS'
@@ -103,7 +116,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: packages-${{ runner.os }}
+          name: packages-${{ matrix.os }}
           if-no-files-found: error
           path: |
             dist/*.exe
@@ -111,6 +124,7 @@ jobs:
             dist/*.deb
             dist/*.rpm
             dist/*.AppImage
+            dist/*.flatpak
             dist/*.dmg
 
   release:

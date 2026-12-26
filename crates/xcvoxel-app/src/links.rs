@@ -5,6 +5,7 @@ use std::io;
 
 #[cfg(target_os = "linux")]
 pub(crate) use system::program;
+use xcvoxel_core::is_flatpak;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreLinks {
@@ -24,7 +25,7 @@ impl StoreLinks {
 
     /// Whether programs can register themselves for links on this system.
     pub fn can_be_changed() -> bool {
-        cfg!(any(windows, target_os = "linux"))
+        cfg!(any(windows, target_os = "linux")) && !is_flatpak()
     }
 
     /// Whether these links open this launcher.
@@ -134,7 +135,7 @@ mod system {
 
     use directories::BaseDirs;
 
-    use super::io;
+    use super::{io, is_flatpak};
     use crate::shortcuts::quoted;
 
     const ENTRY: &str = "xcvoxel-links.desktop";
@@ -158,13 +159,17 @@ mod system {
         if done.success() { Ok(()) } else { Err(io::Error::other("xdg-mime failed")) }
     }
 
-    /// What starts this launcher.
-    pub fn program() -> io::Result<PathBuf> {
-        env::var_os("APPIMAGE").map_or_else(env::current_exe, |app_image| Ok(app_image.into()))
+    /// The command that starts this launcher.
+    pub fn program() -> io::Result<String> {
+        if is_flatpak() {
+            return Ok("flatpak run dev.xcrafttm.xcvoxel".into());
+        }
+        let app_image = env::var_os("APPIMAGE").map(|app_image| Ok(app_image.into()));
+        let program: PathBuf = app_image.unwrap_or_else(env::current_exe)?;
+        Ok(quoted(&program.display().to_string()))
     }
 
-    fn entry(program: &Path) -> String {
-        let program = quoted(&program.display().to_string());
+    fn entry(program: &str) -> String {
         format!(
             "[Desktop Entry]\nType=Application\nName=XCVoxel\nExec={program} %u\nIcon=xcvoxel\n\
              NoDisplay=true\nMimeType=x-scheme-handler/modrinth;x-scheme-handler/curseforge;\n"
@@ -199,7 +204,7 @@ mod system {
             assert!(fs::read_to_string(&list).expect("read").contains(ENTRY));
             forget(&list, "x-scheme-handler/modrinth").expect("forget");
             assert_eq!(fs::read_to_string(&list).expect("read"), other);
-            assert!(entry(Path::new("/opt/My $App")).contains("Exec=\"/opt/My \\\\$App\" %u\n"));
+            assert!(entry(&quoted("/opt/My $App")).contains("Exec=\"/opt/My \\\\$App\" %u\n"));
         }
     }
 }

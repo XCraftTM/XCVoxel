@@ -1,0 +1,83 @@
+# Puts programs that are built already into a Flatpak. In the folder with this file:
+#   flatpak-builder --user --install-deps-from=flathub --force-clean --repo=repo build dev.xcrafttm.xcvoxel.yml
+#   flatpak build-bundle repo xcvoxel.flatpak dev.xcrafttm.xcvoxel
+id: dev.xcrafttm.xcvoxel
+runtime: org.freedesktop.Platform
+runtime-version: "25.08"
+sdk: org.freedesktop.Sdk
+command: xcvoxel
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=x11
+  - --socket=pulseaudio
+  # Graphics and gamepads.
+  - --device=all
+  # Tokens are kept in the keyring.
+  - --talk-name=org.freedesktop.secrets
+  # Files CurseForge only hands out in the browser.
+  - --filesystem=xdg-download
+  # Shortcuts to games.
+  - --filesystem=xdg-desktop
+  - --filesystem=~/.local/share/applications:create
+  # Instances of other launchers.
+  - --filesystem=~/.local/share/PrismLauncher:ro
+  - --filesystem=~/.var/app/org.prismlauncher.PrismLauncher:ro
+  - --filesystem=~/.minecraft:ro
+modules:
+  # Minecraft up to 1.12 asks this program for the size of the screen.
+  - name: xrandr
+    buildsystem: autotools
+    sources:
+      - type: archive
+        url: https://xorg.freedesktop.org/archive/individual/app/xrandr-1.5.4.tar.xz
+        sha256: 2cafccb2aaf2491a4068676117a0d4f90ab307724b96fffc54cd1da953779400
+    cleanup: [/share/man, /bin/xkeystone]
+
+  - name: gamemode
+    buildsystem: meson
+    config-opts: [-Dwith-sd-bus-provider=no-daemon, -Dwith-examples=false]
+    post-install:
+      - install -Dm755 ../data/gamemoderun -t /app/bin
+    sources:
+      - type: archive
+        dest-filename: gamemode.tar.gz
+        url: https://api.github.com/repos/FeralInteractive/gamemode/tarball/1.8.2
+        sha256: 2886d4ce543c78bd2a364316d5e7fd59ef06b71de63f896b37c6d3dc97658f60
+    cleanup: [/include, /lib/pkgconfig]
+
+  - name: xcvoxel
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 xcvoxel xcvoxel-cli -t /app/bin
+      # Everything has to be called like the program.
+      - sed -i "s/^Icon=.*/Icon=$FLATPAK_ID/" xcvoxel.desktop
+      - sed -i "s/xcvoxel.desktop/$FLATPAK_ID.desktop/" $FLATPAK_ID.metainfo.xml
+      - install -Dm644 xcvoxel.desktop /app/share/applications/$FLATPAK_ID.desktop
+      - install -Dm644 xcvoxel-mime.xml /app/share/mime/packages/$FLATPAK_ID.xml
+      - install -Dm644 $FLATPAK_ID.metainfo.xml -t /app/share/metainfo
+      - |
+        for size in 32 64 128 256 512; do
+          install -Dm644 ${size}x$size.png /app/share/icons/hicolor/${size}x$size/apps/$FLATPAK_ID.png
+        done
+      - install -Dm644 LICENSE THIRD_PARTY_NOTICES.md LICENSES.txt -t /app/share/licenses/$FLATPAK_ID
+    sources:
+      - type: file
+        path: ../../target/release/xcvoxel
+      - type: file
+        path: ../../target/release/xcvoxel-cli
+      - type: file
+        path: xcvoxel.desktop
+      - type: file
+        path: xcvoxel-mime.xml
+      - type: file
+        path: dev.xcrafttm.xcvoxel.metainfo.xml
+      - type: dir
+        path: ../icons
+      - type: file
+        path: ../../LICENSE
+      - type: file
+        path: ../../THIRD_PARTY_NOTICES.md
+      - type: file
+        path: ../../dist/LICENSES.txt

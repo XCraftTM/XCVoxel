@@ -2,10 +2,11 @@
 
 | File | System | Updates itself |
 | :--- | :--- | :--- |
-| `xcvoxel_<version>_x64-setup.exe` | Windows, installed for one user account | yes |
-| `xcvoxel_<version>_x64_portable.zip` | Windows, keeps its data next to the program | yes |
-| `xcvoxel_<version>_x86_64.AppImage` | Linux | yes |
-| `xcvoxel_<version>_amd64.deb`, `xcvoxel-<version>-1.x86_64.rpm` | Debian, Ubuntu, Fedora, openSUSE | no, shows a hint |
+| `xcvoxel_<version>_x64-setup.exe`, `_arm64-setup.exe` | Windows, installed for one user account | yes |
+| `xcvoxel_<version>_x64_portable.zip`, `_arm64_portable.zip` | Windows, keeps its data next to the program | yes |
+| `xcvoxel_<version>_x86_64.AppImage`, `_aarch64.AppImage` | Linux | yes |
+| `xcvoxel_<version>_amd64.deb`, `xcvoxel-<version>-1.x86_64.rpm` | Debian, Ubuntu, Fedora, openSUSE, also for ARM | no, shows a hint |
+| `xcvoxel_<version>_x86_64.flatpak`, `_aarch64.flatpak` | Every Linux with Flatpak | no, shows a hint |
 | `XCVoxel_<version>_universal.dmg` | macOS 12 and later, Apple and Intel processors | yes |
 
 Every package contains the launcher (`xcvoxel`) and the command line (`xcvoxel-cli`).

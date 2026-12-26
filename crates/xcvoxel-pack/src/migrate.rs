@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use xcvoxel_core::{
     ArgumentOptions, LoaderKind, MemoryOptions, OwnOptions, list_files, parse_rfc3339, safe_join,
+    user_data_dir,
 };
 use xcvoxel_instance::{ContentIndex, ContentKind, InstanceSettings, LinkedPack, TrackedFile};
 use xcvoxel_store::FileSource;
@@ -62,8 +63,8 @@ pub struct FoundInstance {
 
 /// Look in the usual places of all known launchers.
 pub fn find_instances() -> Vec<FoundInstance> {
-    let Some(dirs) = BaseDirs::new() else { return Vec::new() };
-    let (data, home) = (dirs.data_dir(), dirs.home_dir());
+    let (Some(dirs), Some(data)) = (BaseDirs::new(), user_data_dir()) else { return Vec::new() };
+    let home = dirs.home_dir();
     let mut found = Vec::new();
     for (name, launcher) in [
         ("PrismLauncher", SourceLauncher::Prism),

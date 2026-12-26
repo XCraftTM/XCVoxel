@@ -30,7 +30,9 @@ pub use options::{
     MemoryOptions, OptionGroup, OwnOptions, TweakOptions, WindowMode, WindowOptions,
 };
 pub use parallel::in_parallel;
-pub use paths::{LauncherPaths, clean_file_name, safe_join, write_file_atomic};
+pub use paths::{
+    LauncherPaths, clean_file_name, is_flatpak, safe_join, user_data_dir, write_file_atomic,
+};
 pub use theme::{RgbaColor, ThemeColors, ThemeManifest, ThemeRegistry, ThemeShape};
 pub use time::{day_starts, local_time, month_starts, parse_local_time, parse_rfc3339, unix_now};
 pub use version::McVersion;

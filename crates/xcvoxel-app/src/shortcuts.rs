@@ -197,8 +197,8 @@ mod system {
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt as _;
 
-    use directories::BaseDirs;
     use image::{ImageFormat, ImageResult};
+    use xcvoxel_core::user_data_dir;
 
     use super::*;
 
@@ -206,7 +206,7 @@ mod system {
     pub const ICON: &str = "png";
 
     pub fn programs() -> Option<PathBuf> {
-        Some(BaseDirs::new()?.data_local_dir().join("applications"))
+        Some(user_data_dir()?.join("applications"))
     }
 
     pub fn icon(picture: &RgbaImage) -> ImageResult<Vec<u8>> {
@@ -327,16 +327,13 @@ fn icns(picture: &RgbaImage) -> image::ImageResult<Vec<u8>> {
 
 /// Description of a program in the format of Linux desktops.
 #[cfg(any(test, target_os = "linux"))]
-fn desktop_entry(name: &str, program: &Path, args: &[String], icon: &Path) -> String {
-    let command: Vec<String> = std::iter::once(program.display().to_string())
-        .chain(args.iter().cloned())
-        .map(|arg| quoted(&arg))
-        .collect();
+fn desktop_entry(name: &str, program: &str, args: &[String], icon: &Path) -> String {
+    let args: Vec<String> = args.iter().map(|arg| quoted(arg)).collect();
     let plain = |text: String| text.replace('\\', r"\\").replace(char::is_control, " ");
     format!(
-        "[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\nCategories=Game;\n",
+        "[Desktop Entry]\nType=Application\nName={}\nExec={program} {}\nIcon={}\nCategories=Game;\n",
         plain(name.to_string()),
-        command.join(" "),
+        args.join(" "),
         plain(icon.display().to_string()),
     )
 }
@@ -394,7 +391,7 @@ mod tests {
     #[test]
     fn desktop_entries_escape_what_has_a_meaning() {
         let args = ["--world", "50% \"new\"\\$"].map(String::from);
-        let entry = desktop_entry("A\\B\nC", Path::new("/opt/x v"), &args, Path::new("/i.png"));
+        let entry = desktop_entry("A\\B\nC", &quoted("/opt/x v"), &args, Path::new("/i.png"));
         assert_eq!(
             entry,
             "[Desktop Entry]\nType=Application\nName=A\\\\B C\n\

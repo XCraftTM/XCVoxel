@@ -4,6 +4,7 @@ on:
   push:
     branches: ["main"]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,6 +12,8 @@ env:
 jobs:
   check-core:
     name: Format, Clippy & Core Tests (${{ matrix.os }})
+    # Public repositories have as many minutes as they want. Private ones start this by hand.
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
