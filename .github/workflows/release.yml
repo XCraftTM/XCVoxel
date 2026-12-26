@@ -1,0 +1,150 @@
+name: Release
+
+# A tag like v1.2.0 builds all packages and puts them into a draft release. Publishing the draft
+# makes the update available. Started by hand, the workflow only builds the packages.
+# How to set this up: packaging/README.md
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Without the key, for example in a fork, the programs do not look for updates.
+  XCVOXEL_UPDATE_KEY: ${{ vars.XCVOXEL_UPDATE_KEY }}
+  XCVOXEL_UPDATE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update.json
+  # Without this key, users have to enter their own one to use CurseForge.
+  XCVOXEL_CURSEFORGE_API_KEY: ${{ secrets.XCVOXEL_CURSEFORGE_API_KEY }}
+
+jobs:
+  packages:
+    name: Packages for ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          # An older system, so the programs also run on older distributions.
+          - name: Linux
+            os: ubuntu-22.04
+          - name: macOS
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libvulkan-dev libfuse2
+
+      - name: Install packaging tools
+        run: |
+          cargo install cargo-packager --version 0.11.8 --locked
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo install cargo-generate-rpm --version 0.21.1 --locked
+          fi
+
+      - name: Collect license texts
+        run: |
+          mkdir -p dist
+          cargo xtask licenses dist/LICENSES.txt
+          echo "VERSION=$(cargo pkgid -p xcvoxel-ui | sed 's/.*[#@]//')" >> "$GITHUB_ENV"
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli
+          cargo packager --release --formats nsis --packages xcvoxel-ui
+          cargo xtask portable --programs target/release \
+            --with LICENSE --with THIRD_PARTY_NOTICES.md --with dist/LICENSES.txt \
+            "dist/xcvoxel_${VERSION}_x64_portable.zip"
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli
+          cargo packager --release --formats deb,appimage --packages xcvoxel-ui
+          cargo generate-rpm -p crates/xcvoxel-ui -o dist/
+
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli --target "$target"
+          done
+          mkdir -p target/universal
+          for program in xcvoxel xcvoxel-cli; do
+            lipo -create -output "target/universal/$program" \
+              "target/aarch64-apple-darwin/release/$program" \
+              "target/x86_64-apple-darwin/release/$program"
+          done
+          cargo packager --formats app,dmg --packages xcvoxel-ui \
+            --target universal-apple-darwin --binaries-dir "$PWD/target/universal"
+          cargo xtask mac-update dist/XCVoxel.app "dist/xcvoxel_${VERSION}_universal.app.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.AppImage
+            dist/*.dmg
+
+  release:
+    name: Draft release
+    needs: packages
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Describe the release for the updater
+        if: env.XCVOXEL_UPDATE_KEY != ''
+        env:
+          XCVOXEL_UPDATE_PRIVATE_KEY: ${{ secrets.XCVOXEL_UPDATE_PRIVATE_KEY }}
+        run: cargo xtask describe --tag "$GITHUB_REF_NAME" dist
+
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cargo xtask notes > notes.md
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" --draft --title "XCVoxel ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md dist/*

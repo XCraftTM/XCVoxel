@@ -1,0 +1,33 @@
+[package]
+name = "xcvoxel-cli"
+description = "Command line and MCP server of the XCVoxel launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "signal"] }
+tracing-subscriber.workspace = true
+xcvoxel-app.workspace = true
+xcvoxel-core.workspace = true
+xcvoxel-instance.workspace = true
+xcvoxel-launch.workspace = true
+xcvoxel-net.workspace = true
+xcvoxel-pack.workspace = true
+xcvoxel-store.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+xcvoxel-auth.workspace = true
+
+[lints]
+workspace = true

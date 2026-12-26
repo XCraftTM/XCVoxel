@@ -1,0 +1,454 @@
+//! Finds out where files come from and looks for newer versions.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use futures_util::future::join_all;
+use tracing::warn;
+use xcvoxel_core::{ContentType, in_parallel};
+use xcvoxel_instance::index::enabled_name;
+use xcvoxel_instance::{ContentItem, TrackedFile, broken_by_update, version_from_name};
+use xcvoxel_net::FileHashes;
+
+use crate::error::StoreResult;
+use crate::model::{LocalFile, ReleaseChannel, Target, Version};
+use crate::registry::StoreRegistry;
+use crate::resolve::pick;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCandidate {
+    /// Name on disk of the file that would be replaced.
+    pub file_name: String,
+    pub tracked: TrackedFile,
+    pub version: Version,
+}
+
+/// What a look for newer versions brought up.
+#[derive(Debug, Clone, Default)]
+pub struct ContentUpdates {
+    /// Whether more is known now about where files come from.
+    pub recognized: bool,
+    pub updates: Vec<UpdateCandidate>,
+    /// Names on disk of files that stay as they are, because the mod with the given name does
+    /// not work with any newer version.
+    pub held_back: BTreeMap<String, String>,
+    /// Stores that could not be asked.
+    pub errors: Vec<String>,
+}
+
+/// Hash files on worker threads. Unreadable ones are left out.
+async fn read_files(paths: Vec<PathBuf>) -> Vec<LocalFile> {
+    let work = move || {
+        in_parallel(&paths, |part| {
+            part.iter().filter_map(|path| LocalFile::read(path).ok()).collect()
+        })
+    };
+    tokio::task::spawn_blocking(work).await.unwrap_or_default()
+}
+
+/// Find out which store projects local files belong to. The first store that knows a file wins.
+pub async fn identify_files(
+    registry: &StoreRegistry,
+    paths: Vec<PathBuf>,
+) -> Vec<(LocalFile, Version)> {
+    let mut unknown = read_files(paths).await;
+    let mut found = Vec::new();
+    for store in registry.all().iter().filter(|store| store.info().capabilities.identify) {
+        if unknown.is_empty() {
+            break;
+        }
+        let mut known = match store.identify(&unknown).await {
+            Ok(known) => known,
+            Err(err) => {
+                warn!(store = store.info().id, error = %err, "could not identify files");
+                continue;
+            }
+        };
+        let files = std::mem::take(&mut unknown);
+        for (index, file) in files.into_iter().enumerate() {
+            match known.remove(&index) {
+                Some(version) => found.push((file, version)),
+                None => unknown.push(file),
+            }
+        }
+    }
+    found
+}
+
+/// Complete what is known about where files come from: the user may have added some by hand, and
+/// other launchers do not save the names of versions. Returns the places of items that changed.
+pub async fn complete_origins(registry: &StoreRegistry, items: &mut [ContentItem]) -> Vec<usize> {
+    let before: Vec<_> = items.iter().map(|item| item.tracked.clone()).collect();
+    // Another store may know files from one that is switched off.
+    let is_lost = |item: &&ContentItem| {
+        let store = item.tracked.as_ref().map(|file| file.store_id.as_str());
+        store.is_none_or(|id| registry.get(id).is_err()) && item.path.is_file()
+    };
+    let lost = items.iter().filter(is_lost).map(|item| item.path.clone()).collect();
+    for (file, version) in identify_files(registry, lost).await {
+        let Some(item) = items.iter_mut().find(|item| item.path == file.path) else {
+            continue;
+        };
+        item.tracked = Some(TrackedFile {
+            name: item.title().to_string(),
+            file_name: enabled_name(&item.file_name).to_string(),
+            store_id: version.store_id,
+            project_id: version.project_id,
+            version_id: version.id,
+            version_name: version.name,
+            hashes: FileHashes {
+                sha512: Some(file.sha512),
+                sha256: Some(file.sha256),
+                sha1: Some(file.sha1),
+                md5: None,
+            },
+            ..item.tracked.take().unwrap_or_default()
+        });
+    }
+
+    let mut nameless: HashMap<String, Vec<&mut TrackedFile>> = HashMap::new();
+    for item in items.iter_mut() {
+        // Most mods say themselves what they are called, packs do not.
+        let is_file_name = item.meta.is_none() && item.title() == item.stem();
+        let needs_names = |file: &&mut TrackedFile| is_file_name || file.version_name.is_empty();
+        if let Some(file) = item.tracked.as_mut().filter(needs_names) {
+            nameless.entry(file.store_id.clone()).or_default().push(file);
+        }
+    }
+    let lookups = nameless.into_iter().map(|(store_id, mut files)| async move {
+        let Ok(store) = registry.get(&store_id) else { return Ok(()) };
+        let ids = files.iter().map(|file| (file.project_id.clone(), file.version_id.clone()));
+        for (project, version) in store.versions_by_id(&ids.collect::<Vec<_>>()).await? {
+            for file in files.iter_mut().filter(|file| file.version_id == version.id) {
+                file.name.clone_from(&project.title);
+                file.version_name.clone_from(&version.name);
+            }
+        }
+        StoreResult::Ok(())
+    });
+    for error in join_all(lookups).await.into_iter().filter_map(Result::err) {
+        warn!(%error, "could not look up the names of versions");
+    }
+    (0..items.len()).filter(|ix| items[*ix].tracked != before[*ix]).collect()
+}
+
+/// Newer versions for tracked, unpinned files. Stores that fail are skipped; their errors are
+/// returned next to the updates.
+///
+/// Stores do not know which versions of a mod others accept. That is only written in the files, so
+/// an update another installed mod rules out is replaced by an older one or held back.
+pub async fn find_updates(
+    registry: &StoreRegistry,
+    items: &[ContentItem],
+    content_type: ContentType,
+    target: &Target,
+) -> ContentUpdates {
+    let mut by_store: HashMap<&str, Vec<(&ContentItem, &TrackedFile)>> = HashMap::new();
+    for item in items {
+        if let Some(tracked) = item.tracked.as_ref().filter(|tracked| !tracked.pinned) {
+            by_store.entry(&tracked.store_id).or_default().push((item, tracked));
+        }
+    }
+    let checks = by_store.into_iter().map(|(store_id, files)| async move {
+        let result = check_store(registry, store_id, &files, content_type, target).await;
+        (store_id, result)
+    });
+    let (mut updates, mut errors) = (Vec::new(), Vec::new());
+    for (store_id, result) in join_all(checks).await {
+        match result {
+            Ok(found) => updates.extend(found),
+            Err(err) => errors.push(format!("{store_id}: {err}")),
+        }
+    }
+    updates.sort_by_key(|update| update.tracked.name.to_lowercase());
+
+    let updated: HashSet<String> = updates.iter().map(|update| update.file_name.clone()).collect();
+    let mut found = ContentUpdates { errors, ..ContentUpdates::default() };
+    for mut update in updates {
+        let Some(item) = items.iter().find(|item| item.file_name == update.file_name) else {
+            continue;
+        };
+        // A mod that gets an update itself is expected to follow.
+        let blocked_by = match new_version(item, &update.version) {
+            Some(version) => broken_by_update(items, item, &version)
+                .filter(|other| !updated.contains(&other.file_name)),
+            None => None,
+        };
+        if let Some(other) = blocked_by {
+            match older_update(registry, items, item, &update, content_type, target).await {
+                Some(version) => update.version = version,
+                None => {
+                    found.held_back.insert(update.file_name, other.title().to_string());
+                    continue;
+                }
+            }
+        }
+        if update.tracked.rejected.as_ref() != Some(&update.version.id) {
+            found.updates.push(update);
+        }
+    }
+    found
+}
+
+/// Version the mod file of `version` declares, as far as its name tells.
+fn new_version(item: &ContentItem, version: &Version) -> Option<String> {
+    version_from_name(item, &version.files.first()?.file_name)
+}
+
+/// The newest version between the installed one and `update` that all other mods accept.
+async fn older_update(
+    registry: &StoreRegistry,
+    items: &[ContentItem],
+    item: &ContentItem,
+    update: &UpdateCandidate,
+    content_type: ContentType,
+    target: &Target,
+) -> Option<Version> {
+    let store = registry.get(&update.tracked.store_id).ok()?;
+    let versions = store.versions(&update.tracked.project_id, content_type, target).await.ok()?;
+    let newer = versions.into_iter().take_while(|version| version.id != update.tracked.version_id);
+    newer.filter(|version| version.channel >= update.version.channel).find(|version| {
+        new_version(item, version)
+            .is_some_and(|version| broken_by_update(items, item, &version).is_none())
+    })
+}
+
+async fn check_store(
+    registry: &StoreRegistry,
+    store_id: &str,
+    files: &[(&ContentItem, &TrackedFile)],
+    content_type: ContentType,
+    target: &Target,
+) -> StoreResult<Vec<UpdateCandidate>> {
+    let store = registry.get(store_id)?;
+    let mut updates = Vec::new();
+    let mut remaining: Vec<(&ContentItem, &TrackedFile)> = files.to_vec();
+    if store.info().capabilities.batch_updates {
+        let locals = read_files(files.iter().map(|(item, _)| item.path.clone()).collect()).await;
+        let latest = store.latest_for(&locals, content_type, target).await?;
+        for (index, version) in latest {
+            let path = &locals[index].path;
+            remaining.retain(|(item, tracked)| {
+                if item.path != *path {
+                    return true;
+                }
+                // A beta must not silently replace a release; the slow way below decides.
+                if version.channel < ReleaseChannel::Release && version.id != tracked.version_id {
+                    return true;
+                }
+                updates.extend(candidate(item, tracked, version.clone()));
+                false
+            });
+        }
+    }
+    let lookups = remaining.into_iter().map(|(item, tracked)| async move {
+        let mut versions = store.versions(&tracked.project_id, content_type, target).await?;
+        // Files on a pre-release may move on to newer pre-releases.
+        let current = versions.iter().position(|version| version.id == tracked.version_id);
+        let on_pre_release = current.is_some_and(|i| versions[i].channel < ReleaseChannel::Release);
+        if let Some(current) = current {
+            versions.truncate(current + 1);
+        }
+        let newest = if on_pre_release { versions.into_iter().next() } else { pick(versions) };
+        StoreResult::Ok(newest.and_then(|version| candidate(item, tracked, version)))
+    });
+    for result in join_all(lookups).await {
+        match result {
+            Ok(found) => updates.extend(found),
+            Err(crate::StoreError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(updates)
+}
+
+fn candidate(
+    item: &ContentItem,
+    tracked: &TrackedFile,
+    version: Version,
+) -> Option<UpdateCandidate> {
+    (version.id != tracked.version_id).then(|| UpdateCandidate {
+        file_name: item.file_name.clone(),
+        tracked: tracked.clone(),
+        version,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+    use xcvoxel_core::LoaderKind;
+    use xcvoxel_instance::{ContentKind, ModDependency, ModMetadata};
+
+    use super::*;
+    use crate::model::{FileSource, VersionFile};
+    use crate::registry::tests::FakeStore;
+    use crate::resolve::tests::version;
+
+    fn item(tmp: &TempDir, slug: &str, version: &str, pinned: bool) -> ContentItem {
+        let path = tmp.path().join(format!("{slug}.jar"));
+        std::fs::write(&path, slug).expect("write");
+        ContentItem {
+            kind: ContentKind::Mod,
+            file_name: format!("{slug}.jar"),
+            path,
+            enabled: true,
+            size: 1,
+            meta: None,
+            pack: None,
+            icon: None,
+            tracked: Some(TrackedFile {
+                name: slug.into(),
+                store_id: "one".into(),
+                project_id: format!("one-{slug}"),
+                version_id: version.into(),
+                pinned,
+                ..TrackedFile::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_updates_but_respects_pins_and_channels() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut store = FakeStore::new("one");
+        let beta = Version {
+            channel: ReleaseChannel::Beta,
+            ..version("one", "a", "a3-beta", "1.21", &[])
+        };
+        store.versions = vec![
+            beta,
+            version("one", "a", "a2", "1.21", &[]),
+            version("one", "a", "a1", "1.21", &[]),
+            version("one", "b", "b2", "1.21", &[]),
+            version("one", "b", "b1", "1.21", &[]),
+            version("one", "c", "c2", "1.21", &[]),
+            version("one", "c", "c1", "1.21", &[]),
+            version("one", "d", "d1", "1.21", &[]),
+        ];
+        // The batch lookup knows `c` and would offer the beta for `a`.
+        for (slug, id) in [("a", "a1"), ("c", "c1")] {
+            let sha1 = xcvoxel_net::hash_bytes(slug.as_bytes(), xcvoxel_net::HashAlgorithm::Sha1);
+            store.known_files.insert(sha1, id.into());
+        }
+        let registry = StoreRegistry::new(vec![Arc::new(store)]);
+        let items = [
+            item(&tmp, "a", "a1", false),
+            item(&tmp, "b", "b1", true),
+            item(&tmp, "c", "c1", false),
+            item(&tmp, "d", "d1", false),
+        ];
+        let target = Target::new("1.21", LoaderKind::Fabric);
+        let look = async |items: &[ContentItem]| {
+            let found = find_updates(&registry, items, ContentType::Mod, &target).await;
+            assert!(found.errors.is_empty() && found.held_back.is_empty());
+            found.updates.into_iter().map(|update| update.version.id).collect::<Vec<_>>()
+        };
+        assert_eq!(look(&items).await, ["a2", "c2"]);
+
+        // The user went back from one of them.
+        let mut items = items;
+        items[0].tracked.as_mut().expect("tracked").rejected = Some("a2".into());
+        assert_eq!(look(&items).await, ["c2"]);
+    }
+
+    #[tokio::test]
+    async fn unknown_files_and_versions_without_a_name_are_looked_up() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut store = FakeStore::new("one").with_project("a", "Mod A").with_project("p", "Pack");
+        store.versions = vec![
+            version("one", "a", "a1", "1.21", &[]),
+            version("one", "p", "p1", "1.21", &[]),
+            version("one", "gone", "g1", "1.21", &[]),
+        ];
+        for file in [b"p", b"q"] {
+            let sha1 = xcvoxel_net::hash_bytes(file, xcvoxel_net::HashAlgorithm::Sha1);
+            store.known_files.insert(sha1, "p1".into());
+        }
+        let registry = StoreRegistry::new(vec![Arc::new(store)]);
+        let by_hand = |slug: &str| ContentItem {
+            kind: ContentKind::ResourcePack,
+            tracked: None,
+            ..item(&tmp, slug, "", false)
+        };
+        let mut items = [
+            item(&tmp, "a", "a1", true),
+            by_hand("p"),
+            by_hand("x"),
+            item(&tmp, "gone", "g1", false),
+            item(&tmp, "q", "other", true),
+        ];
+        items[4].tracked.as_mut().expect("tracked").store_id = "off".into();
+
+        assert_eq!(complete_origins(&registry, &mut items).await, [0, 1, 4]);
+        let names = |ix: usize| {
+            let file: &TrackedFile = items[ix].tracked.as_ref()?;
+            Some((file.name.as_str(), file.version_name.as_str(), file.pinned))
+        };
+        assert_eq!(names(0), Some(("Mod A", "a1", true)));
+        assert_eq!(names(1), Some(("Pack", "p1", false)));
+        assert_eq!(names(2), None);
+        // The store it came from is switched off, but this one knows it as well.
+        assert_eq!(names(4), Some(("Pack", "p1", true)));
+        assert!(complete_origins(&registry, &mut items).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn updates_another_mod_rules_out_are_held_back() {
+        let tmp = TempDir::new().expect("temp dir");
+        let named = |id: &str| {
+            let file_name = format!("lib-{}.jar", id.trim_start_matches("lib"));
+            let source = FileSource::url("https://example.org/lib.jar");
+            Version {
+                files: vec![VersionFile {
+                    file_name,
+                    source,
+                    size: None,
+                    hashes: Default::default(),
+                    fingerprint: None,
+                }],
+                ..version("one", "lib", id, "1.21", &[])
+            }
+        };
+        let with_meta = |mut item: ContentItem, meta: ModMetadata| {
+            item.file_name = format!("{}-{}.jar", meta.id, meta.version);
+            item.meta = Some(meta);
+            item
+        };
+        let meta = |id: &str, version: &str| ModMetadata {
+            id: id.into(),
+            name: id.to_uppercase(),
+            version: version.into(),
+            ..ModMetadata::default()
+        };
+        let needs_old_lib = ModMetadata {
+            dependencies: vec![ModDependency {
+                id: "lib".into(),
+                versions: vec!["0.8.x".into()],
+                kind: xcvoxel_instance::DependencyKind::Required,
+            }],
+            ..meta("main", "1")
+        };
+        let items = [
+            with_meta(item(&tmp, "lib", "lib0.8.1", false), meta("lib", "0.8.1")),
+            with_meta(item(&tmp, "main", "main1", false), needs_old_lib),
+        ];
+        let target = Target::new("1.21", LoaderKind::Fabric);
+        let look = async |versions: &[&str]| {
+            let mut store = FakeStore::new("one");
+            store.versions = versions.iter().map(|id| named(id)).collect();
+            let registry = StoreRegistry::new(vec![Arc::new(store)]);
+            find_updates(&registry, &items, ContentType::Mod, &target).await
+        };
+
+        let found = look(&["lib0.9.0", "lib0.8.1"]).await;
+        assert!(found.updates.is_empty());
+        assert_eq!(found.held_back["lib-0.8.1.jar"], "MAIN");
+
+        let found = look(&["lib0.9.0", "lib0.8.2", "lib0.8.1"]).await;
+        assert_eq!(found.updates[0].version.id, "lib0.8.2");
+        assert!(found.held_back.is_empty());
+    }
+}

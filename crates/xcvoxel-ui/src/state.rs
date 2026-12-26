@@ -1,61 +1,205 @@
-use std::collections::HashMap;
-use std::fs;
-use std::process::Command;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 
-use xcvoxel_auth::{AccountManager, AccountRecord, DeviceCodePrompt};
-use xcvoxel_core::{
-    ContentType, DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord, InstanceRecord,
-    LauncherConfig, LauncherPaths, LoaderKind, LocaleRegistry, StoreConfigRecord, StoreKind,
-    StoreTrustTier, ThemeRegistry, UiDensity,
+use gpui_kit::SharedString;
+use xcvoxel_app::stores::StoreProblem;
+use xcvoxel_app::{
+    AppError, AppResult, CulpritSearch, IN_USE, Launcher, NewInstance, NewVersion, Restart,
+    StoreLinks,
 };
-use xcvoxel_db::{Database, repo::unix_now};
+use xcvoxel_auth::{AccountRecord, DeviceCodePrompt};
+use xcvoxel_core::{
+    ContentType, DEFAULT_GROUP_NAME, GameOptions, GraphicsBackend, InstanceGroupRecord,
+    InstanceRecord, LauncherConfig, LauncherPaths, LocaleRegistry, StoreConfigRecord,
+    ThemeRegistry, local_time, unix_now,
+};
+use xcvoxel_db::DbResult;
+use xcvoxel_instance::{ContentKind, InstanceSettings};
 use xcvoxel_java::JavaInstallation;
 use xcvoxel_launch::{CrashHint, LaunchStage, LogStream};
 use xcvoxel_meta::VersionManifestV2;
+use xcvoxel_net::{DownloadProgress, OFFLINE};
+use xcvoxel_plugin::InstalledPlugin;
+use xcvoxel_store::ProjectSummary;
 
+use crate::format;
+use crate::reorder::successor;
 use crate::theme_bridge::XcPalette;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavTab {
-    Play,
-    Discover,
+/// Everything the content panel can show. Each one is a step for Back and Forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Page {
+    Library,
+    Instance(String, InstanceTab),
+    Discover(Browse),
+    /// Project of a store, as `(store id, project id)`.
+    Project(Browse, (String, String)),
     Skins,
-    Stores,
+    Playtime,
     Downloads,
+    Settings(SettingsSection),
+}
+
+impl InstanceTab {
+    /// Where an instance shows content of this type.
+    pub fn with(content: ContentType) -> Self {
+        match ContentKind::from_content_type(content) {
+            Some(kind) => Self::Content(kind),
+            None if content == ContentType::World => Self::Worlds,
+            None => Self::Overview,
+        }
+    }
+}
+
+/// Part of a page the keyboard can get to from anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    Search,
+    List,
+}
+
+/// What the user looks for in the stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Browse {
+    pub content: ContentType,
+    /// Instance it is meant for.
+    pub instance: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceTab {
+    Overview,
+    Content(ContentKind),
+    Worlds,
+    Screenshots,
+    Log,
     Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Appearance,
-    Minecraft,
+    Keys,
+    Game,
+    Java,
+    Advanced,
+    Stores,
+    Plugins,
     Storage,
     Accounts,
+    About,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarMode {
-    Actions,
-    IconPicker,
-    GroupPicker,
-    CreateInstance,
+/// How the last look for a new version of the launcher went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    NotYet,
+    Running,
+    Done,
+    Failed(String),
+}
+
+/// What a background task is working on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskKind {
+    /// Files needed to start an instance.
+    Launch {
+        id: String,
+        name: String,
+    },
+    Java {
+        major: u32,
+    },
+    /// Something the user started, like installing a modpack.
+    Job {
+        id: u64,
+        title: String,
+    },
+    /// Something is deleted, which cannot be cancelled.
+    Deletion {
+        id: u64,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
-pub struct ActiveDownloadState {
-    pub title: String,
-    pub completed_files: usize,
-    pub total_files: usize,
-    pub downloaded_bytes: u64,
-    pub total_bytes: u64,
-    pub current_label: String,
+pub struct ActiveTask {
+    pub kind: TaskKind,
+    /// Instances the task belongs to.
+    pub instances: Vec<String>,
+    /// What is being installed, as `(store id, project id)`.
+    pub projects: Vec<(String, String)>,
+    pub progress: DownloadProgress,
+}
+
+impl ActiveTask {
+    /// Progress from 0 to 100, by size when known and by file count otherwise. `None` before
+    /// the amount of work is known.
+    pub fn percent(&self) -> Option<f32> {
+        let progress = &self.progress;
+        let share = if progress.total_bytes > 0 {
+            progress.downloaded_bytes as f64 / progress.total_bytes as f64
+        } else if progress.total_files > 0 {
+            progress.completed_files as f64 / progress.total_files as f64
+        } else {
+            return None;
+        };
+        Some((share * 100.0).clamp(0.0, 100.0) as f32)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FinishedTask {
+    pub kind: TaskKind,
+    pub instances: Vec<String>,
+    pub finished_at: i64,
+    pub error: Option<String>,
+}
+
+/// Lines of a log. Old ones are dropped once there are very many.
+#[derive(Debug, Clone, Default)]
+pub struct LogBuffer {
+    lines: VecDeque<(LogStream, SharedString)>,
+}
+
+impl LogBuffer {
+    const MAX_LINES: usize = 100_000;
+
+    pub fn push(&mut self, stream: LogStream, line: impl Into<SharedString>) {
+        if self.lines.len() >= Self::MAX_LINES {
+            self.lines.drain(..Self::MAX_LINES / 20);
+        }
+        self.lines.push_back((stream, line.into()));
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&(LogStream, SharedString)> {
+        self.lines.get(index)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(LogStream, SharedString)> {
+        self.lines.iter()
+    }
+
+    pub fn text(&self) -> String {
+        let lines: Vec<&str> = self.lines.iter().map(|(_, line)| line.as_ref()).collect();
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct InstanceRunState {
     pub stage: LaunchStage,
-    pub pid: Option<u32>,
-    pub logs: Vec<(LogStream, String)>,
+    /// When the process of the game started.
+    pub started_at: Option<i64>,
+    pub logs: LogBuffer,
     pub exit_code: Option<i32>,
     pub crash_hint: Option<CrashHint>,
     pub error: Option<String>,
@@ -63,702 +207,961 @@ pub struct InstanceRunState {
 
 impl InstanceRunState {
     pub fn new(stage: LaunchStage) -> Self {
-        Self { stage, pid: None, logs: Vec::new(), exit_code: None, crash_hint: None, error: None }
-    }
-
-    pub fn is_active(&self) -> bool {
-        !matches!(self.stage, LaunchStage::Exited) && self.error.is_none()
-    }
-
-    pub fn is_running_process(&self) -> bool {
-        matches!(self.stage, LaunchStage::Running | LaunchStage::StartingGame)
-    }
-
-    pub fn push_log(&mut self, stream: LogStream, line: String) {
-        const MAX_LOG_LINES: usize = 2000;
-        if self.logs.len() >= MAX_LOG_LINES {
-            self.logs.drain(..200);
+        Self {
+            stage,
+            started_at: None,
+            logs: LogBuffer::default(),
+            exit_code: None,
+            crash_hint: None,
+            error: None,
         }
-        self.logs.push((stream, line));
+    }
+
+    /// Preparing or running, so it must not be started a second time.
+    pub fn is_active(&self) -> bool {
+        self.stage != LaunchStage::Exited && self.error.is_none()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.error.is_none()
+            && matches!(self.stage, LaunchStage::Running | LaunchStage::StartingGame)
+    }
+
+    /// The game process ended with an error code.
+    pub fn crashed(&self) -> bool {
+        self.crash_hint.is_some()
+            || (self.stage == LaunchStage::Exited && self.exit_code.is_some_and(|code| code != 0))
     }
 }
 
-/// Curated starter profile for creating a new Minecraft instance quickly.
-#[derive(Debug, Clone, Copy)]
-pub struct StarterPreset {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub mc_version: &'static str,
-    pub loader: LoaderKind,
-    pub loader_version: Option<&'static str>,
-    pub graphics_backend: GraphicsBackend,
-    pub group: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Success,
+    Info,
+    Error,
 }
 
-pub const STARTER_PRESETS: &[StarterPreset] = &[
-    StarterPreset {
-        id: "vanilla-26-4-1",
-        name: "Vanilla 26.4.1",
-        mc_version: "26.4.1",
-        loader: LoaderKind::Vanilla,
-        loader_version: None,
-        graphics_backend: GraphicsBackend::Auto,
-        group: "Normal Versions",
-    },
-    StarterPreset {
-        id: "vanilla-1-21-11",
-        name: "Vanilla 1.21.11",
-        mc_version: "1.21.11",
-        loader: LoaderKind::Vanilla,
-        loader_version: None,
-        graphics_backend: GraphicsBackend::Auto,
-        group: "Normal Versions",
-    },
-    StarterPreset {
-        id: "fabric-26-4-1",
-        name: "Fabric 26.4.1",
-        mc_version: "26.4.1",
-        loader: LoaderKind::Fabric,
-        loader_version: Some("0.20.2"),
-        graphics_backend: GraphicsBackend::Auto,
-        group: "Modpacks",
-    },
-    StarterPreset {
-        id: "neoforge-1-21-11",
-        name: "NeoForge 1.21.11",
-        mc_version: "1.21.11",
-        loader: LoaderKind::NeoForge,
-        loader_version: Some("21.11.14"),
-        graphics_backend: GraphicsBackend::Auto,
-        group: "Modpacks",
-    },
-];
+/// Message for the user that the shell shows as a toast.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub title: String,
+    pub detail: Option<String>,
+}
 
-/// Centralized desktop launcher state shared across all views and panes.
+/// A category with the instances that match the current search.
+pub struct LibrarySection {
+    pub group: InstanceGroupRecord,
+    pub instances: Vec<InstanceRecord>,
+}
+
+/// Launcher state shared by all pages.
 pub struct LauncherState {
-    pub paths: LauncherPaths,
+    launcher: Launcher,
     pub config: LauncherConfig,
     pub themes: ThemeRegistry,
     pub locales: LocaleRegistry,
     pub palette: XcPalette,
-    pub db: Database,
+
     pub groups: Vec<InstanceGroupRecord>,
     pub instances: Vec<InstanceRecord>,
     pub stores: Vec<StoreConfigRecord>,
+    pub store_problems: Vec<(String, StoreProblem)>,
+    /// Links on web pages that open this launcher.
+    pub store_links: Vec<StoreLinks>,
+    /// Bytes of downloads nothing uses any more. `None` while they are counted.
+    pub unused_files: Option<u64>,
+    pub plugins: Vec<InstalledPlugin>,
     pub accounts: Vec<AccountRecord>,
     pub java_installations: Vec<JavaInstallation>,
+
     pub mojang_manifest: Option<VersionManifestV2>,
     pub manifest_loading: bool,
-    pub manifest_error: Option<String>,
-    pub show_snapshots: bool,
-    pub create_selected_version: String,
-    pub create_selected_group: String,
+
     pub device_code_prompt: Option<DeviceCodePrompt>,
     pub auth_in_progress: bool,
     pub auth_error: Option<String>,
-    pub installing_java_major: Option<u32>,
-    pub active_download: Option<ActiveDownloadState>,
-    pub recent_downloads: Vec<String>,
-    pub instance_runs: HashMap<String, InstanceRunState>,
-    pub viewing_logs_instance_id: Option<String>,
-    pub active_tab: NavTab,
-    pub nav_back: Vec<NavTab>,
-    pub nav_forward: Vec<NavTab>,
-    pub selected_instance_id: Option<String>,
-    pub selected_store_id: Option<String>,
-    pub sidebar_mode: SidebarMode,
-    pub settings_section: SettingsSection,
-    pub grid_view: bool,
-    pub active_store_id: Option<String>,
-    pub active_content_type: ContentType,
-    pub status_text: String,
-    pub group_counter: usize,
+
+    /// New version of the launcher.
+    pub update: Option<NewVersion>,
+    pub update_check: UpdateCheck,
+    /// Set once the new version is in place.
+    pub restart: Option<Restart>,
+
+    pub tasks: Vec<ActiveTask>,
+    pub finished_tasks: Vec<FinishedTask>,
+    pub runs: HashMap<String, InstanceRunState>,
+    /// Searches for the mod behind a problem, by instance.
+    pub culprit_searches: HashMap<String, CulpritSearch>,
+    /// Goes up whenever files of instances may have changed, so open pages read them again.
+    pub files_revision: u64,
+    /// Where the keyboard should go on the open page, which takes this the next time it is drawn.
+    pub focus_request: Option<FocusTarget>,
+    /// The launcher was only opened to start a game, so it steps aside for it and ends with it.
+    pub only_for_game: bool,
+
+    /// Pages in the order they were opened, and which of them is open.
+    history: Vec<Page>,
+    position: usize,
+    /// Names of projects that were opened, by store and project id.
+    pub project_names: HashMap<(String, String), SharedString>,
+    /// Projects the user marked in the stores, and the instance they were looked up for.
+    picked: (Option<String>, Vec<ProjectSummary>),
+    /// Instances the user marked in the library, in this order.
+    pub marked: Vec<String>,
+    pub search: String,
+    pub notices: Vec<Notice>,
 }
 
 impl LauncherState {
-    pub fn load() -> anyhow::Result<Self> {
-        let paths = LauncherPaths::detect()?;
-        paths.ensure_dirs()?;
+    pub fn new(launcher: Launcher) -> AppResult<Self> {
+        let (groups, instances, stores) = {
+            let db = launcher.db();
+            (db.list_groups()?, db.list_instances()?, db.list_stores()?)
+        };
+        Ok(Self { groups, instances, stores, ..Self::empty(launcher) })
+    }
 
-        let config = LauncherConfig::load_or_default(&paths.config_file())?;
-        let themes = ThemeRegistry::load(Some(&paths.themes_dir()));
-        let locales = LocaleRegistry::load(Some(&paths.locales_dir()));
+    /// State without a library.
+    pub fn empty(launcher: Launcher) -> Self {
+        let config = launcher.config();
+        let (themes, locales) = appearance_files(&launcher);
         let palette = XcPalette::from_manifest(themes.get(&config.theme_id));
-
-        let db = Database::open(&paths.database_file())?;
-        let groups = db.list_groups()?;
-        let instances = db.list_instances()?;
-        let stores = db.list_stores()?;
-        let accounts =
-            AccountManager::new(paths.accounts_file()).list_accounts().unwrap_or_default();
-        let selected_instance_id = instances.first().map(|i| i.id.clone());
-        let selected_store_id = stores.first().map(|s| s.id.clone());
-        let default_group = groups
-            .first()
-            .map(|g| g.name.clone())
-            .unwrap_or_else(|| DEFAULT_GROUP_NAME.to_string());
-
-        Ok(Self {
-            paths,
+        Self {
             config,
             themes,
             locales,
             palette,
-            db,
-            groups,
-            instances,
-            stores,
-            accounts,
+            groups: Vec::new(),
+            instances: Vec::new(),
+            stores: Vec::new(),
+            store_problems: launcher.store_problems(),
+            store_links: Vec::new(),
+            unused_files: None,
+            plugins: launcher.plugins(),
+            accounts: launcher.accounts().list_accounts().unwrap_or_default(),
             java_installations: Vec::new(),
             mojang_manifest: None,
             manifest_loading: true,
-            manifest_error: None,
-            show_snapshots: false,
-            create_selected_version: "26.4.1".to_string(),
-            create_selected_group: default_group,
             device_code_prompt: None,
             auth_in_progress: false,
             auth_error: None,
-            installing_java_major: None,
-            active_download: None,
-            recent_downloads: Vec::new(),
-            instance_runs: HashMap::new(),
-            viewing_logs_instance_id: None,
-            active_tab: NavTab::Play,
-            nav_back: Vec::new(),
-            nav_forward: Vec::new(),
-            selected_instance_id,
-            selected_store_id,
-            sidebar_mode: SidebarMode::Actions,
-            settings_section: SettingsSection::Appearance,
-            grid_view: true,
-            active_store_id: None,
-            active_content_type: ContentType::Mod,
-            status_text: "Ready".to_string(),
-            group_counter: 0,
+            update: None,
+            update_check: UpdateCheck::NotYet,
+            restart: None,
+            tasks: Vec::new(),
+            finished_tasks: Vec::new(),
+            runs: HashMap::new(),
+            culprit_searches: HashMap::new(),
+            files_revision: 0,
+            focus_request: None,
+            only_for_game: false,
+            history: vec![Page::Library],
+            position: 0,
+            project_names: HashMap::new(),
+            picked: (None, Vec::new()),
+            marked: Vec::new(),
+            search: String::new(),
+            notices: Vec::new(),
+            launcher,
+        }
+    }
+
+    pub fn paths(&self) -> &LauncherPaths {
+        self.launcher.paths()
+    }
+
+    // -------------------------------------------------------------------------
+    // Text
+    // -------------------------------------------------------------------------
+
+    pub fn t(&self, key: &str) -> SharedString {
+        self.locales.text(&self.config.locale, key).to_string().into()
+    }
+
+    pub fn tf(&self, key: &str, args: &[(&str, &str)]) -> SharedString {
+        self.locales.text_with(&self.config.locale, key, args).into()
+    }
+
+    /// A text about `n` things. A single one has its own text, `<key>_one`.
+    pub fn tn(&self, key: &str, n: usize) -> SharedString {
+        match n {
+            1 => self.t(&format!("{key}_one")),
+            _ => self.tf(key, &[("n", &n.to_string())]),
+        }
+    }
+
+    /// "Sodium", or "Sodium and 3 more".
+    pub fn first_and_more<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> SharedString {
+        let mut names = names.into_iter();
+        let first = names.next().unwrap_or_default().to_string();
+        match names.count() {
+            0 => first.into(),
+            n => self.tf("install.and_more", &[("name", &first), ("n", &n.to_string())]),
+        }
+    }
+
+    /// "23.12.2026".
+    pub fn date(&self, unix: i64) -> SharedString {
+        local_time(unix, &self.t("time.date")).into()
+    }
+
+    /// "23.12.2026, 16:20".
+    pub fn date_time(&self, unix: i64) -> SharedString {
+        local_time(unix, &self.t("time.date_time")).into()
+    }
+
+    pub fn relative_time(&self, then: i64) -> SharedString {
+        format::relative_time(&self.locales, &self.config.locale, then, unix_now()).into()
+    }
+
+    pub fn duration(&self, secs: i64) -> SharedString {
+        if self.config.playtime.in_hours {
+            let hours = format!("{:.1}", secs as f64 / 3600.0);
+            return self.tf("time.only_hours", &[("h", &hours)]);
+        }
+        format::duration(&self.locales, &self.config.locale, secs).into()
+    }
+
+    /// How long a game has been running, like "12 min". `None` in the first minute.
+    pub fn running_time(&self, run: &InstanceRunState) -> Option<SharedString> {
+        let secs = unix_now() - run.started_at?;
+        (secs >= 60).then(|| format::duration(&self.locales, &self.config.locale, secs).into())
+    }
+
+    /// "Running for 12 min".
+    pub fn running_label(&self, run: &InstanceRunState) -> SharedString {
+        match self.running_time(run) {
+            Some(time) => self.tf("instance.running_for", &[("time", &time)]),
+            None => self.t("stage.running"),
+        }
+    }
+
+    pub fn stage_label(&self, stage: LaunchStage) -> SharedString {
+        self.t(match stage {
+            LaunchStage::ResolvingMetadata => "stage.resolving",
+            LaunchStage::CheckingJava => "stage.java",
+            LaunchStage::DownloadingClient => "stage.client",
+            LaunchStage::DownloadingLibraries => "stage.libraries",
+            LaunchStage::InstallingLoader => "stage.loader",
+            LaunchStage::ExtractingNatives => "stage.natives",
+            LaunchStage::DownloadingAssets => "stage.assets",
+            LaunchStage::StartingGame => "stage.starting",
+            LaunchStage::Running => "stage.running",
+            LaunchStage::Exited => "stage.exited",
         })
     }
 
-    pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
-        self.locales.text(&self.config.locale, key)
-    }
-
-    pub fn active_account(&self) -> Option<&AccountRecord> {
-        self.accounts.iter().find(|a| a.active).or_else(|| self.accounts.first())
-    }
-
-    pub fn refresh_accounts(&mut self, mgr: &AccountManager) {
-        match mgr.list_accounts() {
-            Ok(list) => self.accounts = list,
-            Err(err) => self.status_text = format!("Account load failed: {err}"),
+    /// The built-in default category is stored in English and shown in the UI language.
+    pub fn group_label(&self, name: &str) -> SharedString {
+        if name == DEFAULT_GROUP_NAME {
+            self.t("category.default")
+        } else {
+            name.to_string().into()
         }
     }
 
-    pub fn navigate(&mut self, next: NavTab) {
-        if self.active_tab != next {
-            self.nav_back.push(self.active_tab);
-            self.nav_forward.clear();
-            self.active_tab = next;
+    pub fn notify(&mut self, kind: NoticeKind, title: impl Into<String>, detail: Option<String>) {
+        self.notices.push(Notice { kind, title: title.into(), detail });
+    }
+
+    /// Show an error as "`key`: what went wrong".
+    pub fn notify_error(&mut self, key: &str, err: &AppError) {
+        let title = self.t(key);
+        self.notify(NoticeKind::Error, title, Some(self.explain(err)));
+    }
+
+    /// An error as text for the user.
+    pub fn explain(&self, err: &impl std::fmt::Display) -> String {
+        let text = err.to_string();
+        let known = [(OFFLINE, "offline.error"), (IN_USE, "notice.in_use")];
+        match known.iter().find(|(message, _)| text.ends_with(message)) {
+            Some((_, key)) => self.t(key).to_string(),
+            None => text,
         }
     }
 
-    pub fn go_back(&mut self) {
-        if let Some(prev) = self.nav_back.pop() {
-            self.nav_forward.push(self.active_tab);
-            self.active_tab = prev;
+    /// Whether the internet could be reached the last time.
+    pub fn is_online(&self) -> bool {
+        self.launcher.net().is_online()
+    }
+
+    /// Whether the game of an instance starts without the internet.
+    pub fn is_loaded(&self, id: &str) -> bool {
+        self.instance(id).is_some_and(|inst| self.launcher.is_loaded(inst))
+    }
+
+    /// The value, or a message for the user.
+    pub fn check<T>(&mut self, result: AppResult<T>) -> Option<T> {
+        result.map_err(|err| self.notify_error("notice.save_failed", &err)).ok()
+    }
+
+    fn check_db<T>(&mut self, result: DbResult<T>) -> Option<T> {
+        self.check(result.map_err(AppError::from))
+    }
+
+    // -------------------------------------------------------------------------
+    // Navigation
+    // -------------------------------------------------------------------------
+
+    pub fn page(&self) -> &Page {
+        &self.history[self.position]
+    }
+
+    pub fn navigate(&mut self, next: Page) {
+        const MAX_HISTORY: usize = 100;
+        if *self.page() == next {
+            return;
+        }
+        self.history.truncate(self.position + 1);
+        self.history.push(next);
+        self.history.drain(..self.history.len().saturating_sub(MAX_HISTORY));
+        self.position = self.history.len() - 1;
+        self.marked.clear();
+        self.focus_request = None;
+    }
+
+    /// Whether a page is about an instance that was deleted.
+    fn is_gone(&self, page: &Page) -> bool {
+        let id = match page {
+            Page::Instance(id, _) => Some(id),
+            Page::Discover(browse) | Page::Project(browse, _) => browse.instance.as_ref(),
+            _ => None,
+        };
+        id.is_some_and(|id| self.instance(id).is_none())
+    }
+
+    /// The next page in this direction that still exists.
+    fn neighbor(&self, forward: bool) -> Option<usize> {
+        let exists = |ix: &usize| {
+            let page = &self.history[*ix];
+            page != self.page() && !self.is_gone(page)
+        };
+        match forward {
+            true => (self.position + 1..self.history.len()).find(exists),
+            false => (0..self.position).rfind(exists),
         }
     }
 
-    pub fn go_forward(&mut self) {
-        if let Some(next) = self.nav_forward.pop() {
-            self.nav_back.push(self.active_tab);
-            self.active_tab = next;
-        }
+    pub fn can_go(&self, forward: bool) -> bool {
+        self.neighbor(forward).is_some()
     }
 
-    pub fn select_instance(&mut self, id: String) {
-        if self.selected_instance_id.as_deref() != Some(id.as_str()) {
-            self.selected_instance_id = Some(id);
-            if !matches!(self.sidebar_mode, SidebarMode::CreateInstance) {
-                self.sidebar_mode = SidebarMode::Actions;
-            }
-        }
+    /// Go back or forward like a browser.
+    pub fn go(&mut self, forward: bool) {
+        self.position = self.neighbor(forward).unwrap_or(self.position);
+        self.marked.clear();
+        self.focus_request = None;
     }
 
-    pub fn selected_instance(&self) -> Option<&InstanceRecord> {
-        let id = self.selected_instance_id.as_deref()?;
+    // -------------------------------------------------------------------------
+    // Library
+    // -------------------------------------------------------------------------
+
+    pub fn instance(&self, id: &str) -> Option<&InstanceRecord> {
         self.instances.iter().find(|i| i.id == id)
     }
 
-    pub fn selected_store(&self) -> Option<&StoreConfigRecord> {
-        let id = self.selected_store_id.as_deref()?;
-        self.stores.iter().find(|s| s.id == id)
+    pub fn run(&self, id: &str) -> Option<&InstanceRunState> {
+        self.runs.get(id)
     }
 
-    pub fn row_height_px(&self) -> f32 {
-        match self.config.density {
-            UiDensity::Compact => 32.0,
-            UiDensity::Default => 36.0,
-            UiDensity::Touch => 42.0,
+    pub fn game_dir(&self, inst: &InstanceRecord) -> PathBuf {
+        self.launcher.game_dir(inst)
+    }
+
+    /// Whether the game is being prepared or running.
+    pub fn is_active(&self, id: &str) -> bool {
+        self.run(id).is_some_and(InstanceRunState::is_active)
+    }
+
+    /// Whether a job works with files of the instance.
+    pub fn is_changing(&self, id: &str) -> bool {
+        self.tasks.iter().any(|task| {
+            !matches!(task.kind, TaskKind::Launch { .. }) && task.instances.iter().any(|i| i == id)
+        })
+    }
+
+    /// Instance offered at the top of the library: running, else last played, else newest.
+    pub fn continue_instance(&self) -> Option<&InstanceRecord> {
+        self.instances.iter().max_by_key(|i| {
+            let active = self.run(&i.id).is_some_and(InstanceRunState::is_active);
+            (active, i.last_played_at, i.created_at)
+        })
+    }
+
+    pub fn pinned_instances(&self) -> impl Iterator<Item = &InstanceRecord> {
+        self.instances.iter().filter(|i| i.pinned)
+    }
+
+    /// Categories in display order. While searching, only categories with a match remain.
+    pub fn library_sections(&self) -> Vec<LibrarySection> {
+        let query = self.search.trim().to_lowercase();
+        let matches = |inst: &InstanceRecord| {
+            query.is_empty()
+                || inst.name.to_lowercase().contains(&query)
+                || inst.mc_version.to_lowercase().contains(&query)
+                || inst.loader.display_name().to_lowercase().contains(&query)
+        };
+        self.groups
+            .iter()
+            .map(|group| LibrarySection {
+                group: InstanceGroupRecord {
+                    collapsed: group.collapsed && query.is_empty(),
+                    ..group.clone()
+                },
+                instances: self
+                    .instances
+                    .iter()
+                    .filter(|i| i.group_name == group.name && matches(i))
+                    .cloned()
+                    .collect(),
+            })
+            .filter(|section| query.is_empty() || !section.instances.is_empty())
+            .collect()
+    }
+
+    /// Mark an instance in the library, or take its mark away. With Shift, mark everything from
+    /// the last one to it.
+    pub fn mark_instance(&mut self, id: &str, with_shift: bool) {
+        let last = self.marked.last().filter(|_| with_shift);
+        let range = last.and_then(|last| {
+            let shown = self.shown_instances();
+            let place = |id: &str| shown.iter().position(|one| one == id);
+            let (from, to) = (place(last)?, place(id)?);
+            Some(shown[from.min(to)..=from.max(to)].to_vec())
+        });
+        let is_marked = self.marked.iter().any(|one| one == id);
+        match range {
+            Some(mut range) => {
+                range.retain(|one| one != id);
+                range.push(id.to_string());
+                self.marked.retain(|one| !range.contains(one));
+                self.marked.append(&mut range);
+            }
+            None if is_marked => self.marked.retain(|one| one != id),
+            None => self.marked.push(id.to_string()),
         }
     }
 
-    pub fn save_config(&mut self) {
-        if let Err(err) = self.config.save(&self.paths.config_file()) {
-            self.status_text = format!("Config save failed: {err}");
-        }
+    pub fn mark_all_instances(&mut self) {
+        self.marked = self.shown_instances();
+    }
+
+    /// Ids of all instances the library shows, from the top to the bottom.
+    fn shown_instances(&self) -> Vec<String> {
+        let sections = self.library_sections().into_iter();
+        let open = sections.filter(|section| !section.group.collapsed);
+        open.flat_map(|section| section.instances).map(|inst| inst.id).collect()
     }
 
     pub fn refresh_instances(&mut self) {
-        match (self.db.list_groups(), self.db.list_instances()) {
-            (Ok(groups), Ok(instances)) => {
-                self.groups = groups;
-                self.instances = instances;
-                if let Some(sel) = &self.selected_instance_id {
-                    if !self.instances.iter().any(|i| &i.id == sel) {
-                        self.selected_instance_id = self.instances.first().map(|i| i.id.clone());
-                        self.sidebar_mode = SidebarMode::Actions;
-                    }
-                } else {
-                    self.selected_instance_id = self.instances.first().map(|i| i.id.clone());
-                }
-            }
-            (Err(err), _) | (_, Err(err)) => self.status_text = format!("Database error: {err}"),
+        let groups = self.launcher.db().list_groups();
+        let instances = self.launcher.db().list_instances();
+        if let Some(groups) = self.check_db(groups)
+            && let Some(instances) = self.check_db(instances)
+        {
+            self.groups = groups;
+            self.instances = instances;
+            self.runs.retain(|id, _| self.instances.iter().any(|inst| inst.id == *id));
+            self.marked.retain(|id| self.instances.iter().any(|inst| inst.id == *id));
         }
-    }
-
-    pub fn refresh_stores(&mut self) {
-        match self.db.list_stores() {
-            Ok(list) => {
-                self.stores = list;
-                if let Some(sel) = &self.selected_store_id {
-                    if !self.stores.iter().any(|s| &s.id == sel) {
-                        self.selected_store_id = self.stores.first().map(|s| s.id.clone());
-                    }
-                } else {
-                    self.selected_store_id = self.stores.first().map(|s| s.id.clone());
-                }
+        if self.is_gone(self.page()) {
+            match self.can_go(false) {
+                true => self.go(false),
+                false => self.navigate(Page::Library),
             }
-            Err(err) => self.status_text = format!("Database error: {err}"),
-        }
-    }
-
-    pub fn push_recent_download(&mut self, summary: String) {
-        self.recent_downloads.insert(0, summary);
-        if self.recent_downloads.len() > 20 {
-            self.recent_downloads.truncate(20);
         }
     }
 
     // -------------------------------------------------------------------------
-    // Category (Group) Ordering & Drag-and-Drop
+    // Categories
     // -------------------------------------------------------------------------
 
-    pub fn create_new_group(&mut self) {
-        let presets = ["Games", "Modpacks", "Snapshots", "Servers", "Testing"];
-        let chosen = presets
-            .iter()
-            .find(|name| !self.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)))
-            .map(|s| (*s).to_string())
-            .unwrap_or_else(|| {
-                self.group_counter += 1;
-                format!("Group {}", self.group_counter)
-            });
+    /// Whether `name` is already used by another category than `except`.
+    pub fn group_name_taken(&self, name: &str, except: Option<&str>) -> bool {
+        let name = name.trim().to_lowercase();
+        self.groups.iter().filter(|g| Some(g.name.as_str()) != except).any(|g| {
+            g.name.to_lowercase() == name || self.group_label(&g.name).to_lowercase() == name
+        })
+    }
 
-        if let Err(err) = self.db.ensure_group(&chosen) {
-            self.status_text = format!("Could not create group: {err}");
-            return;
-        }
+    pub fn create_group(&mut self, name: &str) {
+        let result = self.launcher.db().ensure_group(name.trim());
+        self.check_db(result);
         self.refresh_instances();
-        self.status_text = format!("Created category {chosen}");
+    }
+
+    pub fn rename_group(&mut self, old: &str, new: &str) {
+        let result = self.launcher.db().rename_group(old, new.trim());
+        self.check_db(result);
+        self.refresh_instances();
+    }
+
+    pub fn delete_group(&mut self, name: &str) {
+        let result = self.launcher.db().delete_group(name);
+        self.check_db(result);
+        self.refresh_instances();
     }
 
     pub fn toggle_group_collapsed(&mut self, name: &str) {
-        let currently_collapsed =
-            self.groups.iter().find(|g| g.name == name).is_some_and(|g| g.collapsed);
-        if let Err(err) = self.db.set_group_collapsed(name, !currently_collapsed) {
-            self.status_text = format!("Could not update group: {err}");
-            return;
-        }
+        let collapsed = self.groups.iter().any(|g| g.name == name && g.collapsed);
+        let result = self.launcher.db().set_group_collapsed(name, !collapsed);
+        self.check_db(result);
         self.refresh_instances();
     }
 
-    pub fn move_group_before(&mut self, dragged_name: &str, target_name: &str) {
-        if dragged_name == target_name {
-            return;
-        }
+    /// Move a category to the place of another one.
+    pub fn move_group(&mut self, name: &str, target: &str) {
         let mut names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
-        let Some(from_idx) = names.iter().position(|n| n == dragged_name) else {
+        let place = |name: &str| names.iter().position(|one| one == name);
+        let (Some(from), Some(to)) = (place(name), place(target)) else {
             return;
         };
-        let dragged = names.remove(from_idx);
-        let insert_idx = names.iter().position(|n| n == target_name).unwrap_or(names.len());
-        names.insert(insert_idx, dragged);
-
-        if let Err(err) = self.db.reorder_groups(&names) {
-            self.status_text = format!("Could not reorder categories: {err}");
-            return;
-        }
+        let moved = names.remove(from);
+        names.insert(to, moved);
+        let result = self.launcher.db().reorder_groups(&names);
+        self.check_db(result);
         self.refresh_instances();
-        self.status_text = format!("Moved category {dragged_name}");
-    }
-
-    pub fn move_group_to_end(&mut self, dragged_name: &str) {
-        let mut names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
-        let Some(from_idx) = names.iter().position(|n| n == dragged_name) else {
-            return;
-        };
-        let dragged = names.remove(from_idx);
-        names.push(dragged);
-        if let Err(err) = self.db.reorder_groups(&names) {
-            self.status_text = format!("Could not reorder categories: {err}");
-            return;
-        }
-        self.refresh_instances();
-        self.status_text = format!("Moved category {dragged_name} to end");
-    }
-
-    pub fn move_instance(
-        &mut self,
-        instance_id: &str,
-        target_group: &str,
-        before_instance_id: Option<&str>,
-    ) {
-        if let Err(err) = self.db.move_instance(instance_id, target_group, before_instance_id) {
-            self.status_text = format!("Could not move instance: {err}");
-            return;
-        }
-        self.selected_instance_id = Some(instance_id.to_string());
-        self.refresh_instances();
-        self.status_text = format!("Moved profile to {target_group}");
-    }
-
-    pub fn set_instance_icon(&mut self, instance_id: &str, icon_key: &str) {
-        if let Err(err) = self.db.set_instance_icon(instance_id, icon_key) {
-            self.status_text = format!("Could not update icon: {err}");
-            return;
-        }
-        self.refresh_instances();
-        self.status_text = format!("Updated icon to {icon_key}");
     }
 
     // -------------------------------------------------------------------------
     // Instances
     // -------------------------------------------------------------------------
 
-    pub fn create_vanilla_instance(&mut self, custom_name: &str, mc_version: &str, group: &str) {
-        let now = unix_now();
-        let id = uuid::Uuid::new_v4().to_string();
-        let suffix = &id[..4];
-        let trimmed_name = custom_name.trim();
-        let base_name = if trimmed_name.is_empty() {
-            format!("Minecraft {mc_version}")
-        } else {
-            trimmed_name.to_string()
-        };
-        let name = if self.instances.iter().any(|i| i.name == base_name) {
-            format!("{base_name} ({suffix})")
-        } else {
-            base_name
-        };
-
-        let slug_prefix: String = mc_version
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-            .collect();
-        let slug = format!("mc-{slug_prefix}-{suffix}");
-        let clean_group = if group.trim().is_empty() { DEFAULT_GROUP_NAME } else { group.trim() };
-        let next_order = self
-            .instances
-            .iter()
-            .filter(|i| i.group_name == clean_group)
-            .map(|i| i.sort_order + 1)
-            .max()
-            .unwrap_or(0);
-
-        let record = InstanceRecord {
-            id: id.clone(),
-            slug: slug.clone(),
-            name: name.clone(),
-            group_name: clean_group.to_string(),
-            sort_order: next_order,
-            mc_version: mc_version.to_string(),
-            loader: LoaderKind::Vanilla,
-            loader_version: None,
-            graphics_backend: self.config.default_graphics_backend,
-            icon_key: LoaderKind::Vanilla.default_icon_key().to_string(),
-            playtime_secs: 0,
-            last_played_at: None,
-            created_at: now,
-            updated_at: now,
-            pinned: false,
-        };
-
-        let inst_dir = self.paths.instances_dir().join(&slug).join("minecraft");
-        let _ = fs::create_dir_all(&inst_dir);
-
-        if let Err(err) = self.db.upsert_instance(&record) {
-            self.status_text = format!("Could not create instance: {err}");
-            return;
-        }
-        self.selected_instance_id = Some(id);
-        self.sidebar_mode = SidebarMode::Actions;
+    pub fn create_instance(&mut self, new: NewInstance) -> Option<InstanceRecord> {
+        let result = self.launcher.create_instance(new);
+        let inst = self.check(result)?;
         self.refresh_instances();
-        self.status_text = format!("Created {name}");
+        Some(inst)
     }
 
-    pub fn create_instance_from_preset(&mut self, preset: StarterPreset) {
-        let now = unix_now();
-        let id = uuid::Uuid::new_v4().to_string();
-        let suffix = &id[..4];
-        let name = if self.instances.iter().any(|i| i.name == preset.name) {
-            format!("{} ({suffix})", preset.name)
-        } else {
-            preset.name.to_string()
-        };
-        let slug = format!("{}-{suffix}", preset.id);
-        let next_order = self
-            .instances
-            .iter()
-            .filter(|i| i.group_name == preset.group)
-            .map(|i| i.sort_order + 1)
-            .max()
-            .unwrap_or(0);
-
-        let record = InstanceRecord {
-            id: id.clone(),
-            slug: slug.clone(),
-            name: name.clone(),
-            group_name: preset.group.to_string(),
-            sort_order: next_order,
-            mc_version: preset.mc_version.to_string(),
-            loader: preset.loader,
-            loader_version: preset.loader_version.map(str::to_string),
-            graphics_backend: preset.graphics_backend,
-            icon_key: preset.loader.default_icon_key().to_string(),
-            playtime_secs: 0,
-            last_played_at: None,
-            created_at: now,
-            updated_at: now,
-            pinned: false,
-        };
-
-        let inst_dir = self.paths.instances_dir().join(&slug).join("minecraft");
-        let _ = fs::create_dir_all(&inst_dir);
-
-        if let Err(err) = self.db.upsert_instance(&record) {
-            self.status_text = format!("Could not create instance: {err}");
-            return;
-        }
-        self.selected_instance_id = Some(id);
-        self.sidebar_mode = SidebarMode::Actions;
+    pub fn edit_instance(&mut self, id: &str, edit: impl FnOnce(&mut InstanceRecord)) {
+        let result = self.launcher.edit_instance(id, edit);
+        self.check(result);
         self.refresh_instances();
-        self.status_text = format!("Created {name}");
     }
 
-    pub fn duplicate_instance(&mut self, id: &str) {
-        let Some(orig) = self.instances.iter().find(|i| i.id == id).cloned() else {
+    pub fn settings(&mut self, id: &str) -> Option<InstanceSettings> {
+        let inst = self.instance(id)?.clone();
+        let result = self.launcher.settings(&inst);
+        self.check(result)
+    }
+
+    /// What applies to the games of an instance.
+    pub fn game_options(&mut self, id: &str) -> GameOptions {
+        let own = self.settings(id).unwrap_or_default().game;
+        own.over(&self.config.game)
+    }
+
+    pub fn edit_settings(&mut self, id: &str, edit: impl FnOnce(&mut InstanceSettings)) {
+        let Some(mut settings) = self.settings(id) else {
             return;
         };
-        let now = unix_now();
-        let new_id = uuid::Uuid::new_v4().to_string();
-        let suffix = &new_id[..4];
-        let next_order = self
-            .instances
-            .iter()
-            .filter(|i| i.group_name == orig.group_name)
-            .map(|i| i.sort_order + 1)
-            .max()
-            .unwrap_or(0);
-        let copy = InstanceRecord {
-            id: new_id.clone(),
-            slug: format!("{}-{suffix}", orig.slug),
-            name: format!("{} Copy", orig.name),
-            sort_order: next_order,
-            last_played_at: None,
-            created_at: now,
-            updated_at: now,
-            pinned: false,
-            ..orig
-        };
-        let inst_dir = self.paths.instances_dir().join(&copy.slug).join("minecraft");
-        let _ = fs::create_dir_all(&inst_dir);
-        if let Err(err) = self.db.upsert_instance(&copy) {
-            self.status_text = format!("Duplicate failed: {err}");
-            return;
+        edit(&mut settings);
+        if let Some(inst) = self.instance(id).cloned() {
+            let result = self.launcher.save_settings(&inst, &settings);
+            self.check(result);
         }
-        self.selected_instance_id = Some(new_id);
-        self.refresh_instances();
-        self.status_text = format!("Duplicated {}", copy.name);
+    }
+
+    pub fn rename_instance(&mut self, id: &str, name: &str) {
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            self.edit_instance(id, |inst| inst.name = name);
+        }
     }
 
     pub fn set_instance_graphics(&mut self, id: &str, backend: GraphicsBackend) {
-        let Some(mut inst) = self.instances.iter().find(|i| i.id == id).cloned() else {
-            return;
-        };
-        inst.graphics_backend = backend;
-        inst.updated_at = unix_now();
-        if let Err(err) = self.db.upsert_instance(&inst) {
-            self.status_text = format!("Update failed: {err}");
-            return;
-        }
+        self.edit_instance(id, |inst| inst.graphics_backend = backend);
+    }
+
+    /// Pin instances, or take all of them away if they are pinned already.
+    pub fn toggle_pinned(&mut self, ids: &[String]) {
+        let pinned = !self.are_pinned(ids);
+        let result = ids
+            .iter()
+            .try_for_each(|id| self.launcher.db().set_instance_pinned(id, pinned).map(drop));
+        self.check_db(result);
         self.refresh_instances();
-        self.status_text = format!("Graphics set to {}", backend.display_name());
     }
 
-    pub fn cycle_instance_graphics(&mut self, id: &str) {
-        let Some(inst) = self.instances.iter().find(|i| i.id == id) else {
-            return;
-        };
-        let next = match inst.graphics_backend {
-            GraphicsBackend::Auto => GraphicsBackend::Vulkan,
-            GraphicsBackend::Vulkan => GraphicsBackend::OpenGl,
-            GraphicsBackend::OpenGl => GraphicsBackend::Auto,
-        };
-        self.set_instance_graphics(id, next);
+    pub fn are_pinned(&self, ids: &[String]) -> bool {
+        ids.iter().all(|id| self.instance(id).is_some_and(|inst| inst.pinned))
     }
 
-    pub fn open_instance_folder(&mut self, id: &str) {
-        let Some(inst) = self.instances.iter().find(|i| i.id == id) else {
-            return;
-        };
-        let folder = self.paths.instances_dir().join(&inst.slug);
-        let _ = fs::create_dir_all(folder.join("minecraft"));
-        open_system_target(&folder.to_string_lossy());
-        self.status_text = format!("Opened {}", folder.display());
-    }
-
-    pub fn delete_instance(&mut self, id: &str) {
-        if let Err(err) = self.db.delete_instance(id) {
-            self.status_text = format!("Could not delete instance: {err}");
-            return;
-        }
-        if self.viewing_logs_instance_id.as_deref() == Some(id) {
-            self.viewing_logs_instance_id = None;
-        }
+    /// Move instances to the end of a category.
+    pub fn move_to_group(&mut self, ids: &[String], group: &str) {
+        let result =
+            ids.iter().try_for_each(|id| self.launcher.db().move_instance(id, group, None));
+        self.check_db(result);
         self.refresh_instances();
-        self.status_text = "Instance removed".to_string();
+    }
+
+    /// Move an instance into `group`, in front of `before` or to the end.
+    pub fn move_instance(&mut self, id: &str, group: &str, before: Option<&str>) {
+        if before == Some(id) {
+            return;
+        }
+        let result = self.launcher.db().move_instance(id, group, before);
+        self.check_db(result);
+        self.refresh_instances();
+    }
+
+    /// Move an instance to the place of another one.
+    pub fn take_place(&mut self, id: &str, target: &str) {
+        let Some(group) = self.instance(target).map(|inst| inst.group_name.clone()) else {
+            return;
+        };
+        let order = self.instances.iter().filter(|inst| inst.group_name == group);
+        let before = successor(order.map(|inst| inst.id.as_str()), id, target);
+        let before = before.map(str::to_string);
+        self.move_instance(id, &group, before.as_deref());
     }
 
     // -------------------------------------------------------------------------
-    // Stores & Settings
+    // Background tasks
     // -------------------------------------------------------------------------
 
-    pub fn toggle_store(&mut self, id: &str, enabled: bool) {
-        if let Err(err) = self.db.set_store_enabled(id, enabled) {
-            self.status_text = format!("Could not update store: {err}");
+    pub fn start_task(
+        &mut self,
+        kind: TaskKind,
+        instances: Vec<String>,
+        projects: Vec<(String, String)>,
+    ) {
+        let progress = DownloadProgress::default();
+        self.tasks.push(ActiveTask { kind, instances, projects, progress });
+    }
+
+    /// Projects marked while looking for something for `instance`.
+    pub fn picked(&self, instance: Option<&str>) -> &[ProjectSummary] {
+        match self.picked.0.as_deref() == instance {
+            true => &self.picked.1,
+            false => &[],
+        }
+    }
+
+    pub fn is_picked(&self, instance: Option<&str>, project: &ProjectSummary) -> bool {
+        self.picked(instance).iter().any(|one| one.is(project))
+    }
+
+    /// Mark a project, or take the mark away.
+    pub fn toggle_picked(&mut self, instance: Option<&str>, project: ProjectSummary) {
+        if self.picked.0.as_deref() != instance {
+            self.picked = (instance.map(str::to_string), Vec::new());
+        }
+        let count = self.picked.1.len();
+        self.picked.1.retain(|one| !one.is(&project));
+        if self.picked.1.len() == count {
+            self.picked.1.push(project);
+        }
+    }
+
+    /// Take the marks away from everything `keep` says no to.
+    pub fn keep_picked(&mut self, keep: impl FnMut(&ProjectSummary) -> bool) {
+        self.picked.1.retain(keep);
+    }
+
+    pub fn is_installing(&self, store: &str, project: &str) -> bool {
+        let mut projects = self.tasks.iter().flat_map(|task| &task.projects);
+        projects.any(|(s, id)| s == store && id == project)
+    }
+
+    pub fn update_task(&mut self, kind: &TaskKind, progress: DownloadProgress) {
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.kind == *kind) {
+            task.progress = progress;
+        }
+    }
+
+    /// Drop the running task of `kind` and add it to the finished ones.
+    pub fn finish_task(&mut self, kind: &TaskKind, result: Result<(), String>) {
+        let Some(ix) = self.tasks.iter().position(|task| task.kind == *kind) else {
+            return;
+        };
+        let task = self.tasks.remove(ix);
+        // Starts that had nothing to download are not worth mentioning, nor is what is gone.
+        let is_quiet = match kind {
+            TaskKind::Launch { .. } => task.progress.total_files == 0,
+            TaskKind::Deletion { .. } => result.is_ok(),
+            _ => false,
+        };
+        if is_quiet {
             return;
         }
-        self.refresh_stores();
-        self.status_text =
-            if enabled { format!("Enabled store {id}") } else { format!("Disabled store {id}") };
+        self.finished_tasks.insert(
+            0,
+            FinishedTask {
+                kind: task.kind,
+                instances: task.instances,
+                finished_at: unix_now(),
+                error: result.err(),
+            },
+        );
+        self.finished_tasks.truncate(20);
     }
 
-    pub fn add_example_external_store(&mut self, kind: StoreKind) {
-        let now = unix_now();
-        let short_id = &uuid::Uuid::new_v4().to_string()[..4];
-        let (id, name, url, accent) = match kind {
-            StoreKind::ModrinthCompat => (
-                format!("custom:labrinth-{short_id}"),
-                format!("Custom Labrinth {short_id}"),
-                "https://mods.example.org/v2".to_string(),
-                "#4EA8DE".to_string(),
-            ),
-            _ => (
-                format!("custom:xcstore-{short_id}"),
-                format!("Custom Registry {short_id}"),
-                "https://registry.example.org/xcstore.json".to_string(),
-                "#00D8F0".to_string(),
-            ),
-        };
+    pub fn drop_task(&mut self, kind: &TaskKind) {
+        self.tasks.retain(|task| task.kind != *kind);
+    }
 
-        let store = StoreConfigRecord {
-            id: id.clone(),
-            name: name.clone(),
-            kind,
-            base_url: Some(url),
-            enabled: true,
-            priority: 25,
-            trust_tier: StoreTrustTier::UserAdded,
-            accent_color: accent,
-            config_json: "{}".to_string(),
-            created_at: now,
-        };
+    pub fn launch_task(&self, id: &str) -> Option<&ActiveTask> {
+        self.tasks
+            .iter()
+            .find(|t| matches!(&t.kind, TaskKind::Launch { id: task_id, .. } if task_id == id))
+    }
 
-        if let Err(err) = self.db.upsert_store(&store) {
-            self.status_text = format!("Could not add store: {err}");
+    pub fn is_installing_java(&self, major: u32) -> bool {
+        self.tasks.iter().any(|task| task.kind == TaskKind::Java { major })
+    }
+
+    pub fn task_title(&self, kind: &TaskKind) -> SharedString {
+        match kind {
+            TaskKind::Launch { name, .. } => self.tf("downloads.launch", &[("name", name)]),
+            TaskKind::Java { major } => self.tf("downloads.java", &[("n", &major.to_string())]),
+            TaskKind::Job { title, .. } => title.clone().into(),
+            TaskKind::Deletion { name, .. } => self.tf("downloads.delete", &[("name", name)]),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Accounts, stores and settings
+    // -------------------------------------------------------------------------
+
+    pub fn active_account(&self) -> Option<&AccountRecord> {
+        self.accounts.iter().find(|a| a.active).or_else(|| self.accounts.first())
+    }
+
+    pub fn refresh_accounts(&mut self) {
+        let accounts = self.launcher.accounts().list_accounts().map_err(AppError::from);
+        if let Some(accounts) = self.check(accounts) {
+            self.accounts = accounts;
+        }
+    }
+
+    pub fn save_config(&mut self) {
+        let result = self.launcher.save_config(&self.config);
+        self.check(result);
+    }
+
+    /// Tell the user when this is another version than last time.
+    pub fn notice_update(&mut self, version: &str) {
+        let last = std::mem::replace(&mut self.config.last_version, version.to_string());
+        if last == version {
             return;
         }
-        self.selected_store_id = Some(id);
-        self.refresh_stores();
-        self.status_text = format!("Added {name}");
-    }
-
-    pub fn delete_store(&mut self, id: &str) {
-        if let Err(err) = self.db.delete_store(id) {
-            self.status_text = format!("Could not remove store: {err}");
-            return;
+        self.save_config();
+        if !last.is_empty() {
+            let title = self.tf("update.done", &[("version", version)]);
+            self.notify(NoticeKind::Success, title, None);
         }
-        if self.active_store_id.as_deref() == Some(id) {
-            self.active_store_id = None;
+    }
+
+    /// Read stores and plugins again after something about them changed.
+    pub fn refresh_stores(&mut self) {
+        let stores = self.launcher.db().list_stores();
+        if let Some(stores) = self.check_db(stores) {
+            self.stores = stores;
         }
-        self.refresh_stores();
-        self.status_text = "Removed external store".to_string();
+        self.store_problems = self.launcher.store_problems();
+        self.plugins = self.launcher.plugins();
+        (self.themes, self.locales) = appearance_files(&self.launcher);
     }
 
-    pub fn set_density(&mut self, density: UiDensity) {
-        self.config.density = density;
-        self.save_config();
-        self.status_text = format!("Density: {}", density.display_name());
-    }
-
-    pub fn set_locale(&mut self, code: &str) {
-        self.config.locale = code.to_string();
-        self.save_config();
-        self.status_text = format!("Language: {code}");
-    }
-
-    pub fn set_graphics_backend(&mut self, backend: GraphicsBackend) {
-        self.config.default_graphics_backend = backend;
-        self.save_config();
-        self.status_text = format!("Default GPU: {}", backend.display_name());
-    }
-
-    pub fn set_max_memory_mb(&mut self, max_mb: u32) {
-        self.config.default_max_memory_mb = max_mb;
-        self.config.default_min_memory_mb = self.config.default_min_memory_mb.min(max_mb);
-        self.save_config();
-        self.status_text = format!("Default max memory: {} GB", max_mb / 1024);
-    }
-
-    pub fn set_custom_msa_client_id(&mut self, raw: &str) {
-        let trimmed = raw.trim();
-        self.config.custom_msa_client_id =
-            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
-        self.save_config();
-        self.status_text = if self.config.custom_msa_client_id.is_some() {
-            "Saved custom Microsoft Client ID".to_string()
-        } else {
-            "Cleared custom Microsoft Client ID".to_string()
-        };
-    }
-
-    pub fn toggle_hardlinks(&mut self) {
-        self.config.use_hardlinks = !self.config.use_hardlinks;
-        self.save_config();
-        self.status_text = if self.config.use_hardlinks {
-            "CAS hardlinks enabled".to_string()
-        } else {
-            "CAS hardlinks disabled".to_string()
-        };
+    /// Name and accent color of a store.
+    pub fn store_name(&self, id: &str) -> SharedString {
+        let store = self.stores.iter().find(|store| store.id == id);
+        store.map_or_else(|| id.to_string(), |store| store.name.clone()).into()
     }
 }
 
-pub fn open_system_target(target: &str) {
-    #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", "", target]).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(target).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(target).spawn();
+/// Themes and languages: bundled ones, those of plugins and the user's own.
+fn appearance_files(launcher: &Launcher) -> (ThemeRegistry, LocaleRegistry) {
+    let (themes, locales) = launcher.plugin_data_files();
+    (
+        ThemeRegistry::load(Some(&launcher.paths().themes_dir()), &themes),
+        LocaleRegistry::load(Some(&launcher.paths().locales_dir()), &locales),
+    )
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use tempfile::TempDir;
+    use xcvoxel_auth::MemoryVault;
+
+    pub fn state() -> (TempDir, LauncherState) {
+        let tmp = TempDir::new().expect("temp dir");
+        let paths = LauncherPaths::from_root(tmp.path(), true);
+        let launcher = Launcher::with_vault(paths, Arc::new(MemoryVault::default()));
+        let state = LauncherState::new(launcher.expect("launcher")).expect("state");
+        (tmp, state)
+    }
+
+    fn create(state: &mut LauncherState, name: &str, mc_version: &str, group: &str) -> String {
+        let new = NewInstance {
+            name: name.into(),
+            mc_version: mc_version.into(),
+            group: group.into(),
+            ..NewInstance::default()
+        };
+        state.create_instance(new).expect("create").id
+    }
+
+    fn names(state: &LauncherState) -> Vec<String> {
+        state
+            .library_sections()
+            .into_iter()
+            .flat_map(|s| s.instances.into_iter().map(|i| i.name))
+            .collect()
+    }
+
+    #[test]
+    fn new_instances_get_free_names_and_folders() {
+        let (_tmp, mut state) = state();
+        let first = create(&mut state, "", "26.3", "");
+        create(&mut state, "", "26.3", "");
+        assert_eq!(names(&state), ["Minecraft 26.3", "Minecraft 26.3 2"]);
+        let inst = state.instance(&first).expect("instance").clone();
+        assert_eq!(inst.group_name, DEFAULT_GROUP_NAME);
+        assert!(state.game_dir(&inst).is_dir());
+    }
+
+    #[test]
+    fn search_matches_name_version_and_loader_and_opens_collapsed_categories() {
+        let (_tmp, mut state) = state();
+        create(&mut state, "Survival", "26.3", "Games");
+        create(&mut state, "Creative", "1.21.11", "Testing");
+        state.toggle_group_collapsed("Games");
+
+        state.search = "SURV".into();
+        let sections = state.library_sections();
+        assert_eq!(sections.len(), 1);
+        assert!(!sections[0].group.collapsed);
+        assert_eq!(names(&state), ["Survival"]);
+
+        state.search = "1.21".into();
+        assert_eq!(names(&state), ["Creative"]);
+        state.search = "vanilla".into();
+        assert_eq!(names(&state).len(), 2);
+        state.search = "nothing".into();
+        assert!(state.library_sections().is_empty());
+    }
+
+    #[test]
+    fn categories_can_be_reordered_renamed_and_deleted() {
+        let (_tmp, mut state) = state();
+        for name in ["A", "B", "C"] {
+            state.create_group(name);
+        }
+        create(&mut state, "One", "26.3", "C");
+        let order = |state: &LauncherState| -> Vec<String> {
+            state.groups.iter().map(|g| g.name.clone()).collect()
+        };
+        state.move_group("C", "A");
+        assert_eq!(order(&state), ["C", "A", "B"]);
+        state.move_group("C", "B");
+        assert_eq!(order(&state), ["A", "B", "C"]);
+
+        assert!(state.group_name_taken(" a ", None));
+        assert!(!state.group_name_taken("a", Some("A")));
+        state.rename_group("C", "Worlds");
+        assert_eq!(state.instances[0].group_name, "Worlds");
+        state.delete_group("Worlds");
+        assert_eq!(state.instances[0].group_name, DEFAULT_GROUP_NAME);
+    }
+
+    #[test]
+    fn several_instances_can_be_marked() {
+        let (_tmp, mut state) = state();
+        let ids: Vec<String> = [("One", "A"), ("Two", "A"), ("Three", "B"), ("Four", "C")]
+            .map(|(name, group)| create(&mut state, name, "26.3", group))
+            .into();
+        state.mark_instance(&ids[1], false);
+        state.mark_instance(&ids[3], true);
+        assert_eq!(state.marked, ids[1..]);
+        state.mark_instance(&ids[2], false);
+        assert_eq!(state.marked, [ids[1].clone(), ids[3].clone()]);
+
+        let marked = state.marked.clone();
+        state.toggle_pinned(&marked[..1]);
+        // One of them is not pinned yet.
+        state.toggle_pinned(&marked);
+        assert!(state.are_pinned(&marked) && state.pinned_instances().count() == 2);
+        state.toggle_pinned(&marked);
+        assert_eq!(state.pinned_instances().count(), 0);
+        state.move_to_group(&marked, "B");
+        assert_eq!(names(&state), ["One", "Three", "Two", "Four"]);
+
+        // Closed categories are not part of it, and nothing that is gone.
+        state.toggle_group_collapsed("A");
+        state.mark_all_instances();
+        assert_eq!(state.marked.len(), 3);
+        state.launcher.db().delete_instance(&ids[2]).expect("delete");
+        state.refresh_instances();
+        assert_eq!(state.marked, marked);
+        state.navigate(Page::Skins);
+        assert!(state.marked.is_empty());
+    }
+
+    #[test]
+    fn deleting_the_open_instance_leaves_its_page() {
+        let (_tmp, mut state) = state();
+        let id = create(&mut state, "One", "26.3", "");
+        state.navigate(Page::Skins);
+        state.navigate(Page::Instance(id.clone(), InstanceTab::Overview));
+        let browse = Browse { content: ContentType::Mod, instance: Some(id.clone()) };
+        state.navigate(Page::Discover(browse));
+        state.launcher.db().delete_instance(&id).expect("delete");
+        state.refresh_instances();
+        assert_eq!(*state.page(), Page::Skins);
+        assert!(state.instances.is_empty() && !state.can_go(true));
+    }
+
+    #[test]
+    fn pages_go_back_and_forward_like_in_a_browser() {
+        let (_tmp, mut state) = state();
+        let id = create(&mut state, "One", "26.3", "");
+        let [overview, log] =
+            [InstanceTab::Overview, InstanceTab::Log].map(|tab| Page::Instance(id.clone(), tab));
+        state.navigate(overview.clone());
+        state.navigate(log.clone());
+        state.navigate(log);
+        state.go(false);
+        assert_eq!(*state.page(), overview);
+        assert!(state.can_go(true));
+        // Another page takes the place of everything that was ahead.
+        state.navigate(Page::Downloads);
+        assert!(!state.can_go(true));
+
+        // Pages of instances that are gone are skipped.
+        state.launcher.db().delete_instance(&id).expect("delete");
+        state.refresh_instances();
+        state.go(false);
+        assert_eq!(*state.page(), Page::Library);
+        assert!(!state.can_go(false));
+        state.go(true);
+        assert_eq!(*state.page(), Page::Downloads);
+    }
+
+    #[test]
+    fn finished_tasks_skip_starts_without_a_download() {
+        let (_tmp, mut state) = state();
+        let launch = TaskKind::Launch { id: "a".into(), name: "A".into() };
+        state.start_task(launch.clone(), vec!["a".into()], Vec::new());
+        assert!(!state.is_changing("a"));
+        state.finish_task(&launch, Ok(()));
+        assert!(state.tasks.is_empty() && state.finished_tasks.is_empty());
+
+        let job = TaskKind::Job { id: 1, title: "Pack".into() };
+        state.start_task(job.clone(), vec!["a".into()], Vec::new());
+        assert!(state.is_changing("a"));
+        let progress =
+            DownloadProgress { downloaded_bytes: 50, total_bytes: 100, ..Default::default() };
+        state.update_task(&job, progress);
+        assert_eq!(state.tasks[0].percent(), Some(50.0));
+        state.finish_task(&job, Err("no network".into()));
+        assert_eq!(state.finished_tasks[0].error.as_deref(), Some("no network"));
+    }
 }

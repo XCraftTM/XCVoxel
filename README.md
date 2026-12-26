@@ -1,35 +1,86 @@
 # XCVoxel
 
-A modular, high-performance, open-source Minecraft: Java Edition launcher written in Rust — combining modern, effortless visual UX with Prism-grade transparency, instance isolation, and open external-store extensibility.
+An open-source launcher for Minecraft: Java Edition, written in Rust. Easy to use like the Modrinth App, with the depth of Prism Launcher, and open for stores of your own.
 
-## Highlights
+![Library with instances in categories](docs/images/library.png)
 
-- **Pure Rust & GPU-Accelerated UI:** Headless Rust workspace engine paired with a native `gpui` + `gpui-component` desktop shell.
-- **XC Midnight Aqua Design System:** Deep blue-black surfaces paired with crisp Aqua (`#00E5FF`) and electric blue (`#1E90FF`) accents, modular `.toml` themes (`Midnight Aqua`, `Abyss OLED`, `Graphite Aqua`), and `Compact` / `Default` / `Touch` UI density modes.
-- **Modular Store Architecture:** Built-in stores (Modrinth, CurseForge, FTB, ATLauncher, Technic/Solder, Hangar, GitHub Releases) share the exact same `StoreProvider` trait as user-added external stores (`xcstore-v1`, Modrinth-compatible endpoints, and sandboxed QuickJS `.xcvplugin` adapters).
-- **2026 Minecraft Ready:** Native support for year-based releases (`26.1`–`26.4+`), Java 25 auto-provisioning, Generational ZGC presets, and per-instance Vulkan/OpenGL graphics toggles.
-- **Privacy First:** Zero ads, zero telemetry, OS Keyring credential storage, and optional Portable Mode.
+## What it does
 
-## Architecture & Roadmap
+- **Instances** with their own mods, worlds and settings, sorted into categories by drag and drop. All common mod loaders: Fabric, Quilt, NeoForge, Forge, LiteLoader, Cleanroom, Legacy Fabric, Babric and Ornithe.
+- **Old and new versions** of Minecraft, up to 26.x. The right Java is installed automatically, and the graphics API (Vulkan or OpenGL) can be chosen for each instance.
+- **Every option you need,** for all games or a single instance: Java, memory, arguments, window, commands, environment. The parts of an instance can be changed freely, down to OptiFine or a JAR inside Minecraft's own.
+- **Mods, modpacks, resource packs, shaders and data packs** from Modrinth, CurseForge, FTB, ATLauncher, Technic, Hangar and GitHub, searched at the same time. Pick several at once, see what comes along, and install them with one click. Conflicts are reported, and updates work the same way.
+- **Your own stores:** paste an address, and mods of your server or community show up next to those of the big stores. A single file on a web server is enough ([xcstore-v1](docs/specs/xcstore-v1.md)). Stores with another API are added with [plugins](docs/specs/plugin-api.md) that run in a sandbox.
+- **Moving over:** imports instances from Prism Launcher, MultiMC, the Modrinth App, the CurseForge App and Mojang's launcher, and modpacks as `.mrpack`, CurseForge ZIP, Prism ZIP, packwiz and `.xcvpack`. All of these but CurseForge ZIP can be exported, too.
+- **Worlds, servers, screenshots:** back up and copy worlds, see who is online, and join either of them directly, even from a shortcut on the desktop (Windows and Linux). Screenshots are sorted into groups by day, month or year.
+- **When something breaks:** every log and crash report gets a diagnosis with the cause, the fix, and the mods behind it. If nothing points to a mod, XCVoxel finds it by switching off a part of them at a time. An update that went wrong is taken back with one click. Logs are cleaned of names and tokens before they are shared.
+- **Skins and capes** with a 3D preview.
+- **Command line and MCP server** for scripts and AI assistants.
+- **Works offline:** what was loaded before starts without the internet.
+- No ads, no telemetry. Tokens are kept in the keyring of your system, never in files.
 
-See [`docs/PLAN.md`](docs/PLAN.md) for the complete architecture specification, crate map, external store protocol design, and phased implementation roadmap.
+The interface is available in English and German, with three themes and three sizes.
 
-## Development
+![Search for mods with filters](docs/images/discover.png)
 
-Requirements: Rust `1.100+` (Edition 2024).
+![Mods of an instance, with switches and updates](docs/images/content.png)
+
+## Install
+
+Packages for Windows, Linux and macOS will be on the [releases page](https://github.com/XCraftTM/XCVoxel/releases) once the first version is out. Until then, build it yourself with [Rust](https://rustup.rs) 1.100 or newer:
 
 ```bash
-# Run all workspace unit & integration tests
-cargo test --workspace
-
-# Format & lint checks
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Launch the desktop app
-cargo run -p xcvoxel-ui
+git clone https://github.com/XCraftTM/XCVoxel
+cd XCVoxel
+cargo run --release -p xcvoxel-ui
 ```
+
+Linux also needs the development packages listed in [`ci.yml`](.github/workflows/ci.yml).
+
+An empty file called `portable.txt` next to the program keeps all data in a folder beside it.
+
+### CurseForge
+
+CurseForge only answers requests with an API key. Builds without a key of their own ask for yours, which you get for free at [console.curseforge.com](https://console.curseforge.com).
+
+## Command line
+
+```bash
+xcvoxel-cli create 1.21.1 --name Survival --loader fabric
+xcvoxel-cli install Survival sodium
+xcvoxel-cli component add PvP OptiFine_1.8.9_HD_U_M5.jar
+xcvoxel-cli launch Survival
+xcvoxel-cli import my-pack.mrpack
+```
+
+`xcvoxel-cli --help` shows all commands. With `--json`, they print data for scripts.
+
+`xcvoxel-cli mcp` serves the same functions over the [Model Context Protocol](https://modelcontextprotocol.io), so an AI assistant can find out why an instance crashes or put a modpack together:
+
+```json
+{ "mcpServers": { "xcvoxel": { "command": "xcvoxel-cli", "args": ["mcp"] } } }
+```
+
+## Develop
+
+```bash
+cargo run -p xcvoxel-ui
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+| Read | About |
+| :--- | :--- |
+| [AGENTS.md](AGENTS.md) | Rules for the code and a map of the crates |
+| [docs/PLAN.md](docs/PLAN.md) | Architecture, and what is done and open |
+| [docs/specs/](docs/specs) | Formats for stores, plugins, instances and packs |
+| [packaging/README.md](packaging/README.md) | Building packages and publishing versions |
 
 ## License
 
-Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
+[GPL-3.0-only](LICENSE). Icons, fonts and other parts by third parties are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Forge and NeoForge are installed with their own installers. If you use Forge, please consider [supporting the project](https://www.patreon.com/LexManos).
+
+**Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.** To play, you need an account that owns Minecraft: Java Edition.

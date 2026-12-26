@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
 futures-util.workspace = true
 md-5.workspace = true
 reflink-copy.workspace = true
@@ -24,6 +26,12 @@ tracing.workspace = true
 url.workspace = true
 xcvoxel-core.workspace = true
 xcvoxel-db.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true
 
 [lints]
 workspace = true

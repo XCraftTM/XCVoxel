@@ -57,6 +57,14 @@ impl ArchKind {
         }
     }
 
+    pub fn mojang_name(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X64 => "x86_64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
     pub fn matches_mojang(self, raw: &str) -> bool {
         match raw.to_ascii_lowercase().as_str() {
             "x86" | "i386" | "i686" => self == Self::X86,
@@ -138,7 +146,7 @@ pub fn rules_match(rules: &[Rule], ctx: &RuleContext) -> bool {
 fn single_rule_matches(rule: &Rule, ctx: &RuleContext) -> bool {
     if let Some(os_rule) = &rule.os {
         if let Some(name) = &os_rule.name
-            && !name.eq_ignore_ascii_case(ctx.os.mojang_name())
+            && !os_name_matches(name, ctx)
         {
             return false;
         }
@@ -162,6 +170,16 @@ fn single_rule_matches(rule: &Rule, ctx: &RuleContext) -> bool {
     }
 
     true
+}
+
+/// Match `windows`, or the more exact `windows-arm64` used by Prism-style components.
+fn os_name_matches(name: &str, ctx: &RuleContext) -> bool {
+    match name.split_once('-') {
+        Some((os, arch)) => {
+            os.eq_ignore_ascii_case(ctx.os.mojang_name()) && ctx.arch.matches_mojang(arch)
+        }
+        None => name.eq_ignore_ascii_case(ctx.os.mojang_name()),
+    }
 }
 
 /// Minimal regex-compatible matcher for Mojang OS version rules such as `^10\.`.

@@ -1,10 +1,11 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::{CoreError, CoreResult};
+use crate::paths::toml_files;
 
 const BUNDLED_MIDNIGHT_AQUA: &str = include_str!("../../../themes/midnight-aqua.toml");
 const BUNDLED_ABYSS_OLED: &str = include_str!("../../../themes/abyss-oled.toml");
@@ -44,10 +45,6 @@ impl RgbaColor {
         }
     }
 
-    pub fn to_u32_rgba(self) -> u32 {
-        u32::from_be_bytes([self.r, self.g, self.b, self.a])
-    }
-
     pub fn to_f32_rgba(self) -> [f32; 4] {
         [
             f32::from(self.r) / 255.0,
@@ -81,8 +78,7 @@ impl ThemeManifest {
     }
 
     pub fn parse_toml(raw: &str, source_name: &Path) -> CoreResult<Self> {
-        let manifest: Self = toml::from_str(raw)
-            .map_err(|source| CoreError::TomlParse { path: source_name.to_path_buf(), source })?;
+        let manifest: Self = toml::from_str(raw).map_err(CoreError::toml(source_name))?;
         manifest.colors.validate()?;
         Ok(manifest)
     }
@@ -166,7 +162,8 @@ pub struct ThemeRegistry {
 
 impl ThemeRegistry {
     /// Load bundled XC themes plus any valid user `.toml` themes from `user_themes_dir`.
-    pub fn load(user_themes_dir: Option<&Path>) -> Self {
+    /// Bundled themes, then the files of plugins, then the user's own. Later ones win.
+    pub fn load(user_themes_dir: Option<&Path>, plugin_files: &[PathBuf]) -> Self {
         let mut themes = Vec::new();
         for (name, raw) in [
             ("bundled/midnight-aqua.toml", BUNDLED_MIDNIGHT_AQUA),
@@ -179,27 +176,16 @@ impl ThemeRegistry {
             }
         }
 
-        if let Some(dir) = user_themes_dir
-            && let Ok(entries) = fs::read_dir(dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                    continue;
-                }
-                match fs::read_to_string(&path)
-                    .map_err(|source| CoreError::Io { path: path.clone(), source })
-                    .and_then(|raw| ThemeManifest::parse_toml(&raw, &path))
-                {
-                    Ok(theme) => {
-                        if let Some(existing) = themes.iter_mut().find(|t| t.id == theme.id) {
-                            *existing = theme;
-                        } else {
-                            themes.push(theme);
-                        }
-                    }
-                    Err(err) => warn!(?path, %err, "skipping invalid user theme file"),
-                }
+        for path in plugin_files.iter().cloned().chain(toml_files(user_themes_dir)) {
+            match fs::read_to_string(&path)
+                .map_err(|source| CoreError::Io { path: path.clone(), source })
+                .and_then(|raw| ThemeManifest::parse_toml(&raw, &path))
+            {
+                Ok(theme) => match themes.iter_mut().find(|t| t.id == theme.id) {
+                    Some(existing) => *existing = theme,
+                    None => themes.push(theme),
+                },
+                Err(err) => warn!(?path, %err, "skipping invalid theme file"),
             }
         }
 
@@ -223,9 +209,25 @@ impl ThemeRegistry {
 mod tests {
     use super::*;
 
+    impl RgbaColor {
+        /// WCAG contrast ratio between two opaque colors, from 1.0 to 21.0.
+        fn contrast_ratio(self, other: Self) -> f32 {
+            let (a, b) = (self.relative_luminance(), other.relative_luminance());
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+
+        fn relative_luminance(self) -> f32 {
+            let channel = |value: u8| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
+        }
+    }
+
     #[test]
     fn bundled_themes_parse_and_validate() {
-        let registry = ThemeRegistry::load(None);
+        let registry = ThemeRegistry::load(None, &[]);
         assert_eq!(registry.list().len(), 3);
         let default_theme = registry.get("midnight-aqua");
         assert_eq!(default_theme.name, "XC Midnight Aqua");
@@ -234,6 +236,24 @@ mod tests {
             RgbaColor::parse_hex(&default_theme.colors.accent_aqua).unwrap(),
             RgbaColor { r: 0x00, g: 0xD8, b: 0xF0, a: 0xFF }
         );
+    }
+
+    #[test]
+    fn bundled_themes_are_readable() {
+        let color = |hex: &str| RgbaColor::parse_hex(hex).expect("valid color");
+        for theme in ThemeRegistry::load(None, &[]).list() {
+            let c = &theme.colors;
+            for text in [&c.text_primary, &c.text_secondary, &c.text_muted] {
+                for background in [&c.bg_void, &c.bg_base, &c.bg_surface, &c.bg_elevated] {
+                    let ratio = color(text).contrast_ratio(color(background));
+                    assert!(ratio >= 4.5, "{}: {text} on {background} is {ratio:.2}", theme.id);
+                }
+            }
+            for fill in [&c.accent_aqua, &c.status_play, &c.status_warn, &c.status_danger] {
+                let ratio = color(&c.text_on_accent).contrast_ratio(color(fill));
+                assert!(ratio >= 4.5, "{}: label on {fill} is {ratio:.2}", theme.id);
+            }
+        }
     }
 
     #[test]

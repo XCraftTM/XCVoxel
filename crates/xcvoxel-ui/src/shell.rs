@@ -1,688 +1,1277 @@
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, TitleBar};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, FontWeight, SharedString, Window, div, px};
-use xcvoxel_auth::AccountKind;
-use xcvoxel_launch::{LaunchStage, LogStream};
+use gpui_kit::{
+    App, AsyncApp, ClickEvent, Context, Entity, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, NavigationDirection, PlatformInput, ScrollEvent, SharedString, Subscription,
+    Task, WeakEntity, Window, div,
+};
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+use xcvoxel_app::{
+    AppError, AppResult, Deletion, LaunchRequest, Launcher, OpenTarget, ShortcutPlace,
+    StartRequest, StoreLinks,
+};
+use xcvoxel_core::{ContentType, LoaderKind, unix_now};
+use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
+use xcvoxel_net::DownloadProgress;
 
-use crate::runtime::{BgEvent, LauncherRuntime};
+use crate::assets::{instance_picture, reload_pictures};
+use crate::backend::{self, ProgressSender};
+use crate::chrome;
+use crate::dialogs;
+use crate::dialogs::install::Wanted;
+use crate::keys::{
+    FocusSearch, GoBack, GoForward, KEY_CONTEXT, NewInstance, OpenDiscover, OpenDownloads,
+    OpenLibrary, OpenPalette, OpenSettings, OpenSkins,
+};
+use crate::main_window;
+use crate::middle_scroll::MiddleScroll;
+use crate::reorder::Reorder;
 use crate::state::{
-    ActiveDownloadState, InstanceRunState, LauncherState, NavTab, SettingsSection, SidebarMode,
+    Browse, FocusTarget, InstanceRunState, InstanceTab, LauncherState, Notice, NoticeKind, Page,
+    SettingsSection, TaskKind, UpdateCheck,
 };
 use crate::theme_bridge::apply_theme;
-use crate::views;
+use crate::views::game_options::GameOptionsView;
+use crate::views::instance_actions::place_label;
+use crate::views::settings::Recording;
+use crate::views::{self, PageHost};
 
-/// Root native GPUI desktop shell for XCVoxel.
+/// Pause between two updates of the interface while something reports all the time.
+const UPDATE_PAUSE: Duration = Duration::from_millis(60);
+/// How often texts about the time are drawn again. They only show minutes.
+const CLOCK: Duration = Duration::from_secs(20);
+/// A bit longer than dialogs take to fade out.
+const DIALOG_FADES: Duration = Duration::from_millis(300);
+
+/// Work the user started that goes on when its page is closed.
+struct RunningJob {
+    kind: TaskKind,
+    /// Dropping it cancels the work.
+    _task: Task<()>,
+}
+
+pub struct Job {
+    pub kind: TaskKind,
+    /// Instances whose files are changed.
+    pub instances: Vec<String>,
+    /// Projects that are installed, as `(store id, project id)`.
+    pub projects: Vec<(String, String)>,
+    /// Title of the message when it fails.
+    pub error_title: SharedString,
+}
+
+/// Root view of the launcher window.
 pub struct XcVoxelShell {
     pub state: LauncherState,
-    pub runtime: LauncherRuntime,
-    pub offline_username_input: Entity<InputState>,
-    pub msa_client_id_input: Entity<InputState>,
-    pub new_instance_name_input: Entity<InputState>,
+    pub search_input: Entity<InputState>,
+    pub offline_name_input: Entity<InputState>,
+    pub client_id_input: Entity<InputState>,
+    /// Options that apply to all games.
+    pub game_options: Entity<GameOptionsView>,
+    /// Where the library page started in the window when it was drawn last.
+    pub library_top: Rc<Cell<f32>>,
+    pub instance_order: Reorder,
+    pub group_order: Reorder,
+    pub store_order: Reorder,
+    /// Set while the next keys are meant for a shortcut.
+    pub recording: Option<Recording>,
+    pages: Entity<PageHost>,
+    middle_scroll: Entity<MiddleScroll>,
+    jobs: Vec<RunningJob>,
+    next_job: u64,
+    login: Option<Task<()>>,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl XcVoxelShell {
-    pub fn new(
-        state: LauncherState,
-        runtime: LauncherRuntime,
+    pub fn new(state: LauncherState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = &state.config;
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(state.t("library.search")));
+        let offline_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(state.t("accounts.offline_placeholder"))
+        });
+        let client_id = config.custom_msa_client_id.clone().unwrap_or_default();
+        let client_id_input = cx.new(|cx| InputState::new(window, cx).default_value(client_id));
+        let (shell, automatic) = (cx.entity(), state.t("settings.window_auto"));
+        let game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
+
+        let subscriptions = vec![
+            cx.subscribe(&search_input, |this, input, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.state.search = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&offline_name_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_offline_account(window, cx);
+                }
+            }),
+            cx.subscribe(&client_id_input, |this, input, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let id = Some(input.read(cx).value().trim().to_string());
+                    this.state.config.custom_msa_client_id = id.filter(|id| !id.is_empty());
+                    this.state.save_config();
+                }
+            }),
+            cx.on_focus_lost(window, Self::take_focus),
+            // Files and instances may have been changed by other programs meanwhile.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.state.files_revision += 1;
+                    this.state.refresh_instances();
+                    cx.notify();
+                }
+            }),
+        ];
+        let entity = cx.entity();
+        let this = entity.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |shell, cx| shell.may_close(window, cx)).unwrap_or(true)
+        });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            state,
+            search_input,
+            offline_name_input,
+            client_id_input,
+            game_options,
+            library_top: Rc::default(),
+            instance_order: Reorder::new("instances"),
+            group_order: Reorder::new("groups"),
+            store_order: Reorder::new("stores"),
+            recording: None,
+            pages: cx.new(|_| PageHost::new(entity)),
+            middle_scroll: cx.new(|cx| MiddleScroll::new(window, cx)),
+            jobs: Vec::new(),
+            next_job: 0,
+            login: None,
+            focus,
+            _subscriptions: subscriptions,
+        };
+        this.watch_connection(cx);
+        this.watch_clock(cx);
+        this.load_minecraft_versions(cx);
+        this.scan_java(cx);
+        let clean_up = |launcher: Launcher| {
+            launcher.clean_web_images();
+            launcher.clean_up_updates();
+            launcher.clean_up_unfinished();
+            launcher.clean_up_downloads();
+        };
+        backend::run_blocking(cx, clean_up, |_, (), _| {}).detach();
+        this.read_store_links(cx);
+        this.draw_missing_pictures(cx);
+        if this.state.config.look_for_updates && this.state.update_check == UpdateCheck::NotYet {
+            this.look_for_update(cx);
+        }
+        this
+    }
+
+    /// Icons made of the game's pictures can only be drawn once its file is there.
+    pub fn draw_missing_pictures(&mut self, cx: &mut Context<Self>) {
+        let draw = |launcher: Launcher| launcher.draw_missing_pictures();
+        backend::run_blocking(cx, draw, |_, drawn, cx| reload_pictures(&drawn, cx)).detach();
+    }
+
+    /// Hand the state to the shell of a new window.
+    pub fn take_state(&mut self, cx: &App) -> LauncherState {
+        let empty = LauncherState::empty(backend::launcher(cx));
+        std::mem::replace(&mut self.state, empty)
+    }
+
+    /// Whether the window may close now. Unfinished work would be lost, so ask first.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.jobs.is_empty() {
+            return true;
+        }
+        let texts = ["close.title", "close.body", "close.confirm", "close.keep"];
+        let [title, body, ok, cancel] = texts.map(|key| self.state.t(key));
+        let shell = cx.entity();
+        window.defer(cx, move |window, cx| {
+            let close = move |window: &mut Window, cx: &mut App| {
+                // The launcher may stay for a game, but nobody would hear of the end of a job.
+                shell.update(cx, |shell, _| {
+                    for job in shell.jobs.drain(..) {
+                        shell.state.drop_task(&job.kind);
+                    }
+                });
+                window.remove_window();
+            };
+            dialogs::confirm(title, body, ok, cancel, close, window, cx);
+        });
+        false
+    }
+
+    /// Do what the command line, a link or a file asks for.
+    pub fn handle(&mut self, request: StartRequest, window: &mut Window, cx: &mut Context<Self>) {
+        for target in request.open {
+            let shell = cx.entity();
+            match target {
+                OpenTarget::Pack(source) => window.defer(cx, move |window, cx| {
+                    dialogs::modpack::open_file(&shell, source, window, cx);
+                }),
+                OpenTarget::Plugin(path) => window.defer(cx, move |window, cx| {
+                    dialogs::plugin::open_file(&shell, &path, window, cx);
+                }),
+                OpenTarget::Store(address) => {
+                    self.open_page(Page::Settings(SettingsSection::Stores), cx);
+                    window.defer(cx, move |window, cx| {
+                        dialogs::store::open(&shell, &address, window, cx);
+                    });
+                }
+                OpenTarget::Project { store_id, project_id, version_id } => {
+                    self.open_project((store_id.clone(), project_id.clone()), cx);
+                    let is_set_up = backend::launcher(cx).registry().get(&store_id).is_ok();
+                    if let Some(version_id) = version_id.filter(|_| is_set_up) {
+                        self.offer_version([store_id, project_id, version_id], window, cx);
+                    }
+                }
+            }
+        }
+        if let Some(name) = request.launch {
+            match backend::launcher(cx).find_instance(&name) {
+                Ok(inst) => {
+                    // Its page shows how far the start is.
+                    self.open_instance(&inst.id, InstanceTab::Overview, cx);
+                    let quick_play = request.quick_play;
+                    self.play(LaunchRequest { quick_play, ..LaunchRequest::new(inst.id) }, cx);
+                }
+                Err(err) => {
+                    self.state.notify_error("notice.launch_impossible", &err);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Ask where to install a version whose link was opened.
+    fn offer_version(
+        &mut self,
+        [store, project, version]: [String; 3],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
-        let initial_client_id = state.config.custom_msa_client_id.clone().unwrap_or_default();
-        let offline_username_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Offline player name (e.g. Player)"));
-        let msa_client_id_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional Azure Application (Client) ID")
-                .default_value(initial_client_id)
+    ) {
+        let launcher = backend::launcher(cx);
+        let work = async move {
+            let registry = launcher.registry();
+            let store = registry.get(&store)?;
+            let project = store.project(&project).await?.summary;
+            let version = store.version(&project.id, &version).await?;
+            AppResult::Ok(Wanted { project, version: Some(version) })
+        };
+        backend::run_in(window, cx, work, |shell: &mut Self, wanted, window, cx| match wanted {
+            Ok(wanted) => {
+                let shell = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    dialogs::install::start(&shell, wanted, None, window, cx);
+                });
+            }
+            Err(err) => shell.state.notify_error("project.failed", &err),
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Navigation
+    // -------------------------------------------------------------------------
+
+    pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Settings(SettingsSection::Storage) {
+            let launcher = backend::launcher(cx);
+            let count = async move { launcher.unused_files().await };
+            backend::run(cx, count, |shell, bytes, _| shell.state.unused_files = bytes.ok())
+                .detach();
+        }
+        self.recording = None;
+        self.state.navigate(page);
+        cx.notify();
+    }
+
+    /// Go back or forward like a browser.
+    pub fn go(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.state.go(forward);
+        cx.notify();
+    }
+
+    /// Show a project that was not found by searching for it.
+    pub fn open_project(&mut self, project: (String, String), cx: &mut Context<Self>) {
+        let browse = match self.state.page() {
+            Page::Discover(browse) | Page::Project(browse, _) => browse.clone(),
+            _ => Browse { content: ContentType::Mod, instance: None },
+        };
+        self.open_page(Page::Project(browse, project), cx);
+    }
+
+    pub fn delete_unused_files(&mut self, cx: &mut Context<Self>) {
+        self.state.unused_files = None;
+        let launcher = backend::launcher(cx);
+        let work = async move {
+            launcher.delete_unused_files().await?;
+            launcher.unused_files().await
+        };
+        backend::run(cx, work, |shell, result, _| shell.state.unused_files = result.ok()).detach();
+        cx.notify();
+    }
+
+    pub fn open_instance(&mut self, id: &str, tab: InstanceTab, cx: &mut Context<Self>) {
+        self.open_page(Page::Instance(id.to_string(), tab), cx);
+    }
+
+    /// Browse the stores, for example for mods that fit an instance.
+    pub fn open_discover(
+        &mut self,
+        content: ContentType,
+        instance: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page(Page::Discover(Browse { content, instance }), cx);
+    }
+
+    // -------------------------------------------------------------------------
+    // Jobs
+    // -------------------------------------------------------------------------
+
+    pub fn new_job(&mut self, title: impl Into<String>, instance: Option<&str>) -> Job {
+        self.next_job += 1;
+        Job {
+            kind: TaskKind::Job { id: self.next_job, title: title.into() },
+            instances: instance.map(str::to_string).into_iter().collect(),
+            projects: Vec::new(),
+            error_title: self.state.t("notice.job_failed"),
+        }
+    }
+
+    /// Run a job that shows up in the downloads and goes on when its page is closed.
+    pub fn start_job<T: Send + 'static, F>(
+        &mut self,
+        job: Job,
+        work: impl FnOnce(Launcher, ProgressSender) -> F,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = AppResult<T>> + Send + 'static,
+    {
+        // Whoever starts one uses the launcher for more than a game.
+        self.state.only_for_game = false;
+        let Job { kind, instances, projects, error_title } = job;
+        self.state.start_task(kind.clone(), instances, projects);
+        let (progress, updates) = ProgressSender::new();
+        let work = backend::start(cx, work(backend::launcher(cx), progress));
+        cx.spawn({
+            let kind = kind.clone();
+            async move |this, cx| show_progress(this, cx, kind, updates).await
+        })
+        .detach();
+        let task = cx.spawn_in(window, {
+            let kind = kind.clone();
+            async move |this, cx| {
+                let result = work.await;
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    shell.jobs.retain(|job| job.kind != kind);
+                    shell.state.files_revision += 1;
+                    let error = result.as_ref().err().map(|err| shell.state.explain(err));
+                    shell.state.finish_task(&kind, error.clone().map_or(Ok(()), Err));
+                    shell.state.refresh_instances();
+                    match result {
+                        Ok(value) => done(shell, value, window, cx),
+                        Err(_) => shell.state.notify(NoticeKind::Error, error_title, error),
+                    }
+                    cx.notify();
+                });
+            }
         });
-        let new_instance_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Instance name (optional)"));
+        self.jobs.push(RunningJob { kind, _task: task });
+        cx.notify();
+    }
 
-        // Kick off non-blocking startup discovery (Mojang Piston Meta + local JVMs).
-        runtime.fetch_mojang_manifest();
-        runtime.scan_java_installations();
+    pub fn cancel_task(&mut self, kind: &TaskKind, cx: &mut Context<Self>) {
+        if let TaskKind::Launch { id, .. } = kind {
+            self.stop_instance(id, cx);
+            return;
+        }
+        self.jobs.retain(|job| job.kind != *kind);
+        self.state.drop_task(kind);
+        self.state.files_revision += 1;
+        cx.notify();
+    }
 
-        // Background event pump: wakes UI cleanly whenever Tokio emits progress/logs/auth updates.
+    // -------------------------------------------------------------------------
+    // Instances
+    // -------------------------------------------------------------------------
+
+    pub fn play_instance(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.state.only_for_game = false;
+        self.play(LaunchRequest::new(id), cx);
+    }
+
+    /// Start the game and join a world or server right away.
+    pub fn quick_play(&mut self, id: &str, target: QuickPlay, cx: &mut Context<Self>) {
+        self.state.only_for_game = false;
+        self.play(LaunchRequest { quick_play: Some(target), ..LaunchRequest::new(id) }, cx);
+    }
+
+    fn play(&mut self, request: LaunchRequest, cx: &mut Context<Self>) {
+        let id = request.instance_id.clone();
+        let Some(name) = self.state.instance(&id).map(|inst| inst.name.clone()) else {
+            return;
+        };
+        if self.state.is_active(&id) || self.state.is_changing(&id) {
+            return;
+        }
+        if self.state.active_account().is_none() {
+            let title = self.state.t("notice.account_needed");
+            self.state.notify(NoticeKind::Info, title, None);
+            self.open_page(Page::Settings(SettingsSection::Accounts), cx);
+            return;
+        }
+
+        if !self.state.is_online() && !self.state.is_loaded(&id) {
+            let title = self.state.t("offline.first_start");
+            let detail = self.state.t("offline.first_start_body");
+            self.state.notify(NoticeKind::Info, title, Some(detail.to_string()));
+            return;
+        }
+
+        let memory = self.state.game_options(&id).memory;
+        let free = backend::launcher(cx).free_memory_mb();
+        if let Some(free) = free.filter(|free| memory.warn && *free < u64::from(memory.max_mb)) {
+            let gigabytes = |megabytes: u64| format!("{:.1}", megabytes as f64 / 1024.0);
+            let (free, max) = (gigabytes(free), gigabytes(memory.max_mb.into()));
+            let title = self.state.t("notice.low_memory");
+            let detail = self.state.tf("notice.low_memory_body", &[("free", &free), ("max", &max)]);
+            self.state.notify(NoticeKind::Info, title, Some(detail.to_string()));
+        }
+        self.state.runs.insert(id.clone(), InstanceRunState::new(LaunchStage::ResolvingMetadata));
+        let kind = TaskKind::Launch { id: id.clone(), name };
+        self.state.start_task(kind.clone(), vec![id.clone()], Vec::new());
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let launcher = backend::launcher(cx);
+        let game = backend::start(cx, async move {
+            launcher
+                .launch(request, move |event| {
+                    let _ = tx.send(event);
+                })
+                .await
+        });
+        cx.spawn(async move |_, cx| {
+            let mut batch = Vec::new();
+            while events.recv_many(&mut batch, 5000).await > 0 {
+                let batch = std::mem::take(&mut batch);
+                main_window::update_shell(cx, |shell, cx| {
+                    for event in batch {
+                        shell.on_launch_event(&id, &kind, event, cx);
+                    }
+                    cx.notify();
+                });
+                cx.background_executor().timer(UPDATE_PAUSE).await;
+            }
+            if let Err(err) = game.await {
+                main_window::update_shell(cx, |shell, cx| {
+                    shell.on_launch_failed(&id, &kind, &err, cx);
+                });
+            }
+            cx.update(main_window::quit_if_idle);
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show whether there is a connection to the internet.
+    fn watch_connection(&self, cx: &mut Context<Self>) {
+        let net = backend::launcher(cx).net().clone();
         cx.spawn(async move |this, cx| {
+            let first = net.clone();
+            let check =
+                cx.update(|cx| backend::start(cx, async move { first.check_connection().await }));
+            check.await;
+            let mut is_online = true;
             loop {
-                cx.background_executor().timer(Duration::from_millis(40)).await;
-                let still_alive = this
-                    .update(cx, |shell, cx| {
-                        let events = shell.runtime.drain_events();
-                        if !events.is_empty() {
-                            for ev in events {
-                                shell.handle_bg_event(ev);
-                            }
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !still_alive {
-                    break;
+                let net = net.clone();
+                let change = cx.update(|cx| {
+                    backend::start(cx, async move { net.connection_changed(is_online).await })
+                });
+                is_online = change.await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
                 }
             }
         })
         .detach();
-
-        Self {
-            state,
-            runtime,
-            offline_username_input,
-            msa_client_id_input,
-            new_instance_name_input,
-        }
     }
 
-    pub fn select_theme(&mut self, theme_id: &str, cx: &mut Context<Self>) {
-        self.state.config.theme_id = theme_id.to_string();
-        let manifest = self.state.themes.get(theme_id).clone();
-        self.state.palette = apply_theme(&manifest, cx);
-        self.state.save_config();
+    /// Keep texts such as "3 min ago" and "Running for 12 min" right.
+    fn watch_clock(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CLOCK).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn check_connection(&self, cx: &mut Context<Self>) {
+        let net = backend::launcher(cx).net().clone();
+        let check = async move { net.check_connection().await };
+        backend::run(cx, check, |_, _, _| {}).detach();
+    }
+
+    pub fn stop_instance(&mut self, id: &str, cx: &mut Context<Self>) {
+        backend::launcher(cx).stop(id);
         cx.notify();
     }
 
-    pub fn start_instance_launch(&mut self, instance_id: &str, cx: &mut Context<Self>) {
-        let Some(inst) = self.state.instances.iter().find(|i| i.id == instance_id).cloned() else {
+    pub fn duplicate_instance(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inst) = self.state.instance(id) else {
             return;
         };
+        let name = self.state.tf("instance.copy_name", &[("name", &inst.name)]).to_string();
+        let job = self.new_job(name.clone(), Some(id));
+        let id = id.to_string();
+        self.start_job(
+            job,
+            |launcher, _| async move { launcher.duplicate_instance(&id, &name).await },
+            |_, _, _, _| {},
+            window,
+            cx,
+        );
+    }
 
-        if self.state.active_account().is_none() {
-            self.state.status_text = "Add a Microsoft or Offline account before launching".into();
-            self.state.settings_section = SettingsSection::Accounts;
-            self.state.navigate(NavTab::Settings);
+    /// Tell open pages to read the files of instances again.
+    pub fn files_changed(&mut self, cx: &mut Context<Self>) {
+        self.state.files_revision += 1;
+        cx.notify();
+    }
+
+    /// Change Minecraft or the mod loader of an instance.
+    pub fn change_version(
+        &mut self,
+        id: &str,
+        mc_version: &str,
+        loader: LoaderKind,
+        build: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let result = backend::launcher(cx).change_version(id, mc_version, loader, build);
+        self.state.check(result);
+        self.state.refresh_instances();
+        self.files_changed(cx);
+    }
+
+    pub fn delete_files(
+        &mut self,
+        name: String,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delete = move |launcher: Launcher, deletion| {
+            let paths = paths.clone();
+            async move { launcher.delete_files(paths, deletion).await }
+        };
+        self.delete(name, delete, window, cx);
+    }
+
+    /// Delete something with that name. If the recycle bin cannot take it, ask whether it may be
+    /// gone for good.
+    pub fn delete<F>(
+        &mut self,
+        name: String,
+        delete: impl Fn(Launcher, Deletion) -> F + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = AppResult<()>> + Send + 'static,
+    {
+        let work = delete(backend::launcher(cx), Deletion::Recycle);
+        backend::run_in(window, cx, work, |shell, result, window, cx| {
+            match result {
+                Ok(()) => {}
+                Err(AppError::NoRecycleBin) => {
+                    shell.ask_for_final(name, window, cx, move |shell, name, window, cx| {
+                        let job = shell.deletion_job(name, Vec::new());
+                        let work = |launcher, _| delete(launcher, Deletion::Final);
+                        shell.start_job(job, work, |_, (), _, _| {}, window, cx);
+                    });
+                }
+                Err(err) => shell.state.notify_error("notice.delete_failed", &err),
+            }
+            // Some of several may be gone in any case.
+            shell.files_changed(cx);
+        })
+        .detach();
+    }
+
+    fn deletion_job(&mut self, name: String, instances: Vec<String>) -> Job {
+        self.next_job += 1;
+        Job {
+            kind: TaskKind::Deletion { id: self.next_job, name },
+            instances,
+            projects: Vec::new(),
+            error_title: self.state.t("notice.delete_failed"),
+        }
+    }
+
+    fn ask_for_final(
+        &self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        delete: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let title = self.state.tf("delete.final_title", &[("name", &name)]);
+        let texts = ["delete.final_body", "action.delete", "action.cancel"];
+        let [body, ok, cancel] = texts.map(|key| self.state.t(key));
+        let shell = cx.entity();
+        window.defer(cx, move |window, cx| {
+            let on_confirm = move |window: &mut Window, cx: &mut App| {
+                shell.update(cx, |shell, cx| delete(shell, name.clone(), window, cx));
+            };
+            dialogs::confirm(title, body, ok, cancel, on_confirm, window, cx);
+        });
+    }
+
+    pub fn read_store_links(&mut self, cx: &mut Context<Self>) {
+        let read = |_| StoreLinks::ALL.into_iter().filter(|links| links.open_here()).collect();
+        backend::run_blocking(cx, read, |shell, links, _| shell.state.store_links = links).detach();
+    }
+
+    /// Show the result of a change to stores or plugins.
+    pub fn stores_changed(&mut self, result: AppResult<()>, cx: &mut Context<Self>) {
+        self.state.check(result);
+        self.state.refresh_stores();
+        cx.notify();
+    }
+
+    /// Create a shortcut with a name that starts an instance, or leads right into a world or onto
+    /// a server of it.
+    pub fn create_shortcut(
+        &mut self,
+        id: &str,
+        goal: Option<QuickPlay>,
+        name: String,
+        place: ShortcutPlace,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inst) = self.state.instance(id) else {
+            return;
+        };
+        let picture = instance_picture(inst, cx);
+        let place_name = match place {
+            ShortcutPlace::Folder(_) => None,
+            _ => Some(self.state.t(place_label(&place))),
+        };
+        let (launcher, id) = (backend::launcher(cx), id.to_string());
+        backend::run(
+            cx,
+            async move { launcher.create_shortcut(&id, goal, &name, picture, place).await },
+            |shell, result, _| match result {
+                Ok(file) => {
+                    let title = shell.state.t("shortcut.created");
+                    let place = place_name.map_or(file.display().to_string(), String::from);
+                    shell.state.notify(NoticeKind::Success, title, Some(place));
+                }
+                Err(err) => shell.state.notify_error("shortcut.failed", &err),
+            },
+        )
+        .detach();
+    }
+
+    /// "Sodium", or "Sodium and 3 more" for several instances.
+    pub fn names_of(&self, ids: &[String]) -> SharedString {
+        let names = ids.iter().filter_map(|id| self.state.instance(id));
+        self.state.first_and_more(names.map(|inst| inst.name.as_str()))
+    }
+
+    /// Take instances out of the library. `files` tells how to delete their folders, if at all.
+    pub fn delete_instances(
+        &mut self,
+        ids: Vec<String>,
+        files: Option<Deletion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self.deletion_job(self.names_of(&ids).into(), ids.clone());
+        self.start_job(
+            job,
+            |launcher, _| async move {
+                // Those the recycle bin cannot take, and what else went wrong with one of them.
+                let (mut left, mut failed) = (Vec::new(), None);
+                for id in ids {
+                    match launcher.delete_instance(&id, files).await {
+                        Ok(()) => {}
+                        Err(AppError::NoRecycleBin) => left.push(id),
+                        Err(err) => failed = Some(err),
+                    }
+                }
+                failed.map_or(Ok(left), Err)
+            },
+            |shell, left, window, cx| {
+                if !left.is_empty() {
+                    let names = shell.names_of(&left).into();
+                    shell.ask_for_final(names, window, cx, move |shell, _, window, cx| {
+                        shell.delete_instances(left.clone(), Some(Deletion::Final), window, cx);
+                    });
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// A click opens an instance of the library. With Ctrl or Shift, or while others are marked,
+    /// it marks the instance.
+    pub fn click_instance(&mut self, id: &str, click: &ClickEvent, cx: &mut Context<Self>) {
+        let held = click.modifiers();
+        if self.state.marked.is_empty() && !held.shift && !held.secondary(cx) {
+            self.open_instance(id, InstanceTab::Overview, cx);
+        } else {
+            self.state.mark_instance(id, held.shift);
             cx.notify();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Updates of the launcher
+    // -------------------------------------------------------------------------
+
+    pub fn look_for_update(&mut self, cx: &mut Context<Self>) {
+        let launcher = backend::launcher(cx);
+        if !launcher.knows_releases() || self.state.update_check == UpdateCheck::Running {
             return;
         }
+        self.state.update_check = UpdateCheck::Running;
+        backend::run(cx, async move { launcher.look_for_update().await }, |shell, result, _| {
+            shell.state.update_check = match result {
+                Ok(new) => {
+                    shell.state.update = new;
+                    UpdateCheck::Done
+                }
+                Err(err) => UpdateCheck::Failed(shell.state.explain(&err)),
+            };
+        })
+        .detach();
+        cx.notify();
+    }
 
-        let mut run = InstanceRunState::new(LaunchStage::ResolvingMetadata);
-        run.push_log(
-            LogStream::Launcher,
-            format!("Preparing {} (Minecraft {} · {})...", inst.name, inst.mc_version, inst.loader),
+    /// Whether games or jobs would be interrupted if the launcher ended now.
+    pub fn is_busy(&self, cx: &App) -> bool {
+        !self.jobs.is_empty() || backend::launcher(cx).has_games()
+    }
+
+    pub fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(new) = self.state.update.clone().filter(|_| self.state.restart.is_none()) else {
+            return;
+        };
+        let version = new.release.version.to_string();
+        let mut job = self.new_job(self.state.tf("update.job", &[("version", &version)]), None);
+        job.error_title = self.state.t("update.failed");
+        self.start_job(
+            job,
+            |launcher, progress| async move {
+                launcher.install_update(&new.release, progress.callback()).await
+            },
+            |shell, restart, _, cx| {
+                shell.state.restart = Some(restart);
+                shell.restart(cx);
+            },
+            window,
+            cx,
         );
-        self.state.instance_runs.insert(inst.id.clone(), run);
-        self.state.status_text = format!("Preparing {}...", inst.name);
-        self.runtime.launch_instance(inst, self.state.config.clone());
-        cx.notify();
     }
 
-    pub fn add_offline_account_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.offline_username_input.read(cx).value().to_string();
-        match self.runtime.account_manager().add_offline_account(&raw) {
-            Ok(acc) => {
-                self.state.auth_error = None;
-                self.state.refresh_accounts(self.runtime.account_manager());
-                self.state.status_text = format!("Added offline account {}", acc.username);
-                self.offline_username_input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                });
-            }
-            Err(err) => {
-                self.state.auth_error = Some(err.to_string());
-            }
+    /// Start the new version, unless something would be interrupted.
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy(cx) {
+            let [title, body] = ["update.ready", "update.ready_body"].map(|key| self.state.t(key));
+            self.state.notify(NoticeKind::Info, title, Some(body.to_string()));
+            cx.notify();
+        } else if let Some(restart) = self.state.restart.take() {
+            main_window::restart(restart, cx);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Versions, Java, accounts and settings
+    // -------------------------------------------------------------------------
+
+    pub fn load_minecraft_versions(&mut self, cx: &mut Context<Self>) {
+        self.state.manifest_loading = true;
+        let launcher = backend::launcher(cx);
+        backend::run(cx, async move { launcher.minecraft_versions().await }, |shell, result, _| {
+            shell.state.manifest_loading = false;
+            match result {
+                Ok(manifest) => shell.state.mojang_manifest = Some(manifest),
+                Err(err) => tracing::warn!(%err, "could not load the version list"),
+            }
+        })
+        .detach();
+    }
+
+    pub fn scan_java(&mut self, cx: &mut Context<Self>) {
+        let launcher = backend::launcher(cx);
+        backend::run(cx, async move { launcher.java_installations().await }, |shell, result, _| {
+            shell.state.java_installations = result.unwrap_or_default();
+        })
+        .detach();
+    }
+
+    pub fn install_java(&mut self, major: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.is_installing_java(major) {
+            return;
+        }
+        let n = major.to_string();
+        let job = Job {
+            kind: TaskKind::Java { major },
+            instances: Vec::new(),
+            projects: Vec::new(),
+            error_title: self.state.tf("notice.java_failed", &[("n", &n)]),
+        };
+        self.start_job(
+            job,
+            move |launcher, progress| async move {
+                launcher.install_java(major, progress.callback()).await
+            },
+            move |shell, _, _, cx| {
+                let title = shell.state.tf("notice.java_installed", &[("n", &n)]);
+                shell.state.notify(NoticeKind::Success, title, None);
+                shell.scan_java(cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn accounts_changed(&mut self, cx: &mut Context<Self>) {
+        self.state.refresh_accounts();
         cx.notify();
     }
 
-    pub fn save_custom_msa_client_id_from_input(&mut self, cx: &mut Context<Self>) {
-        let raw = self.msa_client_id_input.read(cx).value().to_string();
-        self.state.set_custom_msa_client_id(&raw);
-        cx.notify();
+    pub fn add_offline_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.offline_name_input.read(cx).value().to_string();
+        match backend::launcher(cx).accounts().add_offline_account(&name) {
+            Ok(_) => {
+                self.state.auth_error = None;
+                self.offline_name_input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            Err(err) => self.state.auth_error = Some(err.to_string()),
+        }
+        self.accounts_changed(cx);
     }
 
     pub fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
-        self.save_custom_msa_client_id_from_input(cx);
         self.state.auth_in_progress = true;
         self.state.auth_error = None;
         self.state.device_code_prompt = None;
-        self.runtime
-            .start_microsoft_device_code_login(self.state.config.custom_msa_client_id.clone());
-        cx.notify();
-    }
-
-    pub fn create_instance_from_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.new_instance_name_input.read(cx).value().to_string();
-        let version = self.state.create_selected_version.clone();
-        let group = self.state.create_selected_group.clone();
-        self.state.create_vanilla_instance(&name, &version, &group);
-        self.new_instance_name_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+        let launcher = backend::launcher(cx);
+        let (tx, code) = tokio::sync::oneshot::channel();
+        let login = backend::start(cx, async move {
+            launcher
+                .sign_in(move |prompt| {
+                    let _ = tx.send(prompt);
+                })
+                .await
         });
+        self.login = Some(cx.spawn(async move |this, cx| {
+            if let Ok(prompt) = code.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.device_code_prompt = Some(prompt);
+                    cx.notify();
+                });
+            }
+            let result = login.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.cancel_microsoft_login(cx);
+                match result {
+                    Ok(account) => {
+                        shell.accounts_changed(cx);
+                        let name = [("name", account.username.as_str())];
+                        let title = shell.state.tf("notice.signed_in", &name);
+                        shell.state.notify(NoticeKind::Success, title, None);
+                    }
+                    Err(err) => shell.state.auth_error = Some(shell.state.explain(&err)),
+                }
+            });
+        }));
         cx.notify();
     }
 
-    fn handle_bg_event(&mut self, event: BgEvent) {
-        match event {
-            BgEvent::ManifestLoaded(Ok(manifest)) => {
-                self.state.create_selected_version = manifest.latest.release.clone();
-                self.state.mojang_manifest = Some(manifest);
-                self.state.manifest_loading = false;
-                self.state.manifest_error = None;
-            }
-            BgEvent::ManifestLoaded(Err(err)) => {
-                self.state.manifest_loading = false;
-                self.state.manifest_error = Some(err);
-            }
-            BgEvent::JavaScanned(installs) => {
-                self.state.java_installations = installs;
-            }
-            BgEvent::JavaProvisionProgress { major, progress } => {
-                self.state.active_download = Some(ActiveDownloadState {
-                    title: format!("Installing Java {major} runtime"),
-                    completed_files: progress.completed_files,
-                    total_files: progress.total_files,
-                    downloaded_bytes: progress.downloaded_bytes,
-                    total_bytes: progress.total_bytes,
-                    current_label: progress.current_label,
-                });
-            }
-            BgEvent::JavaProvisioned { major, result } => {
-                self.state.installing_java_major = None;
-                self.state.active_download = None;
-                match result {
-                    Ok(inst) => {
-                        self.state
-                            .push_recent_download(format!("Java {} ({})", inst.major, inst.vendor));
-                        self.state.status_text = format!("Installed Java {}", inst.version_string);
-                    }
-                    Err(err) => {
-                        self.state.status_text = format!("Java {major} install failed: {err}");
-                    }
-                }
-            }
-            BgEvent::DeviceCodeStarted(Ok(prompt)) => {
-                self.state.auth_error = None;
-                self.state.device_code_prompt = Some(prompt);
-            }
-            BgEvent::DeviceCodeStarted(Err(err)) => {
-                self.state.auth_in_progress = false;
-                self.state.device_code_prompt = None;
-                self.state.auth_error = Some(err);
-            }
-            BgEvent::MsaLoginCompleted(Ok(account)) => {
-                self.state.auth_in_progress = false;
-                self.state.device_code_prompt = None;
-                self.state.auth_error = None;
-                self.state.refresh_accounts(self.runtime.account_manager());
-                self.state.status_text = format!("Signed in as {}", account.username);
-            }
-            BgEvent::MsaLoginCompleted(Err(err)) => {
-                self.state.auth_in_progress = false;
-                self.state.device_code_prompt = None;
-                self.state.auth_error = Some(err);
-            }
-            BgEvent::InstanceStage { instance_id, stage } => {
-                let run = self
-                    .state
-                    .instance_runs
-                    .entry(instance_id.clone())
-                    .or_insert_with(|| InstanceRunState::new(stage));
-                run.stage = stage;
-                run.push_log(LogStream::Launcher, format!("Stage: {}", stage.label()));
-                self.state.status_text = stage.label().to_string();
-                if matches!(stage, LaunchStage::Running | LaunchStage::Exited) {
-                    self.state.active_download = None;
-                }
-            }
-            BgEvent::InstanceDownloadProgress { instance_id, progress } => {
-                let name = self
-                    .state
-                    .instances
-                    .iter()
-                    .find(|i| i.id == instance_id)
-                    .map(|i| i.name.clone())
-                    .unwrap_or_else(|| "Minecraft".to_string());
-                self.state.status_text =
-                    format!("{name}: {}/{} files", progress.completed_files, progress.total_files);
-                self.state.active_download = Some(ActiveDownloadState {
-                    title: format!("Preparing {name}"),
-                    completed_files: progress.completed_files,
-                    total_files: progress.total_files,
-                    downloaded_bytes: progress.downloaded_bytes,
-                    total_bytes: progress.total_bytes,
-                    current_label: progress.current_label,
-                });
-            }
-            BgEvent::InstanceStarted { instance_id, pid, command_preview } => {
-                self.state.active_download = None;
-                if let Some(name) = self
-                    .state
-                    .instances
-                    .iter()
-                    .find(|i| i.id == instance_id)
-                    .map(|i| i.name.clone())
-                {
-                    self.state.push_recent_download(format!("Prepared {name}"));
-                    self.state.status_text = format!("Running {name}");
-                }
-                let run = self
-                    .state
-                    .instance_runs
-                    .entry(instance_id)
-                    .or_insert_with(|| InstanceRunState::new(LaunchStage::Running));
-                run.stage = LaunchStage::Running;
-                run.pid = pid;
-                run.push_log(LogStream::Launcher, format!("Process started (PID: {:?})", pid));
-                run.push_log(LogStream::Launcher, command_preview);
-            }
-            BgEvent::InstanceLogLine { instance_id, stream, line } => {
-                let run = self
-                    .state
-                    .instance_runs
-                    .entry(instance_id)
-                    .or_insert_with(|| InstanceRunState::new(LaunchStage::Running));
-                run.push_log(stream, line);
-            }
-            BgEvent::InstanceExited {
-                instance_id,
-                exit_code,
-                started_at,
-                ended_at,
-                duration_secs,
-                crash_hint,
-            } => {
-                self.state.active_download = None;
-                let _ = self.state.db.record_play_session(
-                    &instance_id,
-                    started_at,
-                    ended_at,
-                    exit_code,
-                );
-                self.state.refresh_instances();
+    pub fn cancel_microsoft_login(&mut self, cx: &mut Context<Self>) {
+        self.state.auth_in_progress = false;
+        self.state.device_code_prompt = None;
+        // Not dropped right away, because this may be running inside of that task.
+        if let Some(login) = self.login.take() {
+            cx.defer(move |_| drop(login));
+        }
+        cx.notify();
+    }
 
-                let run = self
-                    .state
-                    .instance_runs
-                    .entry(instance_id.clone())
-                    .or_insert_with(|| InstanceRunState::new(LaunchStage::Exited));
-                run.stage = LaunchStage::Exited;
-                run.exit_code = exit_code;
-                run.crash_hint = crash_hint.clone();
-                run.push_log(
-                    LogStream::Launcher,
-                    format!("Minecraft exited with code {:?} after {}s.", exit_code, duration_secs),
-                );
-                if let Some(hint) = &crash_hint {
-                    self.state.viewing_logs_instance_id = Some(instance_id);
-                    self.state.status_text = hint.title.clone();
-                } else {
-                    self.state.status_text = format!("Exited ({:?})", exit_code);
+    pub fn use_account(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = backend::launcher(cx).accounts().set_active_account(id) {
+            self.state.auth_error = Some(err.to_string());
+        }
+        self.accounts_changed(cx);
+    }
+
+    pub fn remove_account(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = backend::launcher(cx).accounts().remove_account(id) {
+            self.state.auth_error = Some(err.to_string());
+        }
+        self.accounts_changed(cx);
+    }
+
+    /// Re-apply theme and interface size after either changed.
+    pub fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let manifest = self.state.themes.get(&self.state.config.theme_id).clone();
+        self.state.palette = apply_theme(&manifest, self.state.config.density, cx);
+        self.state.save_config();
+        window.refresh();
+        cx.notify();
+    }
+
+    /// Text inside inputs does not re-render with the page, so update it on a language change.
+    pub fn set_locale(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.config.locale = code.to_string();
+        self.state.save_config();
+        for (input, key) in [
+            (&self.search_input, "library.search"),
+            (&self.offline_name_input, "accounts.offline_placeholder"),
+        ] {
+            let text = self.state.t(key);
+            input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        }
+        let (shell, automatic) = (cx.entity(), self.state.t("settings.window_auto"));
+        self.game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
+        self.pages.update(cx, |pages, _| pages.forget());
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Running games
+    // -------------------------------------------------------------------------
+
+    fn log(&mut self, id: &str, stream: LogStream, line: impl Into<SharedString>) {
+        if let Some(run) = self.state.runs.get_mut(id) {
+            run.logs.push(stream, line);
+        }
+    }
+
+    fn set_stage(&mut self, id: &str, stage: LaunchStage) {
+        if let Some(run) = self.state.runs.get_mut(id) {
+            run.stage = stage;
+        }
+    }
+
+    fn on_launch_event(
+        &mut self,
+        id: &str,
+        task: &TaskKind,
+        event: LaunchEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            LaunchEvent::StageChanged(stage) => {
+                self.log(id, LogStream::Launcher, stage.label());
+                self.set_stage(id, stage);
+            }
+            LaunchEvent::DownloadProgress(progress) => self.state.update_task(task, progress),
+            LaunchEvent::Started { pid, command_preview } => {
+                self.state.finish_task(task, Ok(()));
+                self.set_stage(id, LaunchStage::Running);
+                if let Some(run) = self.state.runs.get_mut(id) {
+                    run.started_at = Some(unix_now());
+                }
+                if let Some(pid) = pid {
+                    self.log(id, LogStream::Launcher, format!("Process {pid}"));
+                }
+                self.log(id, LogStream::Launcher, command_preview);
+                self.draw_missing_pictures(cx);
+                if self.state.game_options(id).log.open_on_start {
+                    self.open_instance(id, InstanceTab::Log, cx);
                 }
             }
-            BgEvent::InstanceLaunchFailed { instance_id, error } => {
-                self.state.active_download = None;
-                let run = self
-                    .state
-                    .instance_runs
-                    .entry(instance_id.clone())
-                    .or_insert_with(|| InstanceRunState::new(LaunchStage::Exited));
+            LaunchEvent::WindowOpened => {
+                let hides =
+                    self.state.game_options(id).window.hide_launcher || self.state.only_for_game;
+                // Jobs report to the window.
+                if hides && self.jobs.is_empty() {
+                    cx.defer(main_window::hide);
+                }
+            }
+            LaunchEvent::LogLine { stream, line } => self.log(id, stream, line),
+            LaunchEvent::Exited { exit_code, duration_secs, killed, crash_hint, .. } => {
+                let closed = match exit_code {
+                    Some(code) => format!("Closed after {duration_secs} s with exit code {code}"),
+                    None => format!("Closed after {duration_secs} s"),
+                };
+                self.log(id, LogStream::Launcher, closed);
+                self.state.refresh_instances();
+                self.state.files_revision += 1;
+                let Some(run) = self.state.runs.get_mut(id) else {
+                    return;
+                };
                 run.stage = LaunchStage::Exited;
-                run.error = Some(error.clone());
-                run.push_log(LogStream::Stderr, format!("Launch failed: {error}"));
-                self.state.viewing_logs_instance_id = Some(instance_id);
-                self.state.status_text = format!("Launch failed: {error}");
+                run.exit_code = exit_code.filter(|_| !killed);
+                run.crash_hint = crash_hint.filter(|_| !killed);
+                let options = self.state.game_options(id);
+                if self.state.runs.get(id).is_some_and(InstanceRunState::crashed) {
+                    self.report_failure("notice.crashed", id, None, options.log.open_on_crash, cx);
+                    return;
+                }
+                let log = Page::Instance(id.to_string(), InstanceTab::Log);
+                if options.log.close_on_quit && *self.state.page() == log {
+                    self.open_instance(id, InstanceTab::Overview, cx);
+                }
+                if options.window.quit_launcher && self.jobs.is_empty() {
+                    cx.defer(main_window::quit_after_game);
+                } else if options.window.hide_launcher && !self.state.only_for_game {
+                    cx.defer(main_window::show);
+                }
             }
         }
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.state.palette;
-        let can_back = !self.state.nav_back.is_empty();
-        let can_fwd = !self.state.nav_forward.is_empty();
-
-        let active_acc = self.state.active_account();
-        let account_label = match active_acc {
-            Some(acc) => match acc.kind {
-                AccountKind::Microsoft => SharedString::from(acc.username.clone()),
-                AccountKind::Offline => SharedString::from(format!("{} (Offline)", acc.username)),
-                AccountKind::AuthlibInjector { .. } => SharedString::from(acc.username.clone()),
-            },
-            None => SharedString::from(self.state.t("account.sign_in").to_string()),
-        };
-        let signed_in = active_acc.is_some();
-
-        TitleBar::new().child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .pr(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .size(px(15.0))
-                                .rounded(px(4.0))
-                                .bg(p.accent_aqua)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(div().size(px(5.0)).rounded(px(1.5)).bg(p.bg_void)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_primary)
-                                .child("XCVoxel"),
-                        )
-                        .when(can_back || can_fwd, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .pl(px(4.0))
-                                    .child(
-                                        div()
-                                            .id("nav-back")
-                                            .size(px(22.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(if can_back {
-                                                p.text_secondary
-                                            } else {
-                                                p.border_strong
-                                            })
-                                            .when(can_back, |b| {
-                                                b.cursor_pointer()
-                                                    .hover(move |s| {
-                                                        s.bg(p.bg_surface)
-                                                            .text_color(p.text_primary)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.state.go_back();
-                                                        cx.notify();
-                                                    }))
-                                            })
-                                            .child(Icon::new(IconName::ArrowLeft).size(px(13.0))),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("nav-forward")
-                                            .size(px(22.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(if can_fwd {
-                                                p.text_secondary
-                                            } else {
-                                                p.border_strong
-                                            })
-                                            .when(can_fwd, |b| {
-                                                b.cursor_pointer()
-                                                    .hover(move |s| {
-                                                        s.bg(p.bg_surface)
-                                                            .text_color(p.text_primary)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.state.go_forward();
-                                                        cx.notify();
-                                                    }))
-                                            })
-                                            .child(Icon::new(IconName::ArrowRight).size(px(13.0))),
-                                    ),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id("titlebar-account")
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(12.0))
-                        .text_color(if signed_in { p.text_primary } else { p.text_secondary })
-                        .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.settings_section = SettingsSection::Accounts;
-                            this.state.navigate(NavTab::Settings);
-                            cx.notify();
-                        }))
-                        .when(signed_in, |el| {
-                            el.child(div().size(px(6.0)).rounded_full().bg(p.status_play))
-                        })
-                        .child(Icon::new(IconName::User).size(px(14.0)))
-                        .child(account_label),
-                ),
-        )
-    }
-
-    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.state.palette;
-        let has_active_dl = self.state.active_download.is_some();
-
-        let top_items = [
-            (NavTab::Play, IconName::House, "play"),
-            (NavTab::Discover, IconName::Compass, "discover"),
-            (NavTab::Skins, IconName::User, "skins"),
-            (NavTab::Stores, IconName::Layers, "stores"),
-            (NavTab::Downloads, IconName::Download, "downloads"),
-        ];
-
-        div()
-            .w(px(52.0))
-            .h_full()
-            .bg(p.bg_void)
-            .border_r_1()
-            .border_color(p.border_subtle)
-            .py(px(10.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.0))
-                    .w_full()
-                    .children(top_items.into_iter().map(|(tab, icon, key)| {
-                        let show_dot = tab == NavTab::Downloads && has_active_dl;
-                        self.render_rail_button(tab, icon, key, show_dot, cx)
-                    }))
-                    .child(div().w(px(20.0)).h(px(1.0)).my(px(6.0)).bg(p.border_subtle))
-                    .child(
-                        div()
-                            .id("rail-quick-new")
-                            .size(px(34.0))
-                            .rounded(px(6.0))
-                            .hover(move |s| s.bg(p.bg_surface).text_color(p.accent_aqua))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.viewing_logs_instance_id = None;
-                                this.state.sidebar_mode = SidebarMode::CreateInstance;
-                                this.state.navigate(NavTab::Play);
-                                cx.notify();
-                            }))
-                            .child(Icon::new(IconName::Plus).size(px(17.0))),
-                    ),
-            )
-            .child(self.render_rail_button(
-                NavTab::Settings,
-                IconName::Settings,
-                "settings",
-                false,
-                cx,
-            ))
-    }
-
-    fn render_rail_button(
-        &self,
-        tab: NavTab,
-        icon: IconName,
-        key: &str,
-        show_badge_dot: bool,
+    fn on_launch_failed(
+        &mut self,
+        id: &str,
+        task: &TaskKind,
+        err: &AppError,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let p = self.state.palette;
-        let active = self.state.active_tab == tab;
-        let id = SharedString::from(format!("rail-{key}"));
-
-        div()
-            .id(id)
-            .relative()
-            .w_full()
-            .h(px(36.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.state.navigate(tab);
-                cx.notify();
-            }))
-            .when(active, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .w(px(2.0))
-                        .h(px(16.0))
-                        .rounded_r(px(2.0))
-                        .bg(p.accent_aqua),
-                )
-            })
-            .child(
-                div()
-                    .relative()
-                    .size(px(34.0))
-                    .rounded(px(6.0))
-                    .bg(if active { p.bg_elevated } else { gpui_kit::transparent_black() })
-                    .hover(move |s| {
-                        s.bg(if active { p.bg_elevated } else { p.bg_surface })
-                            .text_color(p.text_primary)
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(if active { p.accent_aqua } else { p.text_muted })
-                    .child(Icon::new(icon).size(px(17.0)))
-                    .when(show_badge_dot, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(5.0))
-                                .right(px(5.0))
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(p.accent_aqua),
-                        )
-                    }),
-            )
+    ) {
+        self.set_stage(id, LaunchStage::Exited);
+        self.state.files_revision += 1;
+        if matches!(err, AppError::Cancelled) {
+            self.state.drop_task(task);
+            self.log(id, LogStream::Launcher, "Cancelled");
+        } else {
+            let text = self.state.explain(err);
+            self.state.finish_task(task, Err(text.clone()));
+            self.log(id, LogStream::Stderr, text.clone());
+            if let Some(run) = self.state.runs.get_mut(id) {
+                run.error = Some(text.clone());
+            }
+            self.report_failure("notice.launch_failed", id, Some(text), true, cx);
+        }
+        cx.notify();
     }
 
-    /// Quiet single-line Prism-style status footer.
-    fn render_status_bar(&self) -> impl IntoElement {
-        let p = self.state.palette;
+    /// Show the log of an instance that failed, next to a message.
+    fn report_failure(
+        &mut self,
+        key: &str,
+        id: &str,
+        detail: Option<String>,
+        open_log: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.state.instance(id).map(|inst| inst.name.clone()).unwrap_or_default();
+        let title = self.state.tf(key, &[("name", &name)]);
+        self.state.notify(NoticeKind::Error, title, detail);
+        if open_log {
+            self.open_instance(id, InstanceTab::Log, cx);
+        }
+        cx.defer(main_window::show);
+    }
 
-        let left_text = if let Some(dl) = &self.state.active_download {
-            format!("{} · {}/{} files", dl.title, dl.completed_files, dl.total_files)
-        } else if let Some(inst) = self.state.selected_instance() {
-            format!(
-                "Minecraft {} · {}, total played for {}",
-                inst.mc_version,
-                inst.loader.display_name(),
-                format_duration(inst.playtime_secs)
-            )
-        } else if self.state.status_text != "Ready" {
-            self.state.status_text.clone()
+    fn show_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for Notice { kind, title, detail } in std::mem::take(&mut self.state.notices) {
+            window.defer(cx, move |window, cx| {
+                let (title, message) = match detail {
+                    Some(detail) => (Some(title), detail),
+                    None => (None, title),
+                };
+                let note = match kind {
+                    NoticeKind::Success => Notification::success(message),
+                    NoticeKind::Info => Notification::info(message),
+                    NoticeKind::Error => Notification::error(message),
+                };
+                let note = match title {
+                    Some(title) => note.title(title),
+                    None => note,
+                };
+                window.push_notification(note, cx);
+            });
+        }
+    }
+
+    /// Take the focus when what had it is gone, for example with the page it was on. Without a
+    /// focus, no key would reach the window any more.
+    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            // Dialogs that fade out give it back themselves.
+            cx.background_executor().timer(DIALOG_FADES).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !window.focused(cx).is_some_and(|focused| focused.is_rendered(window)) {
+                    this.focus.focus(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Keys that nothing else has a use for: arrows lead into the list of the open page, and
+    /// others are for the marked instances of the library.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let is_library = *self.state.page() == Page::Library;
+        match stroke.key.as_str() {
+            "up" | "down" if !stroke.modifiers.modified() => {
+                self.state.focus_request = Some(FocusTarget::List);
+            }
+            "a" if is_library && stroke.modifiers.secondary(cx) => self.state.mark_all_instances(),
+            "escape" => self.state.marked.clear(),
+            "delete" if !self.state.marked.is_empty() => {
+                let (shell, marked) = (cx.entity(), self.state.marked.clone());
+                window.defer(cx, move |window, cx| {
+                    dialogs::confirm_delete_instances(&shell, marked, window, cx);
+                });
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use InstanceTab::{Content, Log, Screenshots};
+        let has_search = matches!(
+            self.state.page(),
+            Page::Discover(_) | Page::Instance(_, Content(_) | Log | Screenshots)
+        );
+        if has_search {
+            self.state.focus_request = Some(FocusTarget::Search);
+            cx.notify();
         } else {
-            "No instance selected".to_string()
-        };
-
-        let total_secs: i64 = self.state.instances.iter().map(|i| i.playtime_secs).sum();
-        let right_text = if total_secs > 0 {
-            format!("Total playtime: {}", format_duration(total_secs))
-        } else {
-            format!("{} instances", self.state.instances.len())
-        };
-
-        div()
-            .w_full()
-            .h(px(24.0))
-            .px(px(12.0))
-            .bg(p.bg_void)
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(11.0))
-            .text_color(p.text_muted)
-            .child(left_text)
-            .child(right_text)
+            self.open_page(Page::Library, cx);
+            self.search_input.update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 }
 
-fn format_duration(secs: i64) -> String {
-    let mins = (secs.max(0)) / 60;
-    let days = mins / (60 * 24);
-    let hours = (mins % (60 * 24)) / 60;
-    let rem_mins = mins % 60;
-    if days > 0 {
-        format!("{days}d {hours}h {rem_mins}m")
-    } else if hours > 0 {
-        format!("{hours}h {rem_mins}m")
-    } else {
-        format!("{rem_mins}m")
+/// Pass the progress of a job on to the state until the job is over.
+async fn show_progress(
+    shell: WeakEntity<XcVoxelShell>,
+    cx: &mut AsyncApp,
+    kind: TaskKind,
+    mut updates: watch::Receiver<DownloadProgress>,
+) {
+    while updates.changed().await.is_ok() {
+        let progress = updates.borrow_and_update().clone();
+        let updated = shell.update(cx, |shell, cx| {
+            shell.state.update_task(&kind, progress);
+            cx.notify();
+        });
+        if updated.is_err() {
+            break;
+        }
+        cx.background_executor().timer(UPDATE_PAUSE).await;
     }
+}
+
+/// Tooltips that are about to show up would cover what a click opens. The library only gives them
+/// up when something scrolls.
+fn give_up_tooltips(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    let scroll = ScrollEvent { position: event.position, ..ScrollEvent::default() };
+    window.defer(cx, |window, cx| {
+        window.dispatch_event(PlatformInput::Scroll(scroll), cx);
+    });
 }
 
 impl Render for XcVoxelShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_notices(window, cx);
         let p = self.state.palette;
 
-        let active_page = match self.state.active_tab {
-            NavTab::Play => views::play::render_play(self, cx).into_any_element(),
-            NavTab::Discover => views::discover::render_discover(self, cx).into_any_element(),
-            NavTab::Skins => views::placeholder::render_placeholder(
-                self,
-                IconName::User,
-                self.state.t("nav.skins"),
-                "No skins saved yet",
-                "Sign in with a Minecraft account to manage skins, arm models, and capes",
-            )
-            .into_any_element(),
-            NavTab::Stores => views::stores::render_stores(self, cx).into_any_element(),
-            NavTab::Downloads => views::downloads::render_downloads(self, cx).into_any_element(),
-            NavTab::Settings => views::settings::render_settings(self, cx).into_any_element(),
+        let page = match self.state.page() {
+            Page::Library => views::library::render(self, window, cx),
+            Page::Downloads => views::downloads::render(self, cx),
+            Page::Settings(section) => views::settings::render(self, *section, cx),
+            Page::Discover(_)
+            | Page::Project(..)
+            | Page::Instance(..)
+            | Page::Skins
+            | Page::Playtime => self.pages.clone().into_any_element(),
         };
+        let [back, forward] =
+            [NavigationDirection::Back, NavigationDirection::Forward].map(MouseButton::Navigate);
 
-        div()
-            .flex()
-            .flex_col()
+        v_flex()
+            .id("shell")
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.focus_search(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &NewInstance, window, cx| {
+                let shell = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    dialogs::new_instance::open(&shell, None, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|_, _: &OpenPalette, window, cx| {
+                let shell = cx.entity();
+                window.defer(cx, move |window, cx| dialogs::palette::open(&shell, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.open_page(Page::Settings(SettingsSection::Appearance), cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenLibrary, _, cx| {
+                this.open_page(Page::Library, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDiscover, _, cx| {
+                this.open_discover(ContentType::Modpack, None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSkins, _, cx| this.open_page(Page::Skins, cx)))
+            .on_action(cx.listener(|this, _: &OpenDownloads, _, cx| {
+                this.open_page(Page::Downloads, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go(false, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go(true, cx)))
+            .on_key_down(cx.listener(Self::on_key))
+            .capture_any_mouse_down(cx.listener(|this, event, window, cx| {
+                give_up_tooltips(event, window, cx);
+                // A click somewhere else means that no new keys are wanted after all.
+                if this.recording.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(back, cx.listener(|this, _, _, cx| this.go(false, cx)))
+            .on_mouse_down(forward, cx.listener(|this, _, _, cx| this.go(true, cx)))
             .size_full()
-            .bg(p.bg_base)
+            .bg(p.bg_void)
             .text_color(p.text_primary)
-            .child(self.render_title_bar(cx))
+            .text_sm()
+            .child(self.middle_scroll.clone())
+            .child(chrome::title_bar(self, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_rail(cx))
-                    .child(div().flex().flex_1().min_w_0().min_h_0().child(active_page)),
+                div().flex().flex_1().min_h_0().child(chrome::rail(self, cx)).child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .bg(p.bg_base)
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(p.border_subtle)
+                        .rounded_tl(p.radius_lg)
+                        .overflow_hidden()
+                        .child(page),
+                ),
             )
-            .child(self.render_status_bar())
     }
 }

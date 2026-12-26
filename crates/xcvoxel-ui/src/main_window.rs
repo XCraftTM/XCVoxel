@@ -1,0 +1,212 @@
+//! The launcher's window. It can be closed while a game runs and comes back when it is needed.
+
+use gpui_kit::component::{TitleBar, WindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, AsyncApp, BorrowAppContext as _, Bounds, Context,
+    Entity, Global, Window, WindowBounds, WindowOptions, px, size,
+};
+use tracing::error;
+use xcvoxel_app::single::Incoming;
+use xcvoxel_app::{Restart, StartRequest, project_of_page};
+
+use crate::backend;
+use crate::shell::XcVoxelShell;
+use crate::state::LauncherState;
+
+struct MainWindow {
+    /// Stays after the window was closed, because running games report to it.
+    shell: Option<Entity<XcVoxelShell>>,
+    window: Option<AnyWindowHandle>,
+    opening: bool,
+    /// Requests that arrived while the window opens.
+    waiting: Vec<StartRequest>,
+    /// New version of the launcher that takes over when this one ends.
+    successor: Option<Restart>,
+    is_ending: bool,
+}
+
+impl Global for MainWindow {}
+
+/// Open the window for the first time.
+pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
+    state.only_for_game = request.launch.is_some();
+    cx.set_global(MainWindow {
+        shell: None,
+        window: None,
+        opening: false,
+        waiting: vec![request],
+        successor: None,
+        is_ending: false,
+    });
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.global_mut::<MainWindow>().window = None;
+            // Programs on macOS stay in the dock without a window.
+            if cfg!(not(target_os = "macos")) {
+                quit_if_idle(cx);
+            }
+        }
+    })
+    .detach();
+    open(Some(state), cx);
+}
+
+/// `state` is `None` to go on with the state of the window that was closed.
+fn open(state: Option<LauncherState>, cx: &mut App) {
+    cx.global_mut::<MainWindow>().opening = true;
+    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(960.0), px(620.0))),
+        // Name of the desktop entry on Linux.
+        app_id: Some("xcvoxel".into()),
+        ..TitleBar::window_options()
+    };
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+        // Taskbars and Alt+Tab show it.
+        window.set_window_title("XCVoxel");
+        let old = cx.global::<MainWindow>().shell.clone();
+        let state = state
+            .or_else(|| old.map(|old| old.update(cx, |old, cx| old.take_state(cx))))
+            .expect("the first window gets a state, later ones take the old one");
+        let shell = cx.new(|cx| XcVoxelShell::new(state, window, cx));
+        cx.global_mut::<MainWindow>().shell = Some(shell.clone());
+        shell
+    });
+    cx.spawn(async move |cx| {
+        let opened = opened.await;
+        cx.update(|cx| match opened {
+            Ok((window, _)) => {
+                let waiting = cx.update_global(|main: &mut MainWindow, _| {
+                    (main.window, main.opening) = (Some(window), false);
+                    std::mem::take(&mut main.waiting)
+                });
+                for request in waiting {
+                    pass_on(request, cx);
+                }
+            }
+            Err(err) => {
+                error!(%err, "could not open the window");
+                end(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Bring the window to the front, or open it again.
+pub fn show(cx: &mut App) {
+    let main = cx.global::<MainWindow>();
+    if main.opening {
+        return;
+    }
+    let shown = main.window.is_some_and(|window| {
+        let brought = window.update(cx, |_, window, _| {
+            // Windows simulates a key press for this, which an active window would react to.
+            if !window.is_window_active() {
+                window.activate_window();
+            }
+        });
+        brought.is_ok()
+    });
+    if shown {
+        cx.activate(true);
+    } else {
+        open(None, cx);
+    }
+}
+
+/// Close the window while a game runs.
+pub fn hide(cx: &mut App) {
+    if let Some(window) = cx.global::<MainWindow>().window {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+/// End the launcher, unless there is another game or somebody just called for it.
+pub fn quit_after_game(cx: &mut App) {
+    if !cx.global::<MainWindow>().opening && !backend::launcher(cx).has_games() {
+        end(cx);
+    }
+}
+
+/// Do what another start of the launcher, a link or a file asks for.
+pub fn handle(incoming: Incoming, cx: &mut App) {
+    if cx.global::<MainWindow>().is_ending {
+        return;
+    }
+    let request = incoming.take();
+    let shell = cx.global::<MainWindow>().shell.clone();
+    if let Some(shell) = shell.filter(|_| request.launch.is_none()) {
+        shell.update(cx, |shell, _| shell.state.only_for_game = false);
+    }
+    show(cx);
+    pass_on(request, cx);
+}
+
+fn pass_on(request: StartRequest, cx: &mut App) {
+    let main = cx.global_mut::<MainWindow>();
+    let (Some(window), Some(shell)) = (main.window, main.shell.clone()) else {
+        main.waiting.push(request);
+        return;
+    };
+    let _ = window.update(cx, |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.handle(request, window, cx));
+    });
+}
+
+/// Open a link of a text: projects here, everything else in the browser.
+pub fn open_link(address: &str, window: &mut Window, cx: &mut App) {
+    let is_set_up =
+        |(store, _): &(String, String)| backend::launcher(cx).registry().get(store).is_ok();
+    let project = project_of_page(address).filter(is_set_up);
+    match (project, cx.global::<MainWindow>().shell.clone()) {
+        (Some(project), Some(shell)) => {
+            window.close_all_dialogs(cx);
+            shell.update(cx, |shell, cx| shell.open_project(project, cx));
+        }
+        _ if address.starts_with("https://") || address.starts_with("http://") => {
+            cx.open_url(address);
+        }
+        _ => {}
+    }
+}
+
+/// Update the shell, no matter whether its window is open.
+pub fn update_shell(
+    cx: &mut AsyncApp,
+    update: impl FnOnce(&mut XcVoxelShell, &mut Context<XcVoxelShell>),
+) {
+    cx.update(|cx| {
+        if let Some(shell) = cx.global::<MainWindow>().shell.clone() {
+            shell.update(cx, update);
+        }
+    });
+}
+
+/// End this launcher and start the new version.
+pub fn restart(successor: Restart, cx: &mut App) {
+    cx.global_mut::<MainWindow>().successor = Some(successor);
+    end(cx);
+}
+
+fn end(cx: &mut App) {
+    cx.global_mut::<MainWindow>().is_ending = true;
+    cx.quit();
+}
+
+/// Has to be called when the launcher ends.
+pub fn start_successor(cx: &mut App) {
+    if let Some(successor) = cx.global_mut::<MainWindow>().successor.take()
+        && let Err(err) = successor.start()
+    {
+        error!(%err, "could not start the new version");
+    }
+}
+
+/// Without a window, the launcher only waits for the games that are still running.
+pub fn quit_if_idle(cx: &mut App) {
+    if cx.global::<MainWindow>().window.is_none() {
+        quit_after_game(cx);
+    }
+}

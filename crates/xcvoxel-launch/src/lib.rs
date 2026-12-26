@@ -1,19 +1,30 @@
-//! Minecraft instance preparation, JVM flag composition, graphics backend patching,
-//! native library extraction, and async process execution with live log streaming.
+//! Prepares and starts instances, streams their log and explains crashes.
 
+pub mod crash;
 pub mod error;
+mod files;
 pub mod jvm;
+pub mod log_share;
+pub mod messages;
 pub mod options;
 pub mod prepare;
 pub mod runner;
+pub mod sync;
+mod system;
+pub mod trace;
 
+pub use crash::{CrashAction, CrashHint, CrashKind, analyze_crash, find_causes, read_crash_report};
 pub use error::{LaunchError, LaunchResult};
-pub use jvm::{
-    CrashHint, JvmPreset, analyze_crash_hint, build_gc_flags, join_classpath,
-    substitute_placeholders,
-};
+pub use jvm::JvmPreset;
+pub use log_share::{scrub_log, share_log};
+pub use messages::{Header, Level, MessageGroup, group_messages};
 pub use options::apply_graphics_backend_option;
-pub use prepare::{LaunchStage, PrepareConfig, PreparedLaunch, prepare_vanilla_instance};
-pub use runner::{
-    LaunchEvent, LogStream, RunningInstanceHandle, build_command_args, spawn_prepared_instance,
+pub use prepare::{
+    LaunchStage, PrepareConfig, PreparedLaunch, QuickPlay, client_file, prepare_instance,
 };
+pub use runner::{
+    LaunchEvent, LogStream, RunningInstanceHandle, build_command_args, start_prepared_instance,
+};
+pub use sync::{install_dev_build, pull_shared_files, push_shared_files};
+pub use system::free_memory_mb;
+pub use trace::{Exception, Frame, Trace, last_exception};

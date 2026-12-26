@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub type LaunchResult<T> = Result<T, LaunchError>;
@@ -27,18 +27,31 @@ pub enum LaunchError {
         source: std::io::Error,
     },
 
-    #[error("native archive extraction error: {0}")]
-    Zip(#[from] zip::result::ZipError),
-
     #[error("invalid custom Java executable at {0}")]
     InvalidCustomJava(PathBuf),
 
-    #[error(
-        "loader '{0}' installation is not yet implemented in Phase 1 (Vanilla is ready; loaders arrive in Phase 2)"
-    )]
-    UnsupportedLoader(String),
+    #[error("Java {found} was chosen, but this Minecraft needs Java {needed}")]
+    UnfitJava { found: u32, needed: u32 },
 
-    #[error("failed to serialize asset index: {0}")]
+    #[error("{loader} has no build for Minecraft {mc_version}")]
+    NoLoaderBuild { loader: String, mc_version: String },
+
+    #[error("the component file {file} cannot be used: {message}")]
+    InvalidPatch { file: String, message: String },
+
+    #[error("a file of this instance is missing: {0}")]
+    MissingFile(PathBuf),
+
+    #[error("the command before the start failed: {0}")]
+    PreLaunchCommand(String),
+
+    #[error("the log service answered: {0}")]
+    LogUpload(String),
+
+    #[error("instance error: {0}")]
+    Instance(#[from] Box<xcvoxel_instance::InstanceError>),
+
+    #[error("failed to encode JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
 
@@ -66,8 +79,21 @@ impl From<xcvoxel_java::JavaError> for LaunchError {
     }
 }
 
+impl From<xcvoxel_instance::InstanceError> for LaunchError {
+    fn from(err: xcvoxel_instance::InstanceError) -> Self {
+        Self::Instance(Box::new(err))
+    }
+}
+
 impl From<xcvoxel_auth::AuthError> for LaunchError {
     fn from(err: xcvoxel_auth::AuthError) -> Self {
         Self::Auth(Box::new(err))
+    }
+}
+
+impl LaunchError {
+    pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.to_path_buf();
+        move |source| Self::Io { path, source }
     }
 }

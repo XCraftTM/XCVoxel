@@ -1,0 +1,49 @@
+[package]
+name = "xcvoxel-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+directories.workspace = true
+futures-util.workspace = true
+image.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sys-locale.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+trash.workspace = true
+url.workspace = true
+uuid.workspace = true
+xcvoxel-auth.workspace = true
+xcvoxel-core.workspace = true
+xcvoxel-db.workspace = true
+xcvoxel-instance.workspace = true
+xcvoxel-java.workspace = true
+xcvoxel-launch.workspace = true
+xcvoxel-meta.workspace = true
+xcvoxel-net.workspace = true
+xcvoxel-pack.workspace = true
+xcvoxel-plugin.workspace = true
+xcvoxel-store.workspace = true
+xcvoxel-store-builtin.workspace = true
+xcvoxel-update.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+image = { workspace = true, features = ["ico"] }
+windows-registry.workspace = true
+winsafe = { workspace = true, features = ["shell"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+junction.workspace = true
+
+[lints]
+workspace = true

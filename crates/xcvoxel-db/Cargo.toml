@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 rusqlite.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 xcvoxel-core.workspace = true

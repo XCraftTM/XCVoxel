@@ -1,6 +1,21 @@
+pub mod content;
+pub mod culprit;
+pub mod diagnosis;
 pub mod discover;
 pub mod downloads;
-pub mod placeholder;
-pub mod play;
+pub mod game_options;
+pub mod host;
+pub mod instance;
+pub mod instance_actions;
+pub mod instance_settings;
+pub mod library;
+pub mod log;
+pub mod playtime;
+pub mod project;
+pub mod screenshots;
 pub mod settings;
-pub mod stores;
+pub mod skins;
+pub mod version_picker;
+pub mod worlds;
+
+pub use host::PageHost;

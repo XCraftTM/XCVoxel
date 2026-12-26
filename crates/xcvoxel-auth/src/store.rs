@@ -1,11 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use xcvoxel_core::write_file_atomic;
+use xcvoxel_core::{unix_now, write_file_atomic};
 
 use crate::error::{AuthError, AuthResult};
 use crate::msa::{
@@ -197,6 +196,18 @@ impl AccountManager {
         Ok(chosen)
     }
 
+    /// Remember what a player wears.
+    pub fn set_skin_url(&self, account_id: &str, url: Option<&str>) -> AuthResult<()> {
+        let mut accounts = self.list_accounts()?;
+        let account = accounts.iter_mut().find(|account| account.id == account_id);
+        let account = account.ok_or_else(|| AuthError::AccountNotFound(account_id.to_string()))?;
+        if account.skin_url.as_deref() == url {
+            return Ok(());
+        }
+        account.skin_url = url.map(str::to_string);
+        self.save_accounts(&accounts)
+    }
+
     pub fn remove_account(&self, account_id: &str) -> AuthResult<()> {
         let mut accounts = self.list_accounts()?;
         let before = accounts.len();
@@ -252,9 +263,26 @@ impl AccountManager {
                     .vault
                     .get_secret(&msa_refresh_key(&account.id))?
                     .ok_or(AuthError::ReauthRequired)?;
-                let client_id = resolve_msa_client_id(msa_client_id_override)?;
-                let msa = refresh_msa_token(http, &client_id, &refresh).await?;
-                let completed = complete_minecraft_auth(http, &msa.access_token).await?;
+                let client_id = resolve_msa_client_id(msa_client_id_override);
+                let renew = async {
+                    let msa = refresh_msa_token(http, &client_id, &refresh).await?;
+                    let completed = complete_minecraft_auth(http, &msa.access_token).await?;
+                    AuthResult::Ok((msa, completed))
+                };
+                let (msa, completed) = match renew.await {
+                    Ok(renewed) => renewed,
+                    // Without the internet, the old sign-in is enough for singleplayer.
+                    Err(AuthError::Http(err)) if err.is_connect() || err.is_timeout() => {
+                        let token = self.vault.get_secret(&mc_access_key(&account.id))?;
+                        return Ok(LaunchAuth {
+                            username: account.username,
+                            uuid: account.uuid,
+                            access_token: token.unwrap_or_else(|| "0".to_string()),
+                            user_type: "msa".to_string(),
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
                 self.save_microsoft_account(
                     &completed,
                     msa.refresh_token.as_deref().or(Some(refresh.as_str())),
@@ -296,10 +324,6 @@ fn mc_access_key(account_id: &str) -> String {
 
 fn msa_refresh_key(account_id: &str) -> String {
     format!("msa_refresh:{account_id}")
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -344,6 +368,25 @@ mod tests {
         mgr.remove_account(&saved.id).expect("remove account");
         assert_eq!(vault.get_secret(&mc_access_key(&saved.id)).unwrap(), None);
         assert_eq!(vault.get_secret(&msa_refresh_key(&saved.id)).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_expired_sign_in_is_enough_without_the_internet() {
+        let tmp = TempDir::new().expect("temp dir");
+        let vault = Arc::new(MemoryVault::default());
+        let accounts = AccountManager::with_vault(tmp.path().join("accounts.json"), vault);
+        let expired = CompletedMinecraftAuth {
+            username: "Steve".into(),
+            uuid: "12345678-1234-1234-1234-123456789abc".into(),
+            mc_access_token: "old".into(),
+            mc_expires_in: -10,
+            skin_url: None,
+        };
+        accounts.save_microsoft_account(&expired, Some("refresh")).expect("save");
+        let nowhere = reqwest::Proxy::all("http://127.0.0.1:9").expect("proxy");
+        let http = reqwest::Client::builder().proxy(nowhere).build().expect("client");
+        let auth = accounts.resolve_launch_auth(&http, None, None).await.expect("auth");
+        assert_eq!((auth.username.as_str(), auth.access_token.as_str()), ("Steve", "old"));
     }
 
     #[test]

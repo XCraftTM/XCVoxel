@@ -1,0 +1,24 @@
+id = "example.maven-mods"
+name = "Fabric Maven"
+version = "1.0.0"
+api_version = 1
+description = "Mods that are published to the Fabric project's Maven repository."
+authors = ["XCVoxel contributors"]
+homepage = "https://maven.fabricmc.net"
+entry = "index.js"
+kind = ["store"]
+
+[permissions]
+net_hosts = ["maven.fabricmc.net"]
+
+[store]
+accent_color = "#DBB69B"
+content_types = ["mod"]
+
+[[settings]]
+key = "count"
+label = "Versions to show"
+description = "More versions take longer to load, because each has its own checksum file."
+kind = "choice"
+default = "5"
+options = ["5", "10", "20"]

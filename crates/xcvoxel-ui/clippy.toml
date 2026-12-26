@@ -1,0 +1,10 @@
+disallowed-methods = [
+    # The library leaves the arrow on these. Ours show the pointing hand like everything clickable.
+    { path = "gpui_component::button::Button::new", replacement = "crate::components::button" },
+    { path = "gpui_component::checkbox::Checkbox::new", replacement = "crate::components::checkbox" },
+    { path = "gpui_component::menu::PopupMenuItem::new", replacement = "crate::components::MenuItem::new" },
+    { path = "gpui_component::switch::Switch::new", replacement = "crate::components::switch" },
+    # Without ours, the middle mouse button does not scroll the list.
+    { path = "gpui_component::scroll::ScrollableElement::scrollbar", replacement = "crate::components::ListScroll::list_scrollbar" },
+    { path = "gpui_component::scroll::ScrollableElement::vertical_scrollbar", replacement = "crate::components::ListScroll::list_scrollbar" },
+]

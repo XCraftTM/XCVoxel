@@ -1,5 +1,4 @@
 /target
-Cargo.lock
 *.swp
 *.swo
 .DS_Store
@@ -7,5 +6,7 @@ Thumbs.db
 .idea/
 .vscode/
 /data/
+/dist/
+*.key
 portable.txt
 *.log

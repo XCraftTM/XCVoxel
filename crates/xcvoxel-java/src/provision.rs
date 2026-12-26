@@ -11,8 +11,8 @@ use xcvoxel_core::{LauncherPaths, safe_join};
 use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash, NetClient};
 
 use crate::detect::{
-    JavaInstallation, detect_installations, java_binary_name, probe_java_executable,
-    select_exact_runtime,
+    JavaInstallation, UNFINISHED_MARK, detect_installations, java_binary_name,
+    probe_java_executable, select_exact_runtime,
 };
 use crate::error::{JavaError, JavaResult};
 
@@ -179,8 +179,7 @@ where
         .await?;
 
     let runtime_root = paths.runtimes_dir().join(component);
-    fs::create_dir_all(&runtime_root)
-        .map_err(|source| JavaError::Io { path: runtime_root.clone(), source })?;
+    begin(&runtime_root)?;
 
     let mut requests = Vec::new();
     let mut executable_paths = Vec::new();
@@ -196,13 +195,15 @@ where
                 if executable {
                     executable_paths.push(dest.clone());
                 }
-                requests.push(DownloadRequest {
-                    url: downloads.raw.url,
-                    dest,
-                    expected_hash: Some(ExpectedHash::sha1(downloads.raw.sha1)),
-                    expected_size: Some(downloads.raw.size),
-                    label: format!("{component}: {rel_path}"),
-                });
+                requests.push(
+                    DownloadRequest::new(
+                        downloads.raw.url,
+                        dest,
+                        format!("{component}: {rel_path}"),
+                    )
+                    .hash(Some(ExpectedHash::sha1(downloads.raw.sha1)))
+                    .size(Some(downloads.raw.size)),
+                );
             }
             MojangFileNode::Link { target } => {
                 symlinks.push((dest, target));
@@ -236,9 +237,25 @@ where
         let _ = (executable_paths, symlinks);
     }
 
-    let java_bin = find_java_executable_in(&runtime_root)
-        .ok_or_else(|| JavaError::MissingExecutable(runtime_root.clone()))?;
-    probe_java_executable(&java_bin, true).ok_or_else(|| JavaError::MissingExecutable(runtime_root))
+    finish(&runtime_root)
+}
+
+/// Mark a runtime as incomplete, so nobody uses it if its download is cut off.
+fn begin(root: &Path) -> JavaResult<()> {
+    let mark = root.join(UNFINISHED_MARK);
+    fs::create_dir_all(root)
+        .and_then(|()| fs::write(&mark, []))
+        .map_err(|source| JavaError::Io { path: mark, source })
+}
+
+/// Check that a runtime works and let it be used from now on.
+fn finish(root: &Path) -> JavaResult<JavaInstallation> {
+    let missing = || JavaError::MissingExecutable(root.to_path_buf());
+    let java_bin = find_java_executable_in(root).ok_or_else(missing)?;
+    let found = probe_java_executable(&java_bin, true).ok_or_else(missing)?;
+    let mark = root.join(UNFINISHED_MARK);
+    fs::remove_file(&mark).map_err(|source| JavaError::Io { path: mark, source })?;
+    Ok(found)
 }
 
 #[derive(Debug, Deserialize)]
@@ -281,22 +298,11 @@ where
         })?;
 
     let archive_path = paths.cache_dir().join("java").join(&pkg.name);
-    on_progress(DownloadProgress {
-        completed_files: 0,
-        total_files: 1,
-        downloaded_bytes: 0,
-        total_bytes: pkg.size,
-        current_label: format!("Eclipse Temurin Java {major}"),
-    });
-
-    net.download_file(&DownloadRequest {
-        url: pkg.link,
-        dest: archive_path.clone(),
-        expected_hash: Some(ExpectedHash::sha256(pkg.checksum)),
-        expected_size: Some(pkg.size),
-        label: format!("Eclipse Temurin Java {major}"),
-    })
-    .await?;
+    let label = format!("Eclipse Temurin Java {major}");
+    let archive = DownloadRequest::new(pkg.link, archive_path.clone(), label)
+        .hash(Some(ExpectedHash::sha256(pkg.checksum)))
+        .size(Some(pkg.size));
+    net.download_batch(vec![archive], 1, on_progress).await?;
 
     let dest_root = paths.runtimes_dir().join(format!("temurin-{major}"));
     let archive_for_extract = archive_path.clone();
@@ -306,14 +312,13 @@ where
         if dest_for_extract.exists() {
             let _ = fs::remove_dir_all(&dest_for_extract);
         }
-        fs::create_dir_all(&dest_for_extract)
-            .map_err(|source| JavaError::Io { path: dest_for_extract.clone(), source })?;
-
+        begin(&dest_for_extract)?;
         if pkg_name.ends_with(".zip") {
             extract_zip_safely(&archive_for_extract, &dest_for_extract)?;
         } else {
             extract_targz_safely(&archive_for_extract, &dest_for_extract)?;
         }
+        let _ = fs::remove_file(&archive_for_extract);
         Ok(())
     })
     .await
@@ -321,17 +326,7 @@ where
         Err(JavaError::Io { path: dest_root.clone(), source: io::Error::other(e) })
     })?;
 
-    on_progress(DownloadProgress {
-        completed_files: 1,
-        total_files: 1,
-        downloaded_bytes: pkg.size,
-        total_bytes: pkg.size,
-        current_label: format!("Installed Temurin Java {major}"),
-    });
-
-    let java_bin = find_java_executable_in(&dest_root)
-        .ok_or_else(|| JavaError::MissingExecutable(dest_root.clone()))?;
-    probe_java_executable(&java_bin, true).ok_or_else(|| JavaError::MissingExecutable(dest_root))
+    finish(&dest_root)
 }
 
 fn find_java_executable_in(root: &Path) -> Option<PathBuf> {

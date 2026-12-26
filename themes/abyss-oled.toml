@@ -1,36 +1,38 @@
 id = "abyss-oled"
 name = "XC Abyss OLED"
-description = "True black OLED surfaces with subtle blue-ink elevation and Aqua focus"
+description = "True black for OLED screens"
 base = "dark"
 
 [colors]
+# Surfaces from back to front: window frame, page, card, hover or popover, control.
 bg_void = "#000000"
-bg_base = "#04070C"
-bg_surface = "#091019"
-bg_elevated = "#101A27"
-bg_input = "#152233"
+bg_base = "#070C13"
+bg_surface = "#101924"
+bg_elevated = "#182432"
+bg_input = "#213042"
 
-border_subtle = "#EDF7FA10"
-border_default = "#EDF7FA1A"
-border_strong = "#EDF7FA2C"
+border_subtle = "#9CC8E814"
+border_default = "#9CC8E824"
+border_strong = "#9CC8E847"
 
 accent_aqua = "#00D8F0"
-accent_aqua_hover = "#33E4F8"
-accent_aqua_soft = "#00D8F01A"
+accent_aqua_hover = "#4DE6F7"
+accent_aqua_soft = "#00D8F024"
 accent_blue = "#3B9EFF"
 
-status_play = "#3DD68C"
-status_play_hover = "#52E09B"
-status_warn = "#E5A93B"
-status_danger = "#E5536B"
-status_info = "#4EA8DE"
+# Green is reserved for "Play" and running games.
+status_play = "#2EE67A"
+status_play_hover = "#62F09C"
+status_warn = "#F0B44C"
+status_danger = "#F2647E"
+status_info = "#5AB4EE"
 
-text_primary = "#EDF7FA"
-text_secondary = "#96ACB9"
-text_muted = "#667C8C"
+text_primary = "#EDF5FB"
+text_secondary = "#A5B7C8"
+text_muted = "#8296A9"
 text_on_accent = "#001016"
 
 [shape]
 radius_sm = 6.0
-radius_md = 8.0
-radius_lg = 12.0
+radius_md = 10.0
+radius_lg = 14.0

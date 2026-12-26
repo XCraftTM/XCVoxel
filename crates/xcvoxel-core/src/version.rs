@@ -40,10 +40,6 @@ impl McVersion {
         &self.raw
     }
 
-    pub fn is_year_based(&self) -> bool {
-        matches!(self.kind, VersionKind::YearBased { .. })
-    }
-
     pub fn is_stable(&self) -> bool {
         match &self.kind {
             VersionKind::YearBased { stage, .. } | VersionKind::Classic { stage, .. } => {
@@ -87,9 +83,14 @@ impl McVersion {
         matches!(self.kind, VersionKind::YearBased { year, .. } if year >= 26)
     }
 
-    /// Recommended default max heap allocation in megabytes.
-    pub fn recommended_max_memory_mb(&self) -> u32 {
-        if self.is_year_based() { 4096 } else { 2048 }
+    /// Whether the game can join a world or server right after the start (1.20 and newer).
+    pub fn supports_quick_play(&self) -> bool {
+        match &self.kind {
+            VersionKind::YearBased { .. } => true,
+            VersionKind::Classic { minor, .. } => *minor >= 20,
+            VersionKind::WeeklySnapshot { year, week, .. } => (*year, *week) >= (23, 14),
+            VersionKind::Legacy(_) => false,
+        }
     }
 
     fn sort_key(&self) -> (u8, u16, u16, u16, ReleaseStage, &str) {
@@ -265,10 +266,10 @@ mod tests {
         let v1_21_1: McVersion = "1.21.1".parse().unwrap();
         assert_eq!(v1_21_1.recommended_java_major(), 21);
         assert!(!v1_21_1.supports_vulkan_backend());
+        assert!(v1_21_1.supports_quick_play() && !v1_12.supports_quick_play());
 
         let v26_4: McVersion = "26.4".parse().unwrap();
         assert_eq!(v26_4.recommended_java_major(), 25);
         assert!(v26_4.supports_vulkan_backend());
-        assert_eq!(v26_4.recommended_max_memory_mb(), 4096);
     }
 }

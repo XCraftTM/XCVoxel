@@ -1,0 +1,424 @@
+//! Window frame around the pages: title bar and navigation rail.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::progress::ProgressCircle;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{Anchor, AnyElement, Context, FontWeight, SharedString, div, px};
+use xcvoxel_core::ContentType;
+
+use crate::assets::logo;
+use crate::components::{
+    HoverUnless as _, MenuItem, Pressable, account_head, button, dot, icon_button, icon_plate,
+    icon_surface, pressable, small_icon, u,
+};
+use crate::dialogs;
+use crate::shell::XcVoxelShell;
+use crate::state::{
+    ActiveTask, Browse, InstanceTab, LauncherState, Page, SettingsSection, TaskKind,
+};
+use crate::views::content::kind_label;
+use crate::views::instance::tab_label;
+use crate::views::instance_actions::instance_menu;
+use crate::views::settings::section_label;
+
+pub const RAIL_WIDTH: f32 = 64.0;
+
+pub fn title_bar(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
+    let state = &shell.state;
+    let p = state.palette;
+    let step = |id, label, icon, forward| {
+        let button = icon_surface(id, state.t(label), icon, p).occlude().size(u(30.0));
+        if !state.can_go(forward) {
+            return button.cursor_default().text_color(p.text_muted.opacity(0.45));
+        }
+        button
+            .text_color(p.text_secondary)
+            .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+            .on_click(cx.listener(move |this, _, _, cx| this.go(forward, cx)))
+    };
+    let back = step("back", "nav.back", IconName::ArrowLeft, false);
+    let forward = step("forward", "nav.forward", IconName::ArrowRight, true);
+
+    let close = cx.listener(|this, _, window, cx| {
+        if this.may_close(window, cx) {
+            window.remove_window();
+        }
+    });
+    TitleBar::new().on_close_window(close).h(u(44.0)).pl(px(0.0)).child(
+        h_flex()
+            .size_full()
+            .min_w_0()
+            .child(div().flex().flex_none().w(u(RAIL_WIDTH)).justify_center().child(logo(u(24.0))))
+            .child(back)
+            .child(forward)
+            .child(breadcrumbs(state, cx))
+            .child(div().flex_1())
+            .children(offline(state, cx))
+            .children(activity(shell, cx))
+            .children(new_version(shell, cx)),
+    )
+}
+
+/// The way to the open page. All parts but the last one lead there.
+fn breadcrumbs(state: &LauncherState, cx: &Context<XcVoxelShell>) -> impl IntoElement + use<> {
+    let p = state.palette;
+    let mut crumbs = crumbs(state);
+    let last = crumbs.pop().map(|(label, _)| {
+        div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).px(u(6.0)).child(label)
+    });
+    let steps = crumbs.into_iter().enumerate().flat_map(|(ix, (label, page))| {
+        let step = pressable(("crumb", ix), label.clone(), p)
+            .occlude()
+            .min_w_0()
+            .truncate()
+            .px(u(6.0))
+            .py(u(2.0))
+            .rounded(p.radius_sm)
+            .text_color(p.text_secondary)
+            .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| this.open_page(page.clone(), cx)));
+        let arrow = small_icon(IconName::ChevronRight).flex_none().text_color(p.text_muted);
+        [step.into_any_element(), arrow.into_any_element()]
+    });
+    h_flex().min_w_0().ml(u(8.0)).children(steps).children(last)
+}
+
+fn crumbs(state: &LauncherState) -> Vec<(SharedString, Page)> {
+    let page = state.page();
+    let named = |label: &str| (state.t(label), page.clone());
+    let instance = |id: &str, tab: InstanceTab| {
+        let name = state.instance(id).map(|inst| inst.name.clone()).unwrap_or_default();
+        let overview = (name.into(), Page::Instance(id.to_string(), InstanceTab::Overview));
+        let label = match tab {
+            InstanceTab::Overview => return vec![overview],
+            InstanceTab::Content(kind) => kind_label(kind),
+            tab => tab_label(tab),
+        };
+        vec![overview, (state.t(label), Page::Instance(id.to_string(), tab))]
+    };
+    let discover = |browse: &Browse| {
+        let mut crumbs = match &browse.instance {
+            Some(id) => instance(id, InstanceTab::with(browse.content)),
+            None => Vec::new(),
+        };
+        crumbs.push((state.t("nav.discover"), Page::Discover(browse.clone())));
+        crumbs
+    };
+    match page {
+        Page::Library => vec![named("nav.library")],
+        Page::Skins => vec![named("nav.skins")],
+        Page::Playtime => {
+            vec![(state.t("nav.library"), Page::Library), named("nav.playtime")]
+        }
+        Page::Downloads => vec![named("nav.downloads")],
+        Page::Settings(section) => {
+            let first = Page::Settings(SettingsSection::Appearance);
+            vec![(state.t("nav.settings"), first), named(section_label(*section))]
+        }
+        Page::Instance(id, tab) => instance(id, *tab),
+        Page::Discover(browse) => discover(browse),
+        Page::Project(browse, project) => {
+            let name = state.project_names.get(project).cloned();
+            let mut crumbs = discover(browse);
+            crumbs.push((name.unwrap_or_else(|| "…".into()), page.clone()));
+            crumbs
+        }
+    }
+}
+
+/// Tells that there is no internet, and looks for it again.
+fn offline(state: &LauncherState, cx: &Context<XcVoxelShell>) -> Option<impl IntoElement + use<>> {
+    let p = state.palette;
+    let icon = small_icon(IconName::WifiOff).text_color(p.status_warn).into_any_element();
+    let explanation = state.t("offline.body");
+    (!state.is_online()).then(|| {
+        pill("offline".into(), icon, state.t("offline.title"), p)
+            .tooltip(move |window, cx| Tooltip::new(explanation.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| this.check_connection(cx)))
+    })
+}
+
+/// Pills for running games and downloads. Empty while nothing is going on.
+fn activity(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> Vec<AnyElement> {
+    const MAX_PILLS: usize = 3;
+    let state = &shell.state;
+    let p = state.palette;
+
+    let mut pills = Vec::new();
+    for inst in &state.instances {
+        let Some(run) = state.run(&inst.id).filter(|run| run.is_active()) else {
+            continue;
+        };
+        let id = inst.id.clone();
+        let indicator = if run.is_running() {
+            dot(p.status_play).into_any_element()
+        } else {
+            let percent = state.launch_task(&inst.id).and_then(ActiveTask::percent);
+            progress_circle("pill-progress", percent)
+        };
+        let label = match state.running_time(run) {
+            _ if !run.is_running() => state.tf("downloads.preparing", &[("name", &inst.name)]),
+            Some(time) => format!("{} · {time}", inst.name).into(),
+            None => inst.name.clone().into(),
+        };
+        pills.push(
+            pill(SharedString::from(format!("activity-{id}")), indicator, label, p)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_instance(&id, InstanceTab::Overview, cx);
+                }))
+                .into_any_element(),
+        );
+    }
+    for (ix, task) in state.tasks.iter().enumerate() {
+        if matches!(task.kind, TaskKind::Launch { .. }) {
+            continue;
+        }
+        let label = state.task_title(&task.kind);
+        pills.push(
+            pill(
+                SharedString::from(format!("activity-job-{ix}")),
+                progress_circle("pill-job", task.percent()),
+                label,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Downloads, cx)))
+            .into_any_element(),
+        );
+    }
+    pills.truncate(MAX_PILLS);
+    pills
+}
+
+/// Leads to the new version of the launcher, or restarts it once that is in place.
+fn new_version(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> Option<AnyElement> {
+    let state = &shell.state;
+    let p = state.palette;
+    let icon = |icon| small_icon(icon).text_color(p.accent_aqua).into_any_element();
+    if state.restart.is_some() {
+        let label = state.t("update.restart");
+        let restart = pill("restart".into(), icon(IconName::RefreshCw), label, p);
+        return Some(
+            restart.on_click(cx.listener(|this, _, _, cx| this.restart(cx))).into_any_element(),
+        );
+    }
+    let version = state.update.as_ref()?.release.version.to_string();
+    let label = state.tf("update.available", &[("version", &version)]);
+    let entity = cx.entity();
+    Some(
+        pill("new-version".into(), icon(IconName::CircleArrowUp), label, p)
+            .on_click(move |_, window, cx| dialogs::update::open(&entity, window, cx))
+            .into_any_element(),
+    )
+}
+
+fn progress_circle(id: &'static str, percent: Option<f32>) -> AnyElement {
+    ProgressCircle::new(id)
+        .loading(percent.is_none())
+        .value(percent.unwrap_or_default())
+        .xsmall()
+        .into_any_element()
+}
+
+fn pill(
+    id: SharedString,
+    indicator: AnyElement,
+    label: SharedString,
+    p: crate::theme_bridge::XcPalette,
+) -> Pressable {
+    pressable(id, label.clone(), p)
+        .occlude()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(u(8.0))
+        .h(u(28.0))
+        .max_w(u(260.0))
+        .mr(u(8.0))
+        .px(u(12.0))
+        .rounded_full()
+        .bg(p.bg_surface)
+        .text_size(u(13.0))
+        .hover(move |s| s.bg(p.bg_elevated))
+        .child(indicator)
+        .child(div().min_w_0().truncate().child(label))
+}
+
+pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
+    let state = &shell.state;
+    let p = state.palette;
+    let page = state.page();
+    let discover = Page::Discover(Browse { content: ContentType::Modpack, instance: None });
+    let on_discover = matches!(page, Page::Discover(_) | Page::Project(..));
+    let on_library = matches!(page, Page::Library | Page::Instance(..) | Page::Playtime);
+    let on_settings = matches!(page, Page::Settings(_));
+
+    let pinned: Vec<AnyElement> = state
+        .pinned_instances()
+        .map(|inst| {
+            let id = inst.id.clone();
+            let open = matches!(page, Page::Instance(open, _) if *open == id);
+            let running = state.run(&id).is_some_and(|run| run.is_running());
+            let name = SharedString::from(inst.name.clone());
+            let menu = instance_menu(&cx.entity(), &id);
+            let pin = pressable(SharedString::from(format!("pin-{id}")), name.clone(), p)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(u(44.0))
+                .rounded(p.radius_md)
+                .when(open, |el| el.bg(p.bg_surface))
+                .hover(move |s| s.bg(p.bg_surface))
+                .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                .child(icon_plate(&inst.icon_key, &inst.plate, 34.0, p))
+                .when(running, |el| {
+                    el.child(
+                        div().absolute().right(u(3.0)).bottom(u(3.0)).child(dot(p.status_play)),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_instance(&id, InstanceTab::Overview, cx);
+                }));
+            menu.on(pin).into_any_element()
+        })
+        .collect();
+
+    v_flex()
+        .flex_none()
+        .w(u(RAIL_WIDTH))
+        .h_full()
+        .items_center()
+        .pt(u(8.0))
+        .pb(u(12.0))
+        .gap(u(6.0))
+        .child(rail_item(shell, "library", IconName::LayoutGrid, on_library, Page::Library, cx))
+        .child(rail_item(shell, "discover", IconName::Compass, on_discover, discover, cx))
+        .child(rail_item(shell, "skins", IconName::Shirt, *page == Page::Skins, Page::Skins, cx))
+        .child(rail_item(
+            shell,
+            "downloads",
+            IconName::Download,
+            *page == Page::Downloads,
+            Page::Downloads,
+            cx,
+        ))
+        .when(!pinned.is_empty(), |rail| {
+            rail.child(div().flex_none().w(u(28.0)).h(px(1.0)).my(u(4.0)).bg(p.border_default))
+                .child(
+                    v_flex()
+                        .id("pinned")
+                        .min_h_0()
+                        .items_center()
+                        .gap(u(4.0))
+                        .overflow_y_scrollbar()
+                        .children(pinned),
+                )
+        })
+        .child(div().flex_1())
+        .child(rail_item(
+            shell,
+            "settings",
+            IconName::Settings,
+            on_settings,
+            Page::Settings(SettingsSection::Appearance),
+            cx,
+        ))
+        .child(account_button(shell, cx))
+}
+
+fn rail_item(
+    shell: &XcVoxelShell,
+    id: &'static str,
+    icon: IconName,
+    active: bool,
+    page: Page,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement {
+    let p = shell.state.palette;
+    let label = shell.state.t(match page {
+        Page::Library | Page::Instance(..) => "nav.library",
+        Page::Discover(_) | Page::Project(..) => "nav.discover",
+        Page::Skins => "nav.skins",
+        Page::Playtime => "nav.playtime",
+        Page::Downloads => "nav.downloads",
+        Page::Settings(_) => "nav.settings",
+    });
+    let busy = page == Page::Downloads && !shell.state.tasks.is_empty();
+    pressable(id, label.clone(), p)
+        .aria_selected(active)
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(u(44.0))
+        .rounded(p.radius_md)
+        .text_color(if active { p.accent_aqua } else { p.text_secondary })
+        .when(active, |el| el.bg(p.accent_aqua_soft))
+        .hover_unless(active, move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+        .child(Icon::new(icon).size(u(21.0)))
+        .when(busy, |el| {
+            el.child(div().absolute().right(u(8.0)).top(u(8.0)).child(dot(p.accent_aqua)))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| this.open_page(page.clone(), cx)))
+}
+
+fn account_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
+    let state = &shell.state;
+    let p = state.palette;
+    let Some(active) = state.active_account() else {
+        let label = state.t("accounts.sign_in");
+        return icon_button("account", label, IconName::CircleUserRound, p)
+            .size(u(44.0))
+            .rounded(p.radius_md)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_page(Page::Settings(SettingsSection::Accounts), cx);
+            }))
+            .into_any_element();
+    };
+
+    let accounts: Vec<(String, SharedString, bool)> = state
+        .accounts
+        .iter()
+        .map(|a| (a.id.clone(), a.username.clone().into(), a.id == active.id))
+        .collect();
+    let manage = state.t("accounts.manage");
+    let entity = cx.entity();
+
+    button("account")
+        .ghost()
+        .size(u(44.0))
+        .p(px(0.0))
+        .rounded(p.radius_md)
+        .accessibility_label(active.username.clone())
+        .tooltip(active.username.clone())
+        .child(account_head(active, 32.0, p))
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            let mut menu = menu.min_w(px(200.0));
+            for (id, name, is_active) in accounts.clone() {
+                let entity = entity.clone();
+                menu =
+                    menu.item(MenuItem::new(name).checked(is_active).on_click(move |_, _, cx| {
+                        entity.update(cx, |shell, cx| shell.use_account(&id, cx))
+                    }));
+            }
+            let entity = entity.clone();
+            menu.separator().item(
+                MenuItem::new(manage.clone()).icon(small_icon(IconName::Users)).on_click(
+                    move |_, _, cx| {
+                        entity.update(cx, |shell, cx| {
+                            shell.open_page(Page::Settings(SettingsSection::Accounts), cx);
+                        });
+                    },
+                ),
+            )
+        })
+        .into_any_element()
+}

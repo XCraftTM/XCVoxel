@@ -24,6 +24,9 @@ impl JavaInstallation {
     }
 }
 
+/// File in the folder of a runtime that is not complete yet.
+pub(crate) const UNFINISHED_MARK: &str = ".unfinished";
+
 /// Platform executable filename (`java.exe` on Windows, `java` elsewhere).
 pub fn java_binary_name() -> &'static str {
     #[cfg(target_os = "windows")]
@@ -99,24 +102,6 @@ pub fn select_exact_runtime(
         .iter()
         .filter(|j| j.major == required_major)
         .max_by_key(|j| (j.is_64_bit(), j.managed, j.version_string.clone()))
-}
-
-/// Select the best available JVM: exact major match first, otherwise closest higher major
-/// (for modern Java >= 17 only; Java 8 stays exact-only to avoid legacy breakage).
-pub fn select_best_runtime(
-    installations: &[JavaInstallation],
-    required_major: u32,
-) -> Option<&JavaInstallation> {
-    if let Some(exact) = select_exact_runtime(installations, required_major) {
-        return Some(exact);
-    }
-    if required_major <= 8 {
-        return None;
-    }
-    installations
-        .iter()
-        .filter(|j| j.major >= required_major)
-        .min_by_key(|j| (j.major, !j.is_64_bit(), !j.managed))
 }
 
 /// Inspect a `java` binary, preferring the fast `<home>/release` file before falling back
@@ -252,7 +237,7 @@ fn collect_java_bins_under(
     managed: bool,
     out: &mut Vec<(PathBuf, bool)>,
 ) {
-    if !dir.is_dir() {
+    if !dir.is_dir() || dir.join(UNFINISHED_MARK).exists() {
         return;
     }
     let bin = dir.join("bin").join(java_binary_name());
@@ -366,6 +351,23 @@ OpenJDK 64-Bit Server VM (build 25.412-b08, mixed mode)"#;
     }
 
     #[test]
+    fn incomplete_runtimes_are_not_used() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("temurin-21");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin").join(java_binary_name()), "").unwrap();
+        fs::write(root.join(UNFINISHED_MARK), "").unwrap();
+        let count = || {
+            let mut found = Vec::new();
+            collect_java_bins_under(tmp.path(), 4, true, &mut found);
+            found.len()
+        };
+        assert_eq!(count(), 0);
+        fs::remove_file(root.join(UNFINISHED_MARK)).unwrap();
+        assert_eq!(count(), 1);
+    }
+
+    #[test]
     fn selects_exact_major_first() {
         let list = vec![
             JavaInstallation {
@@ -389,7 +391,5 @@ OpenJDK 64-Bit Server VM (build 25.412-b08, mixed mode)"#;
         assert_eq!(select_exact_runtime(&list, 25).unwrap().major, 25);
         assert_eq!(select_exact_runtime(&list, 21).unwrap().major, 21);
         assert!(select_exact_runtime(&list, 17).is_none());
-        assert_eq!(select_best_runtime(&list, 17).unwrap().major, 21);
-        assert!(select_best_runtime(&list, 8).is_none());
     }
 }

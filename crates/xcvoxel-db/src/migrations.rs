@@ -1,4 +1,6 @@
-use rusqlite::Connection;
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use tracing::info;
 
 use crate::error::DbResult;
@@ -112,13 +114,86 @@ CREATE INDEX IF NOT EXISTS idx_instances_group_order
     ON instances (group_name, sort_order ASC);
 "#,
     },
+    Migration {
+        version: 3,
+        name: "v3_built_in_stores_know_their_address",
+        sql: "UPDATE stores SET base_url = NULL WHERE trust_tier = 'built_in';",
+    },
+    Migration {
+        version: 4,
+        name: "cache_cleanup",
+        // Answers without a date are needed to play offline and stay.
+        sql: "ALTER TABLE http_cache ADD COLUMN delete_after INTEGER;",
+    },
+    Migration {
+        version: 5,
+        name: "pictures_of_the_game",
+        // The launcher's own drawings gave way to the pictures of the game.
+        sql: r#"
+ALTER TABLE instances ADD COLUMN plate TEXT NOT NULL DEFAULT '';
+ALTER TABLE instances ADD COLUMN banner TEXT NOT NULL DEFAULT '';
+
+UPDATE instances SET icon_path = CASE icon_path
+    WHEN 'grass' THEN 'minecraft:grass_block'
+    WHEN 'furnace' THEN 'minecraft:furnace'
+    WHEN 'crafting' THEN 'minecraft:crafting_table'
+    WHEN 'clock' THEN 'minecraft:clock'
+    WHEN 'diamond' THEN 'minecraft:diamond'
+    WHEN 'enderpearl' THEN 'minecraft:ender_pearl'
+    WHEN 'netherstar' THEN 'minecraft:nether_star'
+    WHEN 'flame' THEN 'minecraft:blaze_powder'
+    WHEN 'tnt' THEN 'minecraft:tnt'
+    WHEN 'fox' THEN 'minecraft:fox_spawn_egg'
+    WHEN 'creeper' THEN 'minecraft:creeper_head'
+    WHEN 'enderman' THEN 'minecraft:enderman_spawn_egg'
+    WHEN 'bee' THEN 'minecraft:bee_spawn_egg'
+    WHEN 'steve' THEN 'minecraft:player_head'
+    WHEN 'skeleton' THEN 'minecraft:skeleton_skull'
+    WHEN 'iron' THEN 'minecraft:iron_block'
+    WHEN 'gold' THEN 'minecraft:gold_block'
+    WHEN 'planks' THEN 'minecraft:oak_planks'
+    WHEN 'stone' THEN 'minecraft:stone'
+    WHEN 'dirt' THEN 'minecraft:dirt'
+    WHEN 'brick' THEN 'minecraft:bricks'
+    WHEN 'gear' THEN 'minecraft:comparator'
+    ELSE icon_path
+END;
+"#,
+    },
 ];
+
+/// Switch the database to WAL mode.
+///
+/// The switch needs the database for itself. SQLite does not wait with the busy timeout in
+/// that case but fails right away, so this waits for the other connection on its own.
+fn use_wal(conn: &Connection) -> DbResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let switched = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .and_then(|mode| {
+                if mode.eq_ignore_ascii_case("wal") {
+                    return Ok(());
+                }
+                conn.pragma_update(None, "journal_mode", "WAL")
+            });
+        match switched {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return Ok(other?),
+        }
+    }
+}
 
 /// Configure SQLite pragmas and apply all pending schema migrations atomically.
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000_i64)?;
+    use_wal(conn)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
 
     conn.execute_batch(
@@ -129,16 +204,18 @@ pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
         );",
     )?;
 
-    let current_version: i64 =
-        conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |row| {
-            row.get(0)
-        })?;
-
+    let version_query = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations";
     for migration in MIGRATIONS {
-        if migration.version <= current_version {
+        let current: i64 = conn.query_row(version_query, [], |row| row.get(0))?;
+        if migration.version <= current {
             continue;
         }
-        let tx = conn.transaction()?;
+        // Take the write lock first and look again: another process may have been faster.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: i64 = tx.query_row(version_query, [], |row| row.get(0))?;
+        if migration.version <= current {
+            continue;
+        }
         tx.execute_batch(migration.sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",

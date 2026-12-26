@@ -1,20 +1,36 @@
 //! Headless core domain models, configuration, paths, themes, locales, and version logic.
 
+pub mod archive;
 pub mod config;
 pub mod error;
+pub mod instance_dir;
 pub mod locale;
 pub mod model;
+pub mod options;
+pub mod parallel;
 pub mod paths;
 pub mod theme;
+pub mod time;
 pub mod version;
 
-pub use config::{LauncherConfig, UiDensity};
+pub use archive::{ZipBuilder, ZipReader, list_files};
+pub use config::{
+    CardsConfig, DiscoverConfig, LauncherConfig, LibraryLayout, PlaytimeConfig, ScreenshotGroups,
+    ScreenshotOrder, ScreenshotsConfig, UiDensity,
+};
 pub use error::{CoreError, CoreResult};
+pub use instance_dir::{ContentFolder, InstanceOverview, Screenshot, copy_game_dir};
 pub use locale::{LocaleCatalog, LocaleRegistry};
 pub use model::{
-    BUNDLED_INSTANCE_ICONS, ContentType, DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord,
-    InstanceRecord, LoaderKind, StoreConfigRecord, StoreKind, StoreTrustTier,
+    ContentType, DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord, InstanceRecord,
+    JvmPreset, LoaderKind, PlaySession, StoreConfigRecord, StoreKind, StoreTrustTier,
 };
-pub use paths::{LauncherPaths, safe_join, write_file_atomic};
+pub use options::{
+    ArgumentOptions, GameOptions, JavaOptions, LaunchCommands, LinuxOptions, LogOptions,
+    MemoryOptions, OptionGroup, OwnOptions, TweakOptions, WindowMode, WindowOptions,
+};
+pub use parallel::in_parallel;
+pub use paths::{LauncherPaths, clean_file_name, safe_join, write_file_atomic};
 pub use theme::{RgbaColor, ThemeColors, ThemeManifest, ThemeRegistry, ThemeShape};
+pub use time::{day_starts, local_time, month_starts, parse_local_time, parse_rfc3339, unix_now};
 pub use version::McVersion;

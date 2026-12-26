@@ -25,16 +25,73 @@ XCVoxel is a public, open-source (`GPL-3.0-only`) Minecraft: Java Edition launch
 
 ## Workspace Map
 
+Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the interface and the command line.
+
 | Path | Responsibility |
 | :--- | :--- |
-| `crates/xcvoxel-core` | Shared domain models, `McVersion` parser/comparator (legacy + 26.x), paths & Portable Mode, config schema, `.toml` theme & locale loaders |
-| `crates/xcvoxel-db` | SQLite persistence (WAL mode, migrations, instances, groups, stores, metadata cache, playtime) |
-| `crates/xcvoxel-net` | Concurrent HTTP/2 downloader, per-host rate limiting, checksums, SQLite ETag cache, CAS blob store |
-| `crates/xcvoxel-meta` | Mojang Piston Meta v2 models, OS/arch/feature rule evaluator, offline-capable resolver |
-| `crates/xcvoxel-java` | Cross-platform JVM discovery and Mojang/Adoptium auto-provisioning (Java 8–25) |
-| `crates/xcvoxel-auth` | Microsoft OAuth2 Device Code/XBL/XSTS/MC auth, Offline UUID provider, OS Keyring vault |
-| `crates/xcvoxel-launch` | Instance preparation, safe natives extraction, JVM presets, 26.x GPU toggle, process runner & crash hints |
-| `crates/xcvoxel-ui` | Native GPUI (`gpui-kit`) desktop shell, XC Midnight Aqua theme bridge, views, async runtime bridge |
-| `themes/` | Bundled `.toml` themes (`midnight-aqua`, `abyss-oled`, `graphite-aqua`) |
-| `locales/` | Bundled translations (`en.toml`, `de.toml`) |
-| `docs/PLAN.md` | Master architecture & phased implementation roadmap |
+| `crates/xcvoxel-core` | Domain models, `McVersion`, paths and portable mode, config, options of games (`options.rs`), themes, translations, guarded ZIP access, atomic writes |
+| `crates/xcvoxel-db` | SQLite (WAL, migrations): instances, categories, stores, playtime, HTTP cache |
+| `crates/xcvoxel-net` | Downloads with progress, retries and checksums, rate limits per host, HTTP cache, blob store, signatures, whether there is a connection |
+| `crates/xcvoxel-meta` | Metadata of Minecraft and all mod loaders, installers of Forge and NeoForge, rules, launch profiles |
+| `crates/xcvoxel-java` | Finds Java and installs it from Mojang or Adoptium |
+| `crates/xcvoxel-auth` | Microsoft sign-in, offline accounts, profile and skins, keyring |
+| `crates/xcvoxel-launch` | Prepares and starts games, watches the process, explains crashes, sync groups |
+| `crates/xcvoxel-instance` | What is in an instance: mods and their metadata, content index, components, worlds, servers, screenshots, logs, `instance.toml` |
+| `crates/xcvoxel-store` | `StoreProvider`, registry and combined search, dependencies, updates, installing content |
+| `crates/xcvoxel-store-builtin` | Modrinth, CurseForge, FTB, ATLauncher, Technic, Hangar, GitHub, `xcstore-v1` |
+| `crates/xcvoxel-plugin` | Sandboxed QuickJS plugins |
+| `crates/xcvoxel-pack` | Reads, installs, updates and exports modpacks, copies instances of other launchers |
+| `crates/xcvoxel-update` | Signed releases of the launcher and how each kind of installation is replaced |
+| `crates/xcvoxel-app` | `Launcher`: everything the program can do, one method each |
+| `crates/xcvoxel-cli` | Command line and MCP server |
+| `crates/xcvoxel-ui` | The window, built with GPUI (`gpui-kit`) |
+| `xtask/` | `cargo xtask`: update keys, release files, list of licenses |
+| `assets/`, `themes/`, `locales/` | Icons, fonts and logo, bundled themes, translations |
+| `plugins/`, `sdk/` | Example plugins, types for plugin authors |
+| `packaging/` | Installer, desktop files, icons. How to publish: [`packaging/README.md`](packaging/README.md) |
+| `docs/PLAN.md`, `docs/specs/` | Architecture and what is open, formats for stores, plugins and instances |
+
+## Good to know
+
+- **Work can be cancelled at any await.** Files go into `Launcher::staging()` first, and new instances get their folder from `new_instance_dir()`, so nothing half done is left behind (`xcvoxel-app/src/unfinished.rs`). Steps that change an instance run in one `blocking` call to their end.
+- **CurseForge answers are never cached or saved.** Its terms forbid it.
+- **Nothing of Minecraft is part of the repository.** Icons with items and blocks are drawn on the user's computer (`xcvoxel-app/src/render.rs`, `game_pictures.rs`), skins are loaded from Mojang.
+- **Files of instances are deleted with `Deletion`** (`xcvoxel-app/src/deletion.rs`), and from the interface with `XcVoxelShell::delete`. Windows does not move a folder while a file manager shows something inside of it, so the entries are moved one by one then. Where there is no recycle bin, the user is asked first.
+- **Crashes are explained in two steps.** `xcvoxel-launch` reads the text (`crash.rs`, `trace.rs`, `messages.rs`) and knows nothing about installed mods. `xcvoxel-app/src/diagnosis.rs` adds them: who owns a class (`xcvoxel-instance/src/mod_classes.rs`), what changed, and how suspicious each mod is. A new kind of crash needs a `CrashKind`, a text in `locales/`, and a test with a real report.
+- **Buttons for actions that need the internet** get `.needs_internet(state)`, and errors are shown through `LauncherState::explain`.
+- **Official builds** get `XCVOXEL_UPDATE_URL`, `XCVOXEL_UPDATE_KEY` and `XCVOXEL_CURSEFORGE_API_KEY` at compile time. Without them, the launcher does not look for updates and asks users for their own CurseForge key. `XCVOXEL_MSA_CLIENT_ID` replaces the client id for the Microsoft sign-in.
+- **Tests that need the network** are ignored by default. Those in `xcvoxel-launch/tests/live_launch.rs` start real games:
+  ```bash
+  cargo test -p xcvoxel-launch --test live_launch fabric_26_4 -- --ignored --nocapture
+  ```
+
+## UI Crate Map (`crates/xcvoxel-ui/src`)
+
+| Path | Responsibility |
+| :--- | :--- |
+| `reorder.rs` | Moving entries of a list or grid with the mouse |
+| `list_keys.rs` | Moving through a list with the arrow keys and marking entries |
+| `middle_scroll.rs` | Scrolling with the middle mouse button |
+| `rich_text.rs` | Markdown and HTML of descriptions |
+| `state.rs` | `LauncherState`: everything the views show, without GPUI types where possible (unit tested) |
+| `shell.rs` | Root view, key bindings, jobs, background events, messages |
+| `main_window.rs` | Opens the window again while games run without it, restarts after an update |
+| `backend.rs` | Runs work on Tokio and brings results back to the views |
+| `chrome.rs` | Title bar with the way to the page, left rail |
+| `components.rs` | Shared building blocks (`pressable`, `pickable_entry`, `segmented`, `card`, `setting_row`, ...). Lengths go through `u(px)` so they follow the interface size. Use `button`, `switch`, `checkbox` and `MenuItem` instead of the library's, which have no pointing hand; Clippy checks that. Texts like "3 h ago" go through `time_ago` or `exact_time`, and things to choose from get their highlight with `hover_unless`. Menus are a `Menu`, which opens behind the three dots of a `more_button` and with a right click on the whole element. Lists get their scroll bar from `list_scrollbar`, which also makes the middle mouse button work, and `tiles_per_line` tells how many tiles fit |
+| `views/`, `dialogs/` | Pages and dialogs. `views/game_options.rs` shows the options of the launcher and of single instances, `views/diagnosis.rs` what a log says about problems, `views/culprit.rs` the search for the mod behind one |
+| `plates.rs`, `assets.rs`, `web_image.rs`, `theme_bridge.rs` | Voxel textures, embedded assets, pictures from the web, theme colors |
+| `keys.rs` | Shortcuts and what users changed about them |
+| `format.rs`, `file_choice.rs` | Times, sizes and counts as text, file dialogs |
+
+Design rules live in [`docs/PLAN.md`](docs/PLAN.md) section 6. In short: no page or button without a working feature behind it, green only for Play and running games, all text from `locales/`.
+
+### Looking at the UI without clicking yourself
+
+The `driver` feature reads commands from stdin and can take screenshots. Point it at a scratch data directory, never at real user data:
+
+```bash
+cargo build -p xcvoxel-ui --features driver
+printf 'wait 1500\nclick label:"Settings"\nwait 300\nscreenshot settings.png\nquit\n' |
+  XCVOXEL_DATA_DIR=/tmp/xcv-test GPUI_KIT_DRIVER=stdin GPUI_KIT_DRIVER_SIZE=1280x820 path/to/xcvoxel
+```

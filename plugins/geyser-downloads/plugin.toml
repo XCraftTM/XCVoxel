@@ -1,0 +1,17 @@
+id = "example.geyser-downloads"
+name = "GeyserMC Downloads"
+version = "1.0.0"
+api_version = 1
+description = "Development builds of Geyser, Floodgate and Hydraulic, straight from GeyserMC."
+authors = ["XCVoxel contributors"]
+homepage = "https://geysermc.org/download"
+entry = "index.js"
+kind = ["store"]
+
+[permissions]
+net_hosts = ["download.geysermc.org"]
+
+[store]
+name = "GeyserMC"
+accent_color = "#4FC3F7"
+content_types = ["mod"]

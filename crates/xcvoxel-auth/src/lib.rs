@@ -4,6 +4,7 @@
 pub mod error;
 pub mod msa;
 pub mod offline;
+pub mod profile;
 pub mod store;
 pub mod vault;
 
@@ -13,5 +14,6 @@ pub use msa::{
     poll_device_code, refresh_msa_token, resolve_msa_client_id, start_device_code,
 };
 pub use offline::{offline_launch_auth, offline_uuid};
+pub use profile::{PlayerProfile, ProfileCape, ProfileSkin};
 pub use store::{AccountKind, AccountManager, AccountRecord, LaunchAuth};
 pub use vault::{MemoryVault, OsKeyringVault, SecretVault};

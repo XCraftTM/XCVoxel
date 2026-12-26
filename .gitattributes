@@ -1,0 +1,8 @@
+# The same line endings on every system, as rustfmt expects.
+* text=auto eol=lf
+
+*.bmp binary
+*.icns binary
+*.ico binary
+*.png binary
+*.ttf binary

@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use xcvoxel_net::NetClient;
 
 use crate::error::{MetaError, MetaResult};
+use crate::maven::MavenCoord;
 use crate::rules::{Rule, RuleContext, rules_match};
 
 pub const MOJANG_VERSION_MANIFEST_V2: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+pub const MOJANG_LIBRARIES_BASE: &str = "https://libraries.minecraft.net";
 pub const MOJANG_RESOURCES_BASE: &str = "https://resources.download.minecraft.net";
 
 const MANIFEST_TTL_SECS: i64 = 10 * 60;
@@ -65,34 +67,9 @@ impl VersionDetails {
         }
         self.id.parse::<xcvoxel_core::McVersion>().map(|v| v.recommended_java_major()).unwrap_or(21)
     }
-
-    /// Resolve all enabled JVM arguments for the given rule context.
-    pub fn resolve_jvm_args(&self, ctx: &RuleContext) -> Vec<String> {
-        let Some(args) = &self.arguments else {
-            return default_legacy_jvm_args(ctx);
-        };
-        if args.jvm.is_empty() {
-            return default_legacy_jvm_args(ctx);
-        }
-        resolve_argument_entries(&args.jvm, ctx)
-    }
-
-    /// Resolve all enabled game arguments (supporting both modern `arguments.game` and legacy
-    /// `minecraftArguments` strings).
-    pub fn resolve_game_args(&self, ctx: &RuleContext) -> Vec<String> {
-        if let Some(args) = &self.arguments
-            && !args.game.is_empty()
-        {
-            return resolve_argument_entries(&args.game, ctx);
-        }
-        if let Some(legacy) = &self.minecraft_arguments {
-            return legacy.split_whitespace().map(str::to_string).collect();
-        }
-        Vec::new()
-    }
 }
 
-fn default_legacy_jvm_args(ctx: &RuleContext) -> Vec<String> {
+pub(crate) fn default_legacy_jvm_args(ctx: &RuleContext) -> Vec<String> {
     let mut args = Vec::new();
     if ctx.os == crate::rules::OsKind::Osx {
         args.push("-XstartOnFirstThread".to_string());
@@ -106,7 +83,10 @@ fn default_legacy_jvm_args(ctx: &RuleContext) -> Vec<String> {
     args
 }
 
-fn resolve_argument_entries(entries: &[ArgumentEntry], ctx: &RuleContext) -> Vec<String> {
+pub(crate) fn resolve_argument_entries(
+    entries: &[ArgumentEntry],
+    ctx: &RuleContext,
+) -> Vec<String> {
     let mut out = Vec::new();
     for entry in entries {
         match entry {
@@ -189,15 +169,46 @@ pub struct JavaVersionRef {
     pub major_version: u32,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A Maven library. Mojang lists exact files in `downloads`; loaders usually only name a
+/// repository in `url`, sometimes with checksums next to it.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Library {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downloads: Option<LibraryDownloads>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub natives: Option<HashMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<ExtractRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, rename = "MMC-absoluteUrl", skip_serializing_if = "Option::is_none")]
+    pub absolute_url: Option<String>,
+    /// `local`: the file lies in the instance's own `libraries` folder.
+    #[serde(default, rename = "MMC-hint", skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, rename = "MMC-filename", skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
+/// One file a library needs, resolved for the current platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryFile {
+    /// Path below the libraries folder.
+    pub path: String,
+    /// `None` when the file does not come from the network (made by an installer).
+    pub url: Option<String>,
+    pub sha1: Option<String>,
+    pub sha256: Option<String>,
+    pub size: Option<u64>,
 }
 
 impl Library {
@@ -205,39 +216,64 @@ impl Library {
         rules_match(&self.rules, ctx)
     }
 
-    pub fn primary_artifact(&self) -> Option<&LibraryArtifact> {
-        self.downloads.as_ref()?.artifact.as_ref()
+    /// The file lies next to the instance and is never downloaded.
+    pub fn is_local(&self) -> bool {
+        self.hint.as_deref() == Some("local")
     }
 
-    /// Return the legacy `classifiers` native artifact when `natives` specifies one for `ctx.os`.
-    pub fn legacy_native_artifact(&self, ctx: &RuleContext) -> Option<&LibraryArtifact> {
-        let natives = self.natives.as_ref()?;
-        let template = natives.get(ctx.os.mojang_name())?;
-        let classifier = template.replace("${arch}", ctx.arch.bits_str());
-        self.downloads.as_ref()?.classifiers.get(&classifier)
-    }
-
-    /// True when this Maven coordinate represents a modern (1.19+/26.x) separate natives JAR
-    /// such as `org.lwjgl:lwjgl:3.3.3:natives-windows`.
-    pub fn is_modern_natives_jar(&self) -> bool {
-        self.name.split(':').nth(3).is_some_and(|classifier| classifier.starts_with("natives-"))
-    }
-
-    /// Derive a Maven repository relative path from `group:artifact:version[:classifier]`.
-    pub fn maven_relative_path(&self) -> Option<String> {
-        let parts: Vec<&str> = self.name.split(':').collect();
-        if parts.len() < 3 {
+    /// The JAR for the class path. `None` for entries that only carry natives.
+    pub fn class_path_file(&self) -> Option<LibraryFile> {
+        let coord = MavenCoord::parse(&self.name)?;
+        if let Some(downloads) = &self.downloads {
+            if let Some(artifact) = &downloads.artifact {
+                return Some(artifact.to_file(&coord));
+            }
+            if !downloads.classifiers.is_empty() {
+                return None;
+            }
+        }
+        if self.natives.is_some() {
             return None;
         }
-        let group_path = parts[0].replace('.', "/");
-        let artifact = parts[1];
-        let version = parts[2];
-        let filename = if let Some(classifier) = parts.get(3) {
-            format!("{artifact}-{version}-{classifier}.jar")
-        } else {
-            format!("{artifact}-{version}.jar")
-        };
-        Some(format!("{group_path}/{artifact}/{version}/{filename}"))
+        Some(self.repository_file(&coord))
+    }
+
+    /// The natives archive for the current platform in the format used before Minecraft 1.19.
+    pub fn natives_file(&self, ctx: &RuleContext) -> Option<LibraryFile> {
+        let natives = self.natives.as_ref()?;
+        let template = natives
+            .get(&format!("{}-{}", ctx.os.mojang_name(), ctx.arch.mojang_name()))
+            .or_else(|| natives.get(ctx.os.mojang_name()))?;
+        let classifier = template.replace("${arch}", ctx.arch.bits_str());
+        let coord = MavenCoord::parse(&self.name)?.with_classifier(classifier.clone());
+        match &self.downloads {
+            Some(downloads) => {
+                downloads.classifiers.get(&classifier).map(|artifact| artifact.to_file(&coord))
+            }
+            None => Some(LibraryFile {
+                sha1: None,
+                sha256: None,
+                size: None,
+                ..self.repository_file(&coord)
+            }),
+        }
+    }
+
+    fn repository_file(&self, coord: &MavenCoord) -> LibraryFile {
+        let path = coord.path();
+        let url = self.absolute_url.clone().unwrap_or_else(|| {
+            let base = self.url.as_deref().filter(|url| !url.is_empty());
+            // Some old profiles still name repositories that only answer over HTTPS now.
+            let base = base.unwrap_or(MOJANG_LIBRARIES_BASE).trim_end_matches('/');
+            format!("{base}/{path}")
+        });
+        LibraryFile {
+            path,
+            url: Some(url),
+            sha1: self.sha1.clone(),
+            sha256: self.sha256.clone(),
+            size: self.size,
+        }
     }
 }
 
@@ -250,10 +286,27 @@ pub struct LibraryDownloads {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LibraryArtifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default)]
     pub sha1: String,
+    #[serde(default)]
     pub size: u64,
+    #[serde(default)]
     pub url: String,
+}
+
+impl LibraryArtifact {
+    fn to_file(&self, coord: &MavenCoord) -> LibraryFile {
+        let given = |text: &String| Some(text.clone()).filter(|text| !text.is_empty());
+        LibraryFile {
+            path: self.path.clone().unwrap_or_else(|| coord.path()),
+            url: given(&self.url),
+            sha1: given(&self.sha1),
+            sha256: None,
+            size: Some(self.size).filter(|size| *size > 0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -366,7 +419,46 @@ impl MojangMetaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::LaunchProfile;
     use crate::rules::{ArchKind, OsKind};
+
+    fn context(os: OsKind, arch: ArchKind) -> RuleContext {
+        RuleContext { os, arch, os_version: "10.0".into(), features: HashMap::new() }
+    }
+
+    #[test]
+    fn loader_style_libraries_resolve_to_repository_files() {
+        let plain: Library = serde_json::from_str(
+            r#"{"name": "net.fabricmc:fabric-loader:0.20.1", "url": "https://maven.fabricmc.net/",
+                "sha1": "ab", "size": 5}"#,
+        )
+        .expect("library");
+        let file = plain.class_path_file().expect("file");
+        assert_eq!(
+            file.url.as_deref(),
+            Some(
+                "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar"
+            )
+        );
+        assert_eq!((file.sha1.as_deref(), file.size), (Some("ab"), Some(5)));
+
+        let natives: Library = serde_json::from_str(
+            r#"{"name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4", "url": "https://maven.example.org/",
+                "natives": {"windows": "natives-windows-${arch}"}}"#,
+        )
+        .expect("library");
+        assert!(natives.class_path_file().is_none());
+        let file = natives.natives_file(&context(OsKind::Windows, ArchKind::X64)).expect("natives");
+        assert!(file.path.ends_with("lwjgl-platform-2.9.4-natives-windows-64.jar"));
+        assert!(natives.natives_file(&context(OsKind::Linux, ArchKind::X64)).is_none());
+
+        let made_by_installer: Library = serde_json::from_str(
+            r#"{"name": "net.minecraftforge:forge:1:client",
+                "downloads": {"artifact": {"path": "a/b.jar", "url": "", "sha1": "cd", "size": 1}}}"#,
+        )
+        .expect("library");
+        assert_eq!(made_by_installer.class_path_file().expect("file").url, None);
+    }
 
     #[test]
     fn parses_mc_26_4_1_jvm_arguments_and_java_25_requirement() {
@@ -439,18 +531,18 @@ mod tests {
             os_version: "10.0".into(),
             features: HashMap::new(),
         };
-        let jvm_args = details.resolve_jvm_args(&win_ctx);
+        let profile = LaunchProfile::from_vanilla(&details);
+        let jvm_args = profile.resolve_jvm_args(&win_ctx);
         assert!(jvm_args.contains(&"--enable-native-access=ALL-UNNAMED".to_string()));
         assert!(jvm_args.contains(&"-XX:StackShadowPages=32".to_string()));
         assert!(!jvm_args.contains(&"-XstartOnFirstThread".to_string()));
 
-        let game_args = details.resolve_game_args(&win_ctx);
+        let game_args = profile.resolve_game_args(&win_ctx);
         assert_eq!(
             game_args,
             vec!["--username", "${auth_player_name}", "--version", "${version_name}"]
         );
 
         assert!(details.libraries[0].is_allowed(&win_ctx));
-        assert!(details.libraries[0].is_modern_natives_jar());
     }
 }

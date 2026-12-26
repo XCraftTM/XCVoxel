@@ -80,12 +80,13 @@ impl LauncherPaths {
         self.cache_dir().join("blobs")
     }
 
-    pub fn meta_cache_dir(&self) -> PathBuf {
-        self.cache_dir().join("meta")
-    }
-
     pub fn image_cache_dir(&self) -> PathBuf {
         self.cache_dir().join("images")
+    }
+
+    /// Downloaded updates of the launcher itself.
+    pub fn update_dir(&self) -> PathBuf {
+        self.cache_dir().join("update")
     }
 
     pub fn runtimes_dir(&self) -> PathBuf {
@@ -104,6 +105,20 @@ impl LauncherPaths {
         self.root.join("locales")
     }
 
+    /// Images the user or a pack chose as instance icons.
+    pub fn icons_dir(&self) -> PathBuf {
+        self.root.join("icons")
+    }
+
+    pub fn skins_dir(&self) -> PathBuf {
+        self.root.join("skins")
+    }
+
+    /// Options and server lists shared by the instances of a sync group.
+    pub fn sync_dir(&self) -> PathBuf {
+        self.root.join("sync")
+    }
+
     pub fn instances_dir(&self) -> PathBuf {
         self.root.join("instances")
     }
@@ -115,12 +130,13 @@ impl LauncherPaths {
             self.assets_dir(),
             self.libraries_dir(),
             self.blobs_dir(),
-            self.meta_cache_dir(),
             self.image_cache_dir(),
             self.runtimes_dir(),
             self.plugins_dir(),
             self.themes_dir(),
             self.locales_dir(),
+            self.icons_dir(),
+            self.skins_dir(),
             self.instances_dir(),
         ];
         for dir in dirs {
@@ -128,6 +144,25 @@ impl LauncherPaths {
         }
         Ok(())
     }
+}
+
+/// The `.toml` files directly inside `dir`, sorted by name.
+pub(crate) fn toml_files(dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(Ok(entries)) = dir.map(fs::read_dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// A file name without what some systems do not allow in it. It may become empty.
+pub fn clean_file_name(name: &str) -> String {
+    let is_allowed = |c: char| !c.is_control() && !r#"<>:"/\|?*"#.contains(c);
+    let name: String = name.chars().map(|c| if is_allowed(c) { c } else { '-' }).collect();
+    name.trim_start().trim_end_matches(['.', ' ']).to_string()
 }
 
 /// Safely join a relative untrusted archive/manifest path under `base`, rejecting

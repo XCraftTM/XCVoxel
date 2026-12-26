@@ -1,0 +1,66 @@
+# Packages and releases
+
+| File | System | Updates itself |
+| :--- | :--- | :--- |
+| `xcvoxel_<version>_x64-setup.exe` | Windows, installed for one user account | yes |
+| `xcvoxel_<version>_x64_portable.zip` | Windows, keeps its data next to the program | yes |
+| `xcvoxel_<version>_x86_64.AppImage` | Linux | yes |
+| `xcvoxel_<version>_amd64.deb`, `xcvoxel-<version>-1.x86_64.rpm` | Debian, Ubuntu, Fedora, openSUSE | no, shows a hint |
+| `XCVoxel_<version>_universal.dmg` | macOS 12 and later, Apple and Intel processors | yes |
+
+Every package contains the launcher (`xcvoxel`) and the command line (`xcvoxel-cli`).
+
+## Build a package yourself
+
+```bash
+cargo install cargo-packager --version 0.11.8 --locked
+mkdir -p dist
+cargo xtask licenses dist/LICENSES.txt
+cargo build --release -p xcvoxel-ui -p xcvoxel-cli
+cargo packager --release --formats nsis --packages xcvoxel-ui     # or deb, appimage, dmg
+cargo xtask portable --programs target/release --with LICENSE dist/portable.zip
+```
+
+The settings are in `crates/xcvoxel-ui/Cargo.toml` under `package.metadata.packager`. Packages you
+build yourself do not look for updates, because they do not know a key (see below).
+
+## Set up updates once
+
+Each release has a file `update.json` that names the version, the packages and their checksums. It
+is signed, and the launcher only accepts releases with the right signature.
+
+1. Create the key pair: `cargo xtask keygen update.key`
+2. In the settings of the repository on GitHub, open *Secrets and variables → Actions* and add
+   - the variable `XCVOXEL_UPDATE_KEY` with the public key that the command printed,
+   - the secret `XCVOXEL_UPDATE_PRIVATE_KEY` with the content of `update.key`.
+3. Store `update.key` in a safe place outside of the repository, for example in a password manager.
+   Without it, launchers that are already installed cannot get another update.
+
+## CurseForge without entering a key
+
+CurseForge only answers requests with a key. Users can enter their own one in the settings. To
+spare them that, a key for XCVoxel can be built into the packages:
+
+1. [Apply for a key](https://support.curseforge.com/en/support/solutions/articles/9000208346-about-the-curseforge-api-and-how-to-apply-for-a-key)
+   for XCVoxel. CurseForge looks at the project and answers by mail.
+2. Add it to the secrets of the repository as `XCVOXEL_CURSEFORGE_API_KEY`. It must not appear in
+   the source code, and the terms do not allow to use the key of another project.
+
+## Publish a version
+
+1. Raise `version` in `Cargo.toml`, run `cargo check`, and give the notes under `Unreleased` in
+   `CHANGELOG.md` a heading like `## [1.2.0] - 2027-01-31`.
+2. Commit, then tag and push: `git tag v1.2.0 && git push origin main v1.2.0`
+3. The workflow [`release.yml`](../.github/workflows/release.yml) builds the packages and creates a
+   draft release. Look through it and publish it. From then on, launchers offer the update.
+
+## Signatures of Windows and macOS
+
+The packages carry no paid certificate. Windows SmartScreen shows a warning for new versions, and
+macOS wants the first start confirmed under *System Settings → Privacy & Security*.
+
+## Icons
+
+`packaging/icons` is made from `assets/brand/logo.svg` and `app-icon-macos.svg` in the same folder
+with [`resvg`](https://github.com/linebender/resvg), for example
+`resvg -w 256 -h 256 logo.svg 256x256.png`.

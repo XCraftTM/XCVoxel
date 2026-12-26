@@ -1,5 +1,6 @@
 [package]
 name = "xcvoxel-ui"
+description = "Launcher for Minecraft: Java Edition"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,21 +13,125 @@ publish.workspace = true
 name = "xcvoxel"
 path = "src/main.rs"
 
+[features]
+# In-process UI driver for screenshots and scripted UI checks (debug builds only).
+driver = ["gpui-kit/driver"]
+
 [dependencies]
-anyhow.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
+markdown.workspace = true
+regex.workspace = true
 rust-embed.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-uuid.workspace = true
+xcvoxel-app.workspace = true
 xcvoxel-auth.workspace = true
 xcvoxel-core.workspace = true
 xcvoxel-db.workspace = true
+xcvoxel-instance.workspace = true
 xcvoxel-java.workspace = true
 xcvoxel-launch.workspace = true
 xcvoxel-meta.workspace = true
 xcvoxel-net.workspace = true
+xcvoxel-pack.workspace = true
+xcvoxel-plugin.workspace = true
+xcvoxel-store.workspace = true
+xcvoxel-store-builtin.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
+
+# Installers and packages, see packaging/README.md. Paths start in this folder.
+[package.metadata.packager]
+product-name = "XCVoxel"
+identifier = "dev.xcrafttm.xcvoxel"
+publisher = "XCraftTM"
+homepage = "https://github.com/XCraftTM/XCVoxel"
+copyright = "GPL-3.0-only"
+category = "Game"
+out-dir = "../../dist"
+binaries = [{ path = "xcvoxel", main = true }, { path = "xcvoxel-cli" }]
+icons = ["../../packaging/icons/*"]
+resources = [
+    { src = "../../LICENSE", target = "LICENSE" },
+    { src = "../../THIRD_PARTY_NOTICES.md", target = "THIRD_PARTY_NOTICES.md" },
+    { src = "../../dist/LICENSES.txt", target = "LICENSES.txt" },
+]
+# Links of the stores are left to their own apps.
+deep-link-protocols = [{ schemes = ["xcvoxel"], name = "XCVoxel" }]
+
+[[package.metadata.packager.file-associations]]
+extensions = ["mrpack"]
+name = "XCVoxel.mrpack"
+description = "Modrinth modpack"
+mime-type = "application/x-modrinth-modpack+zip"
+
+[[package.metadata.packager.file-associations]]
+extensions = ["xcvpack"]
+name = "XCVoxel.xcvpack"
+description = "XCVoxel modpack"
+mime-type = "application/x-xcvoxel-pack+zip"
+
+[[package.metadata.packager.file-associations]]
+extensions = ["xcvplugin"]
+name = "XCVoxel.xcvplugin"
+description = "XCVoxel plugin"
+mime-type = "application/x-xcvoxel-plugin+zip"
+
+[package.metadata.packager.nsis]
+template = "../../packaging/windows/installer.nsi"
+installer-icon = "../../packaging/icons/xcvoxel.ico"
+sidebar-image = "../../packaging/windows/sidebar.bmp"
+header-image = "../../packaging/windows/header.bmp"
+
+[package.metadata.packager.deb]
+section = "games"
+desktop-template = "../../packaging/linux/xcvoxel.desktop"
+depends = [
+    "libc6",
+    "libfontconfig1",
+    "libfreetype6",
+    "libwayland-client0",
+    "libxcb1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+]
+
+[package.metadata.packager.deb.files]
+"../../packaging/linux/xcvoxel-mime.xml" = "usr/share/mime/packages/xcvoxel.xml"
+"../../packaging/linux/dev.xcrafttm.xcvoxel.metainfo.xml" = "usr/share/metainfo/dev.xcrafttm.xcvoxel.metainfo.xml"
+
+[package.metadata.packager.appimage.files]
+"../../packaging/linux/xcvoxel-mime.xml" = "usr/share/mime/packages/xcvoxel.xml"
+"../../packaging/linux/dev.xcrafttm.xcvoxel.metainfo.xml" = "usr/share/metainfo/dev.xcrafttm.xcvoxel.metainfo.xml"
+
+[package.metadata.packager.macos]
+minimum-system-version = "12.0"
+# Without a certificate, programs for Apple's processors still need a signature.
+signing-identity = "-"
+
+[package.metadata.generate-rpm]
+name = "xcvoxel"
+assets = [
+    { source = "target/release/xcvoxel", dest = "/usr/bin/xcvoxel", mode = "755" },
+    { source = "target/release/xcvoxel-cli", dest = "/usr/bin/xcvoxel-cli", mode = "755" },
+    { source = "../../packaging/linux/xcvoxel.desktop", dest = "/usr/share/applications/xcvoxel.desktop", mode = "644" },
+    { source = "../../packaging/linux/xcvoxel-mime.xml", dest = "/usr/share/mime/packages/xcvoxel.xml", mode = "644" },
+    { source = "../../packaging/linux/dev.xcrafttm.xcvoxel.metainfo.xml", dest = "/usr/share/metainfo/dev.xcrafttm.xcvoxel.metainfo.xml", mode = "644" },
+    { source = "../../packaging/icons/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/xcvoxel.png", mode = "644" },
+    { source = "../../packaging/icons/64x64.png", dest = "/usr/share/icons/hicolor/64x64/apps/xcvoxel.png", mode = "644" },
+    { source = "../../packaging/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/xcvoxel.png", mode = "644" },
+    { source = "../../packaging/icons/256x256.png", dest = "/usr/share/icons/hicolor/256x256/apps/xcvoxel.png", mode = "644" },
+    { source = "../../packaging/icons/512x512.png", dest = "/usr/share/icons/hicolor/512x512/apps/xcvoxel.png", mode = "644" },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/xcvoxel/LICENSE", mode = "644" },
+    { source = "../../THIRD_PARTY_NOTICES.md", dest = "/usr/share/licenses/xcvoxel/THIRD_PARTY_NOTICES.md", mode = "644" },
+    { source = "../../dist/LICENSES.txt", dest = "/usr/share/licenses/xcvoxel/LICENSES.txt", mode = "644" },
+]

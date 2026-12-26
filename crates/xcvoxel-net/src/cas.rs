@@ -1,5 +1,6 @@
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use std::{fs, io};
 
 use crate::error::{NetError, NetResult};
 use crate::hash::{ExpectedHash, verify_file};
@@ -34,8 +35,12 @@ impl CasStore {
                 .map_err(|source| NetError::Io { path: parent.to_path_buf(), source })?;
         }
         if dest.exists() {
-            let _ = fs::remove_file(source_path);
-            return Ok(dest);
+            if verify_file(&dest, hash)? {
+                let _ = fs::remove_file(source_path);
+                return Ok(dest);
+            }
+            // A damaged blob (for example edited through a hardlink) is replaced.
+            let _ = fs::remove_file(&dest);
         }
         if fs::rename(source_path, &dest).is_err() {
             fs::copy(source_path, &dest)
@@ -69,6 +74,29 @@ impl CasStore {
             .map_err(|source| NetError::Io { path: dest.to_path_buf(), source })?;
         Ok(())
     }
+
+    /// Files that nothing links to any more, such as those of deleted instances, with their
+    /// sizes. Files that came after `before` are left out, as somebody may be about to use them.
+    pub fn unused(&self, before: SystemTime) -> Vec<(PathBuf, u64)> {
+        let files = xcvoxel_core::list_files(&self.root).unwrap_or_default();
+        let is_unused = |(_, path): (String, PathBuf)| {
+            let meta = fs::metadata(&path).ok()?;
+            let is_old = meta.modified().is_ok_and(|at| at < before);
+            (is_old && link_count(&path, &meta).ok()? == 1).then_some((path, meta.len()))
+        };
+        files.into_iter().filter_map(is_unused).collect()
+    }
+}
+
+#[cfg(unix)]
+fn link_count(_: &Path, meta: &fs::Metadata) -> io::Result<u64> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(meta))
+}
+
+#[cfg(windows)]
+fn link_count(path: &Path, _: &fs::Metadata) -> io::Result<u64> {
+    let file = winapi_util::Handle::from_path(path)?;
+    Ok(winapi_util::file::information(&file)?.number_of_links())
 }
 
 #[cfg(test)]
@@ -93,5 +121,36 @@ mod tests {
         let dest = tmp.path().join("out/library.jar");
         CasStore::materialize(&blob, &dest, true).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), data);
+    }
+
+    #[test]
+    fn only_old_files_without_other_links_are_unused() {
+        let tmp = TempDir::new().unwrap();
+        let cas = CasStore::new(tmp.path().join("blobs"));
+        let blobs = [b"used", b"free"].map(|data| {
+            let expected = ExpectedHash::sha1(hash_bytes(data, HashAlgorithm::Sha1));
+            let staging = tmp.path().join("staging.tmp");
+            fs::write(&staging, data).unwrap();
+            cas.commit_file(&staging, &expected).unwrap()
+        });
+        fs::hard_link(&blobs[0], tmp.path().join("mod.jar")).unwrap();
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(cas.unused(SystemTime::now() - minute), []);
+        assert_eq!(cas.unused(SystemTime::now() + minute), [(blobs[1].clone(), 4)]);
+    }
+
+    #[test]
+    fn a_damaged_blob_is_replaced() {
+        let tmp = TempDir::new().unwrap();
+        let cas = CasStore::new(tmp.path().join("blobs"));
+        let expected = ExpectedHash::sha1(hash_bytes(b"good", HashAlgorithm::Sha1));
+        let blob = cas.blob_path(&expected);
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(&blob, b"bad").unwrap();
+
+        let staging = tmp.path().join("staging.tmp");
+        fs::write(&staging, b"good").unwrap();
+        cas.commit_file(&staging, &expected).unwrap();
+        assert_eq!(fs::read(&blob).unwrap(), b"good");
     }
 }

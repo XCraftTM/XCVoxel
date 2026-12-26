@@ -1,0 +1,290 @@
+//! Modpacks: installing, updating and sharing.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use xcvoxel_core::{ContentType, InstanceRecord, StoreKind};
+use xcvoxel_net::DownloadProgress;
+use xcvoxel_pack::{
+    DownloadedPack, ExportOptions, ExportSource, InstallRequest, InstalledPack, PreparedPack,
+    download_pack, export_instance, prepare_store_pack, read_pack, read_pack_url,
+};
+use xcvoxel_store::{InstanceDirs, ReleaseChannel, Target, Version};
+
+use crate::error::{AppError, AppResult, blocking, blocking_while_wanted};
+use crate::instances::{ICON_SIZE, NewInstance};
+use crate::launcher::Launcher;
+use crate::unfinished::Unfinished;
+
+/// What the user decided before installing a pack.
+#[derive(Debug, Clone, Default)]
+pub struct PackOptions {
+    /// Empty for the pack's name.
+    pub name: String,
+    pub group: String,
+    /// Paths of optional files that are not wanted.
+    pub declined: HashSet<String>,
+}
+
+impl Launcher {
+    /// Load the description of a pack from a store. Nothing is installed yet.
+    pub async fn prepare_store_pack(
+        &self,
+        store_id: &str,
+        project_id: &str,
+        version_id: &str,
+    ) -> AppResult<PreparedPack> {
+        let registry = self.registry();
+        Ok(prepare_store_pack(&registry, self.net(), store_id, project_id, version_id).await?)
+    }
+
+    /// Read a pack from a file, a folder or the address of a `pack.toml`.
+    pub async fn read_pack(&self, source: &str) -> AppResult<PreparedPack> {
+        let registry = self.registry();
+        if source.starts_with("https://") || source.starts_with("http://") {
+            return Ok(read_pack_url(source, self.net(), &registry).await?);
+        }
+        Ok(read_pack(Path::new(source), &registry).await?)
+    }
+
+    /// Install a pack as a new instance. If it fails or is cancelled, nothing is left behind.
+    pub async fn install_pack<P>(
+        &self,
+        mut pack: PreparedPack,
+        options: PackOptions,
+        on_progress: P,
+    ) -> AppResult<(InstanceRecord, InstalledPack)>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+    {
+        let name = match options.name.trim() {
+            "" => pack.plan.name.clone(),
+            name => name.to_string(),
+        };
+        let icon = pack.icon.take().and_then(|raw| self.add_picture(&raw, ICON_SIZE).ok());
+        let mut record = self.new_record(NewInstance {
+            name,
+            group: options.group,
+            mc_version: pack.plan.mc_version.clone(),
+            loader: pack.plan.loader,
+            loader_version: pack.plan.loader_version.clone(),
+            icon_key: icon.clone().unwrap_or_default(),
+            graphics: None,
+        })?;
+        let folder = self.new_instance_dir(&record)?;
+        let (staging, pack) =
+            self.download_pack(&record, pack, options.declined, on_progress).await?;
+        let launcher = self.clone();
+        blocking_while_wanted(move |is_wanted| {
+            let _staging = staging;
+            let installed = pack.install(is_wanted)?;
+            take_versions(&mut record, &installed);
+            // Technic packs only tell their loader once they are unpacked.
+            record.icon_key = InstanceRecord::resolved_icon_key(icon.as_deref(), record.loader);
+            launcher.remember_manual(&record, &installed.manual)?;
+            if !is_wanted() {
+                return Err(AppError::Cancelled);
+            }
+            launcher.db().ensure_group(&record.group_name)?;
+            launcher.save_record(&record)?;
+            folder.finish();
+            Ok((record, installed))
+        })
+        .await
+    }
+
+    /// Install another version of a pack over an existing instance. Cancelling it leaves either
+    /// the old or the new version, but nothing in between.
+    pub async fn update_pack<P>(
+        &self,
+        id: &str,
+        pack: PreparedPack,
+        on_progress: P,
+    ) -> AppResult<InstalledPack>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+    {
+        if self.is_active(id) {
+            return Err(AppError::AlreadyRunning);
+        }
+        let record = self.instance(id)?;
+        let (staging, pack) =
+            self.download_pack(&record, pack, HashSet::new(), on_progress).await?;
+        let launcher = self.clone();
+        blocking_while_wanted(move |is_wanted| {
+            let _staging = staging;
+            let installed = pack.install(is_wanted)?;
+            launcher.edit_instance(&record.id, |record| take_versions(record, &installed))?;
+            launcher.remember_manual(&record, &installed.manual)?;
+            Ok(installed)
+        })
+        .await
+    }
+
+    async fn download_pack<P>(
+        &self,
+        record: &InstanceRecord,
+        pack: PreparedPack,
+        declined: HashSet<String>,
+        on_progress: P,
+    ) -> AppResult<(Unfinished, DownloadedPack)>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+    {
+        let staging = self.staging()?;
+        let dirs = InstanceDirs {
+            instance: &self.instance_dir(record),
+            game: &self.game_dir(record),
+            staging: staging.path(),
+        };
+        let request =
+            InstallRequest { net: self.net(), dirs, concurrency: self.concurrency(), declined };
+        let downloaded = download_pack(request, pack, on_progress).await?;
+        Ok((staging, downloaded))
+    }
+
+    /// Versions of the pack an instance was made from, newest first.
+    pub async fn pack_versions(&self, inst: &InstanceRecord) -> AppResult<Vec<Version>> {
+        let Some(link) = self.settings(inst)?.pack.filter(|link| !link.project_id.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let registry = self.registry();
+        let store = registry.get(&link.store_id)?;
+        let content = ContentType::Modpack;
+        Ok(store.versions(&link.project_id, content, &Target::default()).await?)
+    }
+
+    /// The newest version of the instance's pack, if it is not installed yet.
+    pub async fn pack_update(&self, inst: &InstanceRecord) -> AppResult<Option<Version>> {
+        let Some(link) = self.settings(inst)?.pack else { return Ok(None) };
+        let versions = self.pack_versions(inst).await?;
+        let current = versions.iter().position(|version| version.id == link.version_id);
+        let on_pre_release =
+            current.is_some_and(|index| versions[index].channel < ReleaseChannel::Release);
+        let newer = versions.into_iter().take(current.unwrap_or(usize::MAX));
+        Ok(newer
+            .into_iter()
+            .find(|version| on_pre_release || version.channel == ReleaseChannel::Release))
+    }
+
+    /// Write an instance to a pack file.
+    pub async fn export_instance(
+        &self,
+        inst: &InstanceRecord,
+        options: ExportOptions,
+        target: PathBuf,
+    ) -> AppResult<()> {
+        let source = ExportSource {
+            instance_dir: self.instance_dir(inst),
+            game_dir: self.game_dir(inst),
+            mc_version: inst.mc_version.clone(),
+            loader: inst.loader,
+            loader_version: self.exact_loader_version(inst).await?,
+            icon: self.icon_file(&inst.icon_key),
+            stores: self.store_names()?,
+        };
+        blocking(move || Ok(export_instance(&source, &options, &target)?)).await
+    }
+
+    /// The loader build an instance uses, also when it follows the recommended one.
+    pub async fn exact_loader_version(&self, inst: &InstanceRecord) -> AppResult<Option<String>> {
+        if inst.loader == xcvoxel_core::LoaderKind::Vanilla || inst.loader_version.is_some() {
+            return Ok(inst.loader_version.clone());
+        }
+        let versions =
+            xcvoxel_meta::loader_versions(self.net(), inst.loader, &inst.mc_version).await?;
+        Ok(xcvoxel_meta::preferred_version(&versions).map(|version| version.version.clone()))
+    }
+
+    /// Whether a store offers modpacks at all, to decide which stores to show.
+    pub fn offers(&self, kind: StoreKind, content: ContentType) -> bool {
+        let registry = self.registry();
+        registry
+            .all()
+            .iter()
+            .any(|store| store.info().kind == kind && store.info().content_types.contains(&content))
+    }
+}
+
+fn take_versions(record: &mut InstanceRecord, installed: &InstalledPack) {
+    record.mc_version.clone_from(&installed.mc_version);
+    record.loader = installed.loader;
+    record.loader_version.clone_from(&installed.loader_version);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use xcvoxel_core::{LoaderKind, ZipBuilder};
+    use xcvoxel_pack::ExportFormat;
+
+    use super::*;
+    use crate::instances::tests::{fabric, launcher};
+
+    #[tokio::test]
+    async fn packs_become_instances_or_leave_nothing_behind() {
+        let (tmp, launcher) = launcher();
+        let inst = launcher.create_instance(NewInstance {
+            loader_version: Some("0.16.9".into()),
+            ..fabric("Original")
+        });
+        let inst = inst.expect("create");
+        let config = launcher.game_dir(&inst).join("config");
+        fs::create_dir_all(&config).expect("dir");
+        fs::write(config.join("a.toml"), "a").expect("file");
+        let target = tmp.path().join("pack.mrpack");
+        let options = ExportOptions {
+            format: ExportFormat::Mrpack,
+            name: "Shared".into(),
+            version: "1".into(),
+            summary: String::new(),
+            selected: vec!["config".into()],
+        };
+        launcher.export_instance(&inst, options, target.clone()).await.expect("export");
+
+        let pack = launcher.read_pack(&target.to_string_lossy()).await.expect("read");
+        let (made, _) =
+            launcher.install_pack(pack, PackOptions::default(), |_| {}).await.expect("install");
+        assert_eq!((made.name.as_str(), made.loader), ("Shared", LoaderKind::Fabric));
+        assert_eq!(made.loader_version.as_deref(), Some("0.16.9"));
+        assert!(launcher.game_dir(&made).join("config/a.toml").is_file());
+
+        // A file cannot be a folder as well, so unpacking stops half way.
+        let broken = tmp.path().join("broken.mrpack");
+        let mut zip = ZipBuilder::create(&broken).expect("zip");
+        let index = json!({ "formatVersion": 1, "game": "minecraft", "versionId": "1", "name": "B",
+            "dependencies": { "minecraft": "1.21.1" }, "files": [] });
+        zip.add_bytes("modrinth.index.json", index.to_string().as_bytes()).expect("entry");
+        zip.add_bytes("overrides/a", b"file").expect("entry");
+        zip.add_bytes("overrides/a/b", b"file").expect("entry");
+        zip.finish().expect("finish");
+        let before = launcher.instances().expect("list").len();
+        let folders = fs::read_dir(launcher.paths().instances_dir()).expect("dir").count();
+        let pack = launcher.read_pack(&broken.to_string_lossy()).await.expect("read");
+        assert!(launcher.install_pack(pack, PackOptions::default(), |_| {}).await.is_err());
+        assert_eq!(launcher.instances().expect("list").len(), before);
+        let after = fs::read_dir(launcher.paths().instances_dir()).expect("dir").count();
+        assert_eq!(after, folders);
+
+        // Cancelled while it is unpacked on another thread, which goes on for a moment.
+        let pack = launcher.read_pack(&target.to_string_lossy()).await.expect("read");
+        let work = launcher.install_pack(pack, PackOptions::default(), |_| {});
+        assert!(tokio::time::timeout(Duration::ZERO, work).await.is_err());
+        let is_clean = || {
+            let dir = launcher.paths().instances_dir();
+            fs::read_dir(dir).expect("dir").count() == folders
+        };
+        for _ in 0..100 {
+            if is_clean() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(is_clean());
+        assert_eq!(launcher.instances().expect("list").len(), before);
+    }
+}

@@ -4,11 +4,6 @@ pub type AuthResult<T> = Result<T, AuthError>;
 
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error(
-        "Microsoft sign-in requires an Azure Client ID. Configure one in Settings -> Accounts (or build with XCVOXEL_MSA_CLIENT_ID), or add an Offline account."
-    )]
-    MissingMsaClientId,
-
     #[error("invalid username '{0}': expected 1-16 characters")]
     InvalidUsername(String),
 
@@ -31,7 +26,7 @@ pub enum AuthError {
     XboxLive { code: u64, message: String },
 
     #[error(
-        "Minecraft Services rejected this app registration (HTTP 403). Official Minecraft OAuth approval (aka.ms/mce-reviewappid) is required for the configured Azure Client ID."
+        "Microsoft accepted the sign-in, but Mojang has not approved this launcher's client ID yet (aka.ms/mce-reviewappid). Use an offline account until then."
     )]
     AppNotApproved,
 

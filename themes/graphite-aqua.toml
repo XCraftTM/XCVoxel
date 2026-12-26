@@ -1,36 +1,38 @@
 id = "graphite-aqua"
 name = "XC Graphite Aqua"
-description = "Neutral dark graphite panels with crisp Aqua accents"
+description = "Neutral graphite with Aqua accents"
 base = "dark"
 
 [colors]
-bg_void = "#0F1012"
-bg_base = "#141518"
-bg_surface = "#1B1D21"
-bg_elevated = "#23262C"
-bg_input = "#2A2E35"
+# Surfaces from back to front: window frame, page, card, hover or popover, control.
+bg_void = "#111215"
+bg_base = "#1A1C20"
+bg_surface = "#24272C"
+bg_elevated = "#2E3239"
+bg_input = "#3A3F48"
 
-border_subtle = "#ECEFF212"
-border_default = "#ECEFF21C"
-border_strong = "#ECEFF22E"
+border_subtle = "#DCE6F014"
+border_default = "#DCE6F020"
+border_strong = "#DCE6F03D"
 
 accent_aqua = "#00D8F0"
-accent_aqua_hover = "#33E4F8"
-accent_aqua_soft = "#00D8F01A"
-accent_blue = "#4EA8DE"
+accent_aqua_hover = "#4DE6F7"
+accent_aqua_soft = "#00D8F024"
+accent_blue = "#5AB4EE"
 
-status_play = "#3DD68C"
-status_play_hover = "#52E09B"
-status_warn = "#E5A93B"
-status_danger = "#E5536B"
-status_info = "#4EA8DE"
+# Green is reserved for "Play" and running games.
+status_play = "#2EE67A"
+status_play_hover = "#62F09C"
+status_warn = "#F0B44C"
+status_danger = "#F2647E"
+status_info = "#5AB4EE"
 
-text_primary = "#EAECEF"
-text_secondary = "#A1A8B0"
-text_muted = "#737B84"
+text_primary = "#EEF0F3"
+text_secondary = "#B0B7C0"
+text_muted = "#949CA6"
 text_on_accent = "#071418"
 
 [shape]
 radius_sm = 6.0
-radius_md = 8.0
-radius_lg = 12.0
+radius_md = 10.0
+radius_lg = 14.0

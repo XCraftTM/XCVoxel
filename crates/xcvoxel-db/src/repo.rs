@@ -1,11 +1,10 @@
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use xcvoxel_core::{
     DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord, InstanceRecord, LoaderKind,
-    StoreConfigRecord, StoreKind, StoreTrustTier,
+    PlaySession, StoreConfigRecord, StoreKind, StoreTrustTier, unix_now,
 };
 
 use crate::error::{DbError, DbResult};
@@ -19,6 +18,8 @@ pub struct HttpCacheEntry {
     pub body: Vec<u8>,
     pub fetched_at: i64,
     pub expires_at: i64,
+    /// When the answer may be deleted. `None` keeps it, because it is needed to play offline.
+    pub delete_after: Option<i64>,
 }
 
 /// Embedded SQLite database wrapper for XCVoxel launcher state.
@@ -55,7 +56,6 @@ impl Database {
             id: &'static str,
             name: &'static str,
             kind: StoreKind,
-            base_url: Option<&'static str>,
             enabled: bool,
             priority: i32,
             accent: &'static str,
@@ -67,7 +67,6 @@ impl Database {
                 id: "modrinth",
                 name: "Modrinth",
                 kind: StoreKind::BuiltinModrinth,
-                base_url: Some("https://api.modrinth.com"),
                 enabled: true,
                 priority: 10,
                 accent: "#1BD96A",
@@ -76,7 +75,6 @@ impl Database {
                 id: "curseforge",
                 name: "CurseForge",
                 kind: StoreKind::BuiltinCurseForge,
-                base_url: Some("https://api.curseforge.com"),
                 enabled: true,
                 priority: 20,
                 accent: "#F16436",
@@ -85,7 +83,6 @@ impl Database {
                 id: "ftb",
                 name: "Feed The Beast",
                 kind: StoreKind::BuiltinFtb,
-                base_url: Some("https://api.feed-the-beast.com"),
                 enabled: false,
                 priority: 30,
                 accent: "#00AEEF",
@@ -94,7 +91,6 @@ impl Database {
                 id: "atlauncher",
                 name: "ATLauncher",
                 kind: StoreKind::BuiltinAtLauncher,
-                base_url: Some("https://api.atlauncher.com"),
                 enabled: false,
                 priority: 40,
                 accent: "#8CC63F",
@@ -103,7 +99,6 @@ impl Database {
                 id: "technic",
                 name: "Technic / Solder",
                 kind: StoreKind::BuiltinTechnic,
-                base_url: Some("https://api.technicpack.net"),
                 enabled: false,
                 priority: 50,
                 accent: "#3B82F6",
@@ -112,7 +107,6 @@ impl Database {
                 id: "hangar",
                 name: "Hangar (PaperMC)",
                 kind: StoreKind::BuiltinHangar,
-                base_url: Some("https://hangar.papermc.io/api/v1"),
                 enabled: false,
                 priority: 60,
                 accent: "#38BDF8",
@@ -121,7 +115,6 @@ impl Database {
                 id: "github-releases",
                 name: "GitHub Releases",
                 kind: StoreKind::BuiltinGitHub,
-                base_url: Some("https://api.github.com"),
                 enabled: false,
                 priority: 70,
                 accent: "#9AB0BC",
@@ -131,13 +124,12 @@ impl Database {
         for spec in defaults {
             self.conn.execute(
                 "INSERT OR IGNORE INTO stores
-                    (id, name, kind, base_url, enabled, priority, trust_tier, accent_color, config_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9)",
+                    (id, name, kind, enabled, priority, trust_tier, accent_color, config_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '{}', ?8)",
                 params![
                     spec.id,
                     spec.name,
                     spec.kind.as_str(),
-                    spec.base_url,
                     i32::from(spec.enabled),
                     spec.priority,
                     StoreTrustTier::BuiltIn.as_str(),
@@ -294,8 +286,8 @@ impl Database {
             "INSERT INTO instances (
                 id, slug, name, group_name, sort_order, mc_version, loader, loader_version,
                 graphics_backend, icon_path, playtime_secs, last_played_at,
-                created_at, updated_at, pinned
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                created_at, updated_at, pinned, plate, banner
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 slug = excluded.slug,
                 name = excluded.name,
@@ -309,7 +301,9 @@ impl Database {
                 playtime_secs = excluded.playtime_secs,
                 last_played_at = excluded.last_played_at,
                 updated_at = excluded.updated_at,
-                pinned = excluded.pinned",
+                pinned = excluded.pinned,
+                plate = excluded.plate,
+                banner = excluded.banner",
             params![
                 inst.id,
                 inst.slug,
@@ -326,6 +320,8 @@ impl Database {
                 inst.created_at,
                 inst.updated_at,
                 i32::from(inst.pinned),
+                inst.plate,
+                inst.banner,
             ],
         )?;
         Ok(())
@@ -335,7 +331,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, slug, name, group_name, sort_order, mc_version, loader, loader_version,
                     graphics_backend, icon_path, playtime_secs, last_played_at,
-                    created_at, updated_at, pinned
+                    created_at, updated_at, pinned, plate, banner
              FROM instances
              ORDER BY group_name ASC, sort_order ASC, name COLLATE NOCASE ASC",
         )?;
@@ -353,7 +349,7 @@ impl Database {
             .query_row(
                 "SELECT id, slug, name, group_name, sort_order, mc_version, loader, loader_version,
                         graphics_backend, icon_path, playtime_secs, last_played_at,
-                        created_at, updated_at, pinned
+                        created_at, updated_at, pinned, plate, banner
                  FROM instances WHERE id = ?1",
                 params![id],
                 map_instance_row,
@@ -409,19 +405,6 @@ impl Database {
         Ok(())
     }
 
-    /// Update an instance's icon key, enforcing that it is always non-empty.
-    pub fn set_instance_icon(&self, id: &str, icon_key: &str) -> DbResult<bool> {
-        let Some(inst) = self.get_instance(id)? else {
-            return Ok(false);
-        };
-        let resolved = InstanceRecord::resolved_icon_key(Some(icon_key), inst.loader);
-        let changed = self.conn.execute(
-            "UPDATE instances SET icon_path = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, resolved, unix_now()],
-        )?;
-        Ok(changed > 0)
-    }
-
     pub fn set_instance_pinned(&self, id: &str, pinned: bool) -> DbResult<bool> {
         let changed = self.conn.execute(
             "UPDATE instances SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
@@ -457,6 +440,22 @@ impl Database {
             params![instance_id, duration, ended_at],
         )?;
         Ok(())
+    }
+
+    /// Games that ended after a point in time, in the order they were started.
+    pub fn play_sessions(&self, since: i64) -> DbResult<Vec<PlaySession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT instance_id, started_at, ended_at FROM play_sessions
+             WHERE ended_at > ?1 AND ended_at > started_at ORDER BY started_at",
+        )?;
+        let session = |row: &rusqlite::Row<'_>| {
+            Ok(PlaySession {
+                instance_id: row.get(0)?,
+                started_at: row.get(1)?,
+                ended_at: row.get(2)?,
+            })
+        };
+        Ok(stmt.query_map(params![since], session)?.collect::<Result<_, _>>()?)
     }
 
     // -------------------------------------------------------------------------
@@ -529,7 +528,7 @@ impl Database {
     pub fn get_cache(&self, url: &str) -> DbResult<Option<HttpCacheEntry>> {
         self.conn
             .query_row(
-                "SELECT url, etag, last_modified, body, fetched_at, expires_at
+                "SELECT url, etag, last_modified, body, fetched_at, expires_at, delete_after
                  FROM http_cache WHERE url = ?1",
                 params![url],
                 |row| {
@@ -540,6 +539,7 @@ impl Database {
                         body: row.get(3)?,
                         fetched_at: row.get(4)?,
                         expires_at: row.get(5)?,
+                        delete_after: row.get(6)?,
                     })
                 },
             )
@@ -549,14 +549,16 @@ impl Database {
 
     pub fn put_cache(&self, entry: &HttpCacheEntry) -> DbResult<()> {
         self.conn.execute(
-            "INSERT INTO http_cache (url, etag, last_modified, body, fetched_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO http_cache
+                (url, etag, last_modified, body, fetched_at, expires_at, delete_after)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(url) DO UPDATE SET
                 etag = excluded.etag,
                 last_modified = excluded.last_modified,
                 body = excluded.body,
                 fetched_at = excluded.fetched_at,
-                expires_at = excluded.expires_at",
+                expires_at = excluded.expires_at,
+                delete_after = excluded.delete_after",
             params![
                 entry.url,
                 entry.etag,
@@ -564,15 +566,16 @@ impl Database {
                 entry.body,
                 entry.fetched_at,
                 entry.expires_at,
+                entry.delete_after,
             ],
         )?;
         Ok(())
     }
 
-    pub fn prune_expired_cache(&self, now_unix: i64) -> DbResult<usize> {
-        let removed =
-            self.conn.execute("DELETE FROM http_cache WHERE expires_at < ?1", params![now_unix])?;
-        Ok(removed)
+    /// Delete answers nobody needs any more. Returns how many.
+    pub fn prune_cache(&self, now_unix: i64) -> DbResult<usize> {
+        let delete = "DELETE FROM http_cache WHERE delete_after < ?1";
+        Ok(self.conn.execute(delete, params![now_unix])?)
     }
 }
 
@@ -605,6 +608,8 @@ fn map_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRecord>
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
         pinned: pinned_int != 0,
+        plate: row.get(15)?,
+        banner: row.get(16)?,
     })
 }
 
@@ -627,10 +632,6 @@ fn map_store_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreConfigRecord>
     })
 }
 
-pub fn unix_now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,12 +649,27 @@ mod tests {
             loader_version: None,
             graphics_backend: GraphicsBackend::Auto,
             icon_key: String::new(), // deliberately blank to test default loader icon enforcement
+            plate: String::new(),
+            banner: "#102030".into(),
             playtime_secs: 0,
             last_played_at: None,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
             pinned: false,
         }
+    }
+
+    #[test]
+    fn several_connections_can_open_a_new_database_at_once() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("launcher.db");
+        std::thread::scope(|scope| {
+            let threads: Vec<_> =
+                (0..8).map(|_| scope.spawn(|| Database::open(&path).map(|_| ()))).collect();
+            for thread in threads {
+                thread.join().expect("thread").expect("open");
+            }
+        });
     }
 
     #[test]
@@ -702,15 +718,19 @@ mod tests {
 
         let fetched = db.get_instance("inst-1").expect("get").expect("exists");
         assert_eq!(fetched.playtime_secs, 3600);
-        assert_eq!(fetched.icon_key, "fabricmc");
+        // Games that are not recorded only leave the time of their end.
+        db.record_play_session("inst-1", 1_700_009_000, 1_700_009_000, Some(0)).expect("no time");
+        let sessions = |since| db.play_sessions(since).expect("sessions").len();
+        assert_eq!((sessions(1_700_004_000), sessions(1_700_004_600)), (1, 0));
+        assert_eq!((fetched.icon_key.as_str(), fetched.banner.as_str()), ("fabricmc", "#102030"));
         assert_eq!(fetched.graphics_backend, GraphicsBackend::OpenGl);
 
-        db.set_instance_icon("inst-1", "furnace").expect("change icon");
-        assert_eq!(db.get_instance("inst-1").unwrap().unwrap().icon_key, "furnace");
-
         // Blank icon falls back to loader default rather than becoming empty.
-        db.set_instance_icon("inst-1", "   ").expect("blank fallback");
-        assert_eq!(db.get_instance("inst-1").unwrap().unwrap().icon_key, "fabricmc");
+        for (icon, saved) in [("minecraft:furnace", "minecraft:furnace"), ("   ", "fabricmc")] {
+            db.upsert_instance(&InstanceRecord { icon_key: icon.into(), ..fetched.clone() })
+                .expect("change icon");
+            assert_eq!(db.get_instance("inst-1").unwrap().unwrap().icon_key, saved);
+        }
     }
 
     #[test]
@@ -753,18 +773,23 @@ mod tests {
     #[test]
     fn http_cache_stores_and_prunes_entries() {
         let db = Database::open_in_memory().expect("in-memory db");
-        db.put_cache(&HttpCacheEntry {
-            url: "https://api.modrinth.com/v2/search".into(),
-            etag: Some("\"abc\"".into()),
-            last_modified: None,
-            body: b"{}".to_vec(),
-            fetched_at: 100,
-            expires_at: 200,
-        })
-        .expect("put cache");
+        for (url, delete_after) in [("search", Some(200)), ("version", None)] {
+            db.put_cache(&HttpCacheEntry {
+                url: url.into(),
+                etag: Some("\"abc\"".into()),
+                last_modified: None,
+                body: b"{}".to_vec(),
+                fetched_at: 50,
+                expires_at: 100,
+                delete_after,
+            })
+            .expect("put cache");
+        }
 
-        assert!(db.get_cache("https://api.modrinth.com/v2/search").unwrap().is_some());
-        assert_eq!(db.prune_expired_cache(250).unwrap(), 1);
-        assert!(db.get_cache("https://api.modrinth.com/v2/search").unwrap().is_none());
+        assert_eq!(db.prune_cache(150).unwrap(), 0);
+        assert!(db.get_cache("search").unwrap().is_some());
+        assert_eq!(db.prune_cache(250).unwrap(), 1);
+        assert!(db.get_cache("search").unwrap().is_none());
+        assert!(db.get_cache("version").unwrap().is_some());
     }
 }

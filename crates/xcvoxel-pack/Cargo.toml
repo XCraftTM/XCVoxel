@@ -1,0 +1,31 @@
+[package]
+name = "xcvoxel-pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+directories.workspace = true
+futures-util.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+xcvoxel-core.workspace = true
+xcvoxel-instance.workspace = true
+xcvoxel-net.workspace = true
+xcvoxel-store.workspace = true
+
+[dev-dependencies]
+xcvoxel-store-builtin.workspace = true
+
+[lints]
+workspace = true

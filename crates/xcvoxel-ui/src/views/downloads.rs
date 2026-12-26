@@ -1,214 +1,165 @@
+//! Downloads: running and finished background tasks.
+
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, FontWeight, SharedString, div, px, relative};
+use gpui_kit::{AnyElement, Context, FontWeight, SharedString, div};
 
+use crate::components::{
+    card, card_row, empty_state, hint, icon_button, icon_plate, progress_bar, section_title,
+    small_icon, time_ago, u,
+};
+use crate::format;
 use crate::shell::XcVoxelShell;
+use crate::state::{ActiveTask, FinishedTask, LauncherState, TaskKind};
 
-/// Live download queue and transfer progress view (assets, libraries, Java runtimes).
-pub fn render_downloads(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
-    let p = shell.state.palette;
-    let mono = cx.theme().mono_font_family.clone();
-
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .min_w_0()
-        .min_h_0()
-        .child(
-            div()
-                .h(px(40.0))
-                .px(px(16.0))
-                .bg(p.bg_surface)
-                .border_b_1()
-                .border_color(p.border_subtle)
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_primary)
-                        .child(shell.state.t("nav.downloads").to_string()),
-                )
-                .child(
-                    div()
-                        .font_family(mono.clone())
-                        .text_size(px(11.5))
-                        .text_color(p.text_muted)
-                        .child(format!(
-                            "Concurrency: {} · CAS Hardlinks: {}",
-                            shell.state.config.max_concurrent_downloads,
-                            if shell.state.config.use_hardlinks { "On" } else { "Off" }
-                        )),
-                ),
+pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
+    let state = &shell.state;
+    let p = state.palette;
+    if state.tasks.is_empty() && state.finished_tasks.is_empty() {
+        return empty_state(
+            IconName::Download,
+            state.t("downloads.idle_title"),
+            Some(state.t("downloads.idle_body")),
+            None,
+            p,
         )
-        .child(
-            div()
-                .id("downloads-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(16.0))
-                .child(if shell.state.active_download.is_none() && shell.state.recent_downloads.is_empty() {
-                    div()
-                        .size_full()
-                        .py(px(72.0))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(8.0))
-                        .child(
-                            Icon::new(IconName::Download)
-                                .size(px(28.0))
-                                .text_color(p.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_primary)
-                                .child("No active downloads"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(p.text_muted)
-                                .child("Minecraft assets, libraries, and Java runtimes appear here while installing"),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .when_some(shell.state.active_download.clone(), |el, active| {
-                            let pct = if active.total_files > 0 {
-                                (active.completed_files as f32 / active.total_files as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let mb_done = active.downloaded_bytes as f64 / (1024.0 * 1024.0);
-                            let mb_total = active.total_bytes as f64 / (1024.0 * 1024.0);
+        .into_any_element();
+    }
 
-                            el.child(
-                                div()
-                                    .p(px(14.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.bg_surface)
-                                    .border_1()
-                                    .border_color(p.border_default)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(p.text_primary)
-                                                    .child(active.title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(mono.clone())
-                                                    .text_size(px(11.5))
-                                                    .text_color(p.accent_aqua)
-                                                    .child(format!(
-                                                        "{} / {} files · {:.1} / {:.1} MB",
-                                                        active.completed_files,
-                                                        active.total_files,
-                                                        mb_done,
-                                                        mb_total
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(6.0))
-                                            .rounded(px(3.0))
-                                            .bg(p.bg_base)
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(pct))
-                                                    .bg(p.accent_aqua),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_size(px(11.0))
-                                            .text_color(p.text_muted)
-                                            .child(active.current_label),
-                                    ),
-                            )
-                        })
-                        .when(!shell.state.recent_downloads.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_secondary)
-                                            .child("Recent activity"),
-                                    )
-                                    .child(
-                                        div()
-                                            .rounded(px(6.0))
-                                            .bg(p.bg_surface)
-                                            .border_1()
-                                            .border_color(p.border_subtle)
-                                            .flex()
-                                            .flex_col()
-                                            .children(
-                                                shell.state.recent_downloads.iter().enumerate().map(
-                                                    |(idx, item)| {
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "dl-hist-{idx}"
-                                                            )))
-                                                            .px(px(12.0))
-                                                            .py(px(8.0))
-                                                            .when(idx > 0, |r| {
-                                                                r.border_t_1()
-                                                                    .border_color(p.border_subtle)
-                                                            })
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.0))
-                                                                    .text_color(p.text_primary)
-                                                                    .child(item.clone()),
-                                                            )
-                                                            .child(
-                                                                Icon::new(IconName::Check)
-                                                                    .size(px(13.0))
-                                                                    .text_color(p.status_play),
-                                                            )
-                                                    },
-                                                ),
-                                            ),
-                                    ),
-                            )
-                        })
-                        .into_any_element()
+    v_flex()
+        .id("downloads")
+        .size_full()
+        .overflow_y_scrollbar()
+        .child(
+            v_flex()
+                .px(u(28.0))
+                .py(u(28.0))
+                .max_w(u(876.0))
+                .gap(u(28.0))
+                .when(!state.tasks.is_empty(), |el| {
+                    let rows = state.tasks.iter().enumerate();
+                    el.child(
+                        v_flex()
+                            .gap(u(12.0))
+                            .child(section_title(state.t("downloads.active"), p))
+                            .child(
+                                card(p).children(
+                                    rows.map(|(ix, task)| active_row(state, ix, task, cx)),
+                                ),
+                            ),
+                    )
+                })
+                .when(!state.finished_tasks.is_empty(), |el| {
+                    let rows = state.finished_tasks.iter();
+                    el.child(
+                        v_flex()
+                            .gap(u(12.0))
+                            .child(section_title(state.t("downloads.finished"), p))
+                            .child(card(p).children(
+                                rows.enumerate().map(|(ix, task)| finished_row(state, ix, task)),
+                            )),
+                    )
                 }),
         )
+        .into_any_element()
+}
+
+fn task_icon(state: &LauncherState, kind: &TaskKind, instances: &[String]) -> AnyElement {
+    let p = state.palette;
+    match instances.first().and_then(|id| state.instance(id)) {
+        Some(inst) => icon_plate(&inst.icon_key, &inst.plate, 40.0, p).into_any_element(),
+        None => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(u(40.0))
+            .rounded(p.radius_sm)
+            .bg(p.bg_input)
+            .text_color(p.text_secondary)
+            .child(small_icon(match kind {
+                TaskKind::Java { .. } => IconName::Coffee,
+                TaskKind::Launch { .. } | TaskKind::Job { .. } => IconName::Package,
+                TaskKind::Deletion { .. } => IconName::Trash,
+            }))
+            .into_any_element(),
+    }
+}
+
+fn active_row(
+    state: &LauncherState,
+    ix: usize,
+    task: &ActiveTask,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let p = state.palette;
+    let progress = &task.progress;
+    let files = if progress.total_files > 0 {
+        let (done, total) =
+            (progress.completed_files.to_string(), progress.total_files.to_string());
+        state.tf("downloads.files", &[("done", &done), ("total", &total)])
+    } else {
+        SharedString::default()
+    };
+    let size = if progress.total_bytes > 0 {
+        let (done, total) =
+            (format::bytes(progress.downloaded_bytes), format::bytes(progress.total_bytes));
+        format!("{done} / {total}")
+    } else {
+        String::new()
+    };
+    let percent = task.percent();
+    let kind = task.kind.clone();
+
+    card_row(p)
+        .child(task_icon(state, &task.kind, &task.instances))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(u(6.0))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap(u(16.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(state.task_title(&task.kind)),
+                        )
+                        .children(percent.map(|percent| {
+                            div()
+                                .flex_none()
+                                .text_color(p.text_secondary)
+                                .child(format!("{percent:.0} %"))
+                        })),
+                )
+                .child(progress_bar(("task", ix), percent))
+                .child(h_flex().justify_between().child(hint(files, p)).child(hint(size, p))),
+        )
+        .when(!matches!(kind, TaskKind::Deletion { .. }), |row| {
+            row.child(
+                icon_button(("cancel-task", ix), state.t("action.cancel"), IconName::X, p)
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.cancel_task(&kind, cx))),
+            )
+        })
+}
+
+fn finished_row(state: &LauncherState, ix: usize, task: &FinishedTask) -> impl IntoElement + use<> {
+    let p = state.palette;
+    let error = task.error.clone();
+    card_row(p)
+        .child(task_icon(state, &task.kind, &task.instances))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(state.task_title(&task.kind)))
+                .children(error.map(|error| hint(error, p).text_color(p.status_danger))),
+        )
+        .child(time_ago(("finished", ix), task.finished_at, state))
 }

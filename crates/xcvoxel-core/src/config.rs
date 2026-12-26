@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::model::GraphicsBackend;
+use crate::options::{GameOptions, MemoryOptions};
 use crate::paths::write_file_atomic;
 
 /// Global UI spacing and hit-target density preset.
@@ -18,20 +20,93 @@ pub enum UiDensity {
 }
 
 impl UiDensity {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Compact => "Compact",
-            Self::Default => "Default",
-            Self::Touch => "Touch",
-        }
-    }
-
     pub fn scale_factor(self) -> f32 {
         match self {
             Self::Compact => 0.90,
             Self::Default => 1.00,
             Self::Touch => 1.15,
         }
+    }
+}
+
+/// How the library arranges instances inside a category.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryLayout {
+    #[default]
+    Grid,
+    List,
+}
+
+/// How the search in the stores looks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverConfig {
+    pub per_page: usize,
+    /// Rows or cards by type of content, where the user changed it.
+    pub layouts: BTreeMap<String, LibraryLayout>,
+    /// Filters for what the user never wants to see, such as telemetry.
+    pub without: Vec<String>,
+}
+
+impl Default for DiscoverConfig {
+    fn default() -> Self {
+        Self { per_page: 20, layouts: BTreeMap::new(), without: Vec::new() }
+    }
+}
+
+/// What screenshots are put together by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotGroups {
+    Day,
+    #[default]
+    Month,
+    Year,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotOrder {
+    /// Newest first.
+    #[default]
+    Taken,
+    Name,
+    /// Largest first.
+    Size,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenshotsConfig {
+    pub groups: ScreenshotGroups,
+    pub order: ScreenshotOrder,
+    pub reversed: bool,
+}
+
+/// Cards next to a project, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CardsConfig {
+    pub order: Vec<String>,
+    pub hidden: Vec<String>,
+}
+
+/// What happens with the time spent in games.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaytimeConfig {
+    pub record: bool,
+    pub show: bool,
+    /// Also show the time of all instances together.
+    pub show_total: bool,
+    pub in_hours: bool,
+}
+
+impl Default for PlaytimeConfig {
+    fn default() -> Self {
+        Self { record: true, show: true, show_total: true, in_hours: false }
     }
 }
 
@@ -42,13 +117,30 @@ pub struct LauncherConfig {
     pub theme_id: String,
     pub locale: String,
     pub density: UiDensity,
-    pub default_min_memory_mb: u32,
-    pub default_max_memory_mb: u32,
+    pub library_layout: LibraryLayout,
+    pub discover: DiscoverConfig,
+    pub project_cards: CardsConfig,
+    pub screenshots: ScreenshotsConfig,
+    /// Break long lines of logs instead of scrolling sideways.
+    pub wrap_logs: bool,
     pub default_graphics_backend: GraphicsBackend,
+    pub game: GameOptions,
+    pub playtime: PlaytimeConfig,
+    /// Java chosen by the user, by major version ("21" -> path). Others are found automatically.
+    pub java_paths: BTreeMap<String, PathBuf>,
     pub use_hardlinks: bool,
     pub max_concurrent_downloads: u8,
-    /// Optional runtime Microsoft Azure Client ID override for development/self-builds.
+    /// Folder that is watched for files the user downloads in the browser. `None` for the
+    /// system's download folder.
+    pub download_folder: Option<PathBuf>,
+    /// Microsoft client ID to use instead of XCVoxel's own.
     pub custom_msa_client_id: Option<String>,
+    /// Look for a new version of the launcher when it starts.
+    pub look_for_updates: bool,
+    /// Launcher version that ran last, to notice an update.
+    pub last_version: String,
+    /// Keyboard shortcuts the user changed, by action. Empty for none.
+    pub keys: BTreeMap<String, String>,
 }
 
 impl Default for LauncherConfig {
@@ -57,14 +149,29 @@ impl Default for LauncherConfig {
             theme_id: "midnight-aqua".to_string(),
             locale: "en".to_string(),
             density: UiDensity::Default,
-            default_min_memory_mb: 512,
-            default_max_memory_mb: 4096,
+            library_layout: LibraryLayout::Grid,
+            discover: DiscoverConfig::default(),
+            project_cards: CardsConfig::default(),
+            screenshots: ScreenshotsConfig::default(),
+            wrap_logs: false,
             default_graphics_backend: GraphicsBackend::Auto,
+            game: GameOptions::default(),
+            playtime: PlaytimeConfig::default(),
+            java_paths: BTreeMap::new(),
             use_hardlinks: true,
             max_concurrent_downloads: 8,
+            download_folder: None,
             custom_msa_client_id: None,
+            look_for_updates: true,
+            last_version: String::new(),
+            keys: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct OldMemory {
+    default_max_memory_mb: u32,
 }
 
 impl LauncherConfig {
@@ -75,8 +182,12 @@ impl LauncherConfig {
         }
         let raw = fs::read_to_string(path)
             .map_err(|source| CoreError::Io { path: path.to_path_buf(), source })?;
-        toml::from_str(&raw)
-            .map_err(|source| CoreError::TomlParse { path: path.to_path_buf(), source })
+        let mut config: Self = toml::from_str(&raw).map_err(CoreError::toml(path))?;
+        // The first versions kept this outside of `game`.
+        if let Ok(old) = toml::from_str::<OldMemory>(&raw) {
+            config.game.memory = MemoryOptions::up_to(old.default_max_memory_mb);
+        }
+        Ok(config)
     }
 
     /// Persist configuration atomically as human-readable TOML.
@@ -98,18 +209,24 @@ mod tests {
 
         let default_cfg = LauncherConfig::load_or_default(&path).expect("default load");
         assert_eq!(default_cfg.theme_id, "midnight-aqua");
-        assert_eq!(default_cfg.default_max_memory_mb, 4096);
+        assert_eq!(default_cfg.game.memory.max_mb, 4096);
 
         let updated = LauncherConfig {
             theme_id: "abyss-oled".to_string(),
             locale: "de".to_string(),
             density: UiDensity::Compact,
+            library_layout: LibraryLayout::List,
             default_graphics_backend: GraphicsBackend::OpenGl,
+            java_paths: BTreeMap::from([("21".to_string(), PathBuf::from("/opt/jdk21/bin/java"))]),
             ..default_cfg
         };
         updated.save(&path).expect("save");
 
         let reloaded = LauncherConfig::load_or_default(&path).expect("reload");
         assert_eq!(reloaded, updated);
+
+        fs::write(&path, "default_max_memory_mb = 8192\ndefault_jvm_args = \"\"").expect("old");
+        let old = LauncherConfig::load_or_default(&path).expect("old");
+        assert_eq!(old.game.memory.max_mb, 8192);
     }
 }

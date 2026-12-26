@@ -1,0 +1,156 @@
+//! Settings of an instance (`instance.toml`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use xcvoxel_core::{CoreError, OwnOptions, safe_join, write_file_atomic};
+
+use crate::error::InstanceResult;
+
+pub const SETTINGS_FILE: &str = "instance.toml";
+const PATCHES_DIR: &str = "patches";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceSettings {
+    pub game: OwnOptions,
+    /// What the user wrote down about it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    /// LWJGL version that replaces the one Minecraft ships with.
+    pub lwjgl_version: Option<String>,
+    /// Instances with the same group name share options and server list.
+    pub sync_group: Option<String>,
+    /// Folder of a Gradle project whose newest JAR is copied into `mods` before each start.
+    pub dev_project: Option<PathBuf>,
+    /// Modpack this instance was installed from.
+    pub pack: Option<LinkedPack>,
+    #[serde(rename = "patch", skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<CustomPatch>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkedPack {
+    pub store_id: String,
+    pub project_id: String,
+    pub version_id: String,
+    pub name: String,
+    pub version: String,
+}
+
+/// A JSON component in the `patches` folder, applied in list order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomPatch {
+    /// File name below `patches/`.
+    pub file: String,
+    pub name: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl InstanceSettings {
+    pub fn load(instance_dir: &Path) -> InstanceResult<Self> {
+        let path = instance_dir.join(SETTINGS_FILE);
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|source| CoreError::Io { path: path.clone(), source })?;
+        Ok(toml::from_str(&raw).map_err(CoreError::toml(path))?)
+    }
+
+    pub fn save(&self, instance_dir: &Path) -> InstanceResult<()> {
+        let encoded = toml::to_string_pretty(self).map_err(CoreError::from)?;
+        Ok(write_file_atomic(&instance_dir.join(SETTINGS_FILE), encoded.as_bytes())?)
+    }
+
+    /// Path of a custom patch file. Rejects names that leave the `patches` folder.
+    pub fn patch_path(instance_dir: &Path, file: &str) -> InstanceResult<PathBuf> {
+        Ok(safe_join(&instance_dir.join(PATCHES_DIR), file)?)
+    }
+}
+
+/// Split a command line like a shell does: spaces separate, quotes keep together.
+pub fn split_command_line(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in raw.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => current.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started || !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            None => current.push(c),
+        }
+    }
+    if started || !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tempfile::TempDir;
+    use xcvoxel_core::{LaunchCommands, MemoryOptions};
+
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_default_when_missing() {
+        let tmp = TempDir::new().expect("temp dir");
+        assert_eq!(
+            InstanceSettings::load(tmp.path()).expect("default"),
+            InstanceSettings::default()
+        );
+        let settings = InstanceSettings {
+            game: OwnOptions {
+                memory: Some(MemoryOptions::up_to(6144)),
+                env: Some(BTreeMap::from([("__GL_THREADED".into(), "1".into())])),
+                commands: Some(LaunchCommands {
+                    wrapper: "gamescope --".into(),
+                    ..LaunchCommands::default()
+                }),
+                ..OwnOptions::default()
+            },
+            patches: vec![CustomPatch { file: "x.json".into(), name: "X".into(), enabled: false }],
+            ..Default::default()
+        };
+        settings.save(tmp.path()).expect("save");
+        assert_eq!(InstanceSettings::load(tmp.path()).expect("load"), settings);
+    }
+
+    #[test]
+    fn patch_files_stay_in_their_folder() {
+        let dir = Path::new("instance");
+        assert!(InstanceSettings::patch_path(dir, "custom.json").is_ok());
+        assert!(InstanceSettings::patch_path(dir, "../instance.toml").is_err());
+    }
+
+    #[test]
+    fn command_lines_respect_quotes() {
+        assert_eq!(
+            split_command_line(r#"-Da=1  "-Dpath=C:\Program Files\x" 'two words' """#),
+            ["-Da=1", r"-Dpath=C:\Program Files\x", "two words", ""]
+        );
+        assert!(split_command_line("   ").is_empty());
+    }
+}

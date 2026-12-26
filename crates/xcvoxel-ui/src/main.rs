@@ -1,67 +1,96 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
-mod runtime;
+mod backend;
+mod chrome;
+mod components;
+mod dialogs;
+mod file_choice;
+mod format;
+mod keys;
+mod list_keys;
+mod main_window;
+mod middle_scroll;
+mod plates;
+mod reorder;
+mod rich_text;
 mod shell;
 mod state;
 mod theme_bridge;
 mod views;
+mod web_image;
 
+use std::io::IsTerminal as _;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
-use tracing::{error, info};
+use gpui_kit::QuitMode;
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+use xcvoxel_app::single::{Claim, Incoming, claim};
+use xcvoxel_app::{AppResult, Launcher, Restart, StartRequest, VERSION};
+use xcvoxel_core::LauncherPaths;
 
-use crate::assets::XcVoxelAssets;
-use crate::runtime::LauncherRuntime;
-use crate::shell::XcVoxelShell;
+use crate::assets::{XcVoxelAssets, register_fonts};
 use crate::state::LauncherState;
 use crate::theme_bridge::apply_theme;
 
-fn parse_smoke_exit_ms() -> Option<u64> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--smoke-exit-ms"
-            && let Some(val) = args.next()
-            && let Ok(ms) = val.parse::<u64>()
-        {
-            return Some(ms);
-        }
-    }
-    None
+/// Close after some milliseconds, to check in scripts that the launcher starts.
+fn smoke_exit() -> Option<Duration> {
+    let mut args = std::env::args().skip_while(|arg| arg != "--smoke-exit-ms");
+    args.nth(1)?.parse().ok().map(Duration::from_millis)
 }
 
-fn main() {
+fn main() -> ExitCode {
     let start = Instant::now();
     tracing_subscriber::fmt()
+        .with_ansi(std::io::stdout().is_terminal())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-
-    let smoke_exit_ms = parse_smoke_exit_ms();
-    let mut state = match LauncherState::load() {
-        Ok(state) => state,
+    match run(start) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            error!(%err, "failed to initialize XCVoxel state");
-            std::process::exit(1);
+            error!(%err, "could not start");
+            ExitCode::FAILURE
         }
-    };
+    }
+}
 
-    let runtime = match LauncherRuntime::new(state.paths.clone(), state.config.use_hardlinks) {
-        Ok(rt) => rt,
-        Err(err) => {
-            error!(%err, "failed to initialize XCVoxel async runtime");
-            std::process::exit(1);
+fn run(start: Instant) -> AppResult<()> {
+    let folder = std::env::current_dir().unwrap_or_default();
+    let request = StartRequest::from_args(std::env::args().skip(1), &folder);
+    // The old version ends only now.
+    let was_updated = std::env::args().any(|arg| arg == Restart::FLAG);
+    let wait = Duration::from_secs(if was_updated { 20 } else { 0 });
+    let paths = LauncherPaths::detect()?;
+    paths.ensure_dirs()?;
+    let runtime =
+        backend::runtime().map_err(|err| xcvoxel_app::AppError::Other(err.to_string()))?;
+
+    // Files and links that arrive while the launcher runs already.
+    let (tx, mut later_requests) = mpsc::unbounded_channel::<Incoming>();
+    match runtime.block_on(claim(paths.root(), &request, wait)) {
+        Ok(Claim::First(mut requests)) => {
+            let tx = tx.clone();
+            runtime.spawn(async move { while tx.send(requests.next().await).is_ok() {} });
         }
-    };
+        Ok(Claim::HandedOver) => {
+            info!("the launcher is open already and takes over");
+            return Ok(());
+        }
+        Err(err) => warn!(%err, "another launcher does not answer"),
+    }
 
+    let launcher = Launcher::open(paths)?;
+    let mut state = LauncherState::new(launcher.clone())?;
+    state.notice_update(VERSION);
     let active_theme = state.themes.get(&state.config.theme_id).clone();
     info!(
-        data_root = %state.paths.root().display(),
-        portable = state.paths.is_portable(),
+        data_root = %state.paths().root().display(),
+        portable = state.paths().is_portable(),
         theme = %active_theme.id,
         instances = state.instances.len(),
         stores = state.stores.len(),
@@ -70,31 +99,45 @@ fn main() {
         "XCVoxel core initialized"
     );
 
-    gpui_kit::application().with_assets(XcVoxelAssets).run(move |cx| {
+    let assets = XcVoxelAssets { icons_dir: launcher.paths().icons_dir() };
+    // Closing the window must not end the launcher while it watches a game.
+    let app = gpui_kit::application().with_assets(assets).with_quit_mode(QuitMode::Explicit);
+    app.on_reopen(main_window::show);
+    app.on_open_urls(move |links| {
+        let _ = tx.send(StartRequest::from_args(links, &folder).into());
+    });
+    app.run(move |cx| {
+        // The same name as the installer gives to shortcuts, so they share a taskbar button.
+        cx.set_app_identity("dev.xcrafttm.xcvoxel", "XCVoxel");
         gpui_kit::init(cx);
-        state.palette = apply_theme(&active_theme, cx);
-
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(960.0), px(620.0))),
-            ..TitleBar::window_options()
-        };
-
-        let shell_state = state;
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            info!(window_open_ms = start.elapsed().as_millis(), "XCVoxel GPUI window opened");
-            cx.new(|cx| XcVoxelShell::new(shell_state, runtime, window, cx))
+        backend::install(launcher, runtime, cx);
+        cx.on_app_quit(|cx| {
+            backend::shut_down(cx);
+            main_window::start_successor(cx);
+            async {}
         })
-        .detach_and_log_err(cx);
+        .detach();
+        if let Err(err) = register_fonts(cx) {
+            error!(%err, "failed to register bundled fonts");
+        }
+        state.palette = apply_theme(&active_theme, state.config.density, cx);
+        keys::bind(&state.config, cx);
+        main_window::start(state, request, cx);
+        cx.spawn(async move |cx| {
+            while let Some(incoming) = later_requests.recv().await {
+                cx.update(|cx| main_window::handle(incoming, cx));
+            }
+        })
+        .detach();
 
-        if let Some(delay_ms) = smoke_exit_ms {
+        if let Some(delay) = smoke_exit() {
             cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                cx.background_executor().timer(delay).await;
                 info!(total_ms = start.elapsed().as_millis(), "smoke test timer elapsed; exiting");
                 cx.update(|cx| cx.quit());
             })
             .detach();
         }
     });
+    Ok(())
 }

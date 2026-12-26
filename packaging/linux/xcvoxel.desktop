@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=XCVoxel
+GenericName=Minecraft Launcher
+Comment=Launcher for Minecraft: Java Edition
+Comment[de]=Launcher für Minecraft: Java Edition
+Exec=xcvoxel %U
+Icon=xcvoxel
+Terminal=false
+Categories=Game;
+Keywords=minecraft;mods;modpack;modrinth;curseforge;
+MimeType=application/x-modrinth-modpack+zip;application/x-xcvoxel-pack+zip;application/x-xcvoxel-plugin+zip;x-scheme-handler/xcvoxel;
+StartupWMClass=xcvoxel

@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::{CoreError, CoreResult};
+use crate::paths::toml_files;
 
 const BUNDLED_EN: &str = include_str!("../../../locales/en.toml");
 const BUNDLED_DE: &str = include_str!("../../../locales/de.toml");
@@ -20,8 +21,7 @@ pub struct LocaleCatalog {
 
 impl LocaleCatalog {
     pub fn parse_toml(raw: &str, source_name: &Path) -> CoreResult<Self> {
-        toml::from_str(raw)
-            .map_err(|source| CoreError::TomlParse { path: source_name.to_path_buf(), source })
+        toml::from_str(raw).map_err(CoreError::toml(source_name))
     }
 }
 
@@ -32,7 +32,8 @@ pub struct LocaleRegistry {
 }
 
 impl LocaleRegistry {
-    pub fn load(user_locales_dir: Option<&Path>) -> Self {
+    /// Bundled languages, then the files of plugins, then the user's own. Later ones win.
+    pub fn load(user_locales_dir: Option<&Path>, plugin_files: &[PathBuf]) -> Self {
         let mut locales = Vec::new();
         for (name, raw) in [("bundled/en.toml", BUNDLED_EN), ("bundled/de.toml", BUNDLED_DE)] {
             match LocaleCatalog::parse_toml(raw, Path::new(name)) {
@@ -41,27 +42,16 @@ impl LocaleRegistry {
             }
         }
 
-        if let Some(dir) = user_locales_dir
-            && let Ok(entries) = fs::read_dir(dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                    continue;
-                }
-                match fs::read_to_string(&path)
-                    .map_err(|source| CoreError::Io { path: path.clone(), source })
-                    .and_then(|raw| LocaleCatalog::parse_toml(&raw, &path))
-                {
-                    Ok(cat) => {
-                        if let Some(existing) = locales.iter_mut().find(|l| l.code == cat.code) {
-                            existing.strings.extend(cat.strings);
-                        } else {
-                            locales.push(cat);
-                        }
-                    }
-                    Err(err) => warn!(?path, %err, "skipping invalid user locale file"),
-                }
+        for path in plugin_files.iter().cloned().chain(toml_files(user_locales_dir)) {
+            match fs::read_to_string(&path)
+                .map_err(|source| CoreError::Io { path: path.clone(), source })
+                .and_then(|raw| LocaleCatalog::parse_toml(&raw, &path))
+            {
+                Ok(cat) => match locales.iter_mut().find(|l| l.code == cat.code) {
+                    Some(existing) => existing.strings.extend(cat.strings),
+                    None => locales.push(cat),
+                },
+                Err(err) => warn!(?path, %err, "skipping invalid locale file"),
             }
         }
 
@@ -86,18 +76,58 @@ impl LocaleRegistry {
         }
         key
     }
+
+    /// Like [`Self::text`], replacing every `{name}` placeholder with its argument.
+    pub fn text_with(&self, locale_code: &str, key: &str, args: &[(&str, &str)]) -> String {
+        let mut out = self.text(locale_code, key).to_string();
+        for (name, value) in args {
+            out = out.replace(&format!("{{{name}}}"), value);
+        }
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    fn placeholders(text: &str) -> BTreeSet<&str> {
+        text.split('{').skip(1).filter_map(|rest| rest.split_once('}').map(|(p, _)| p)).collect()
+    }
+
+    #[test]
+    fn bundled_locales_have_the_same_keys_and_placeholders() {
+        let reg = LocaleRegistry::load(None, &[]);
+        let en = &reg.list()[0].strings;
+        for locale in &reg.list()[1..] {
+            let missing: Vec<_> = en.keys().filter(|k| !locale.strings.contains_key(*k)).collect();
+            let extra: Vec<_> = locale.strings.keys().filter(|k| !en.contains_key(*k)).collect();
+            assert!(missing.is_empty(), "{}: missing {missing:?}", locale.code);
+            assert!(extra.is_empty(), "{}: unknown {extra:?}", locale.code);
+            for (key, text) in en {
+                assert_eq!(
+                    placeholders(text),
+                    placeholders(&locale.strings[key]),
+                    "{}: placeholders differ in {key}",
+                    locale.code
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn placeholders_are_filled_in() {
+        let reg = LocaleRegistry::load(None, &[]);
+        assert_eq!(reg.text_with("en", "time.hours_ago", &[("n", "3")]), "3 h ago");
+    }
 
     #[test]
     fn bundled_locales_translate_and_fallback() {
-        let reg = LocaleRegistry::load(None);
-        assert_eq!(reg.text("en", "nav.discover"), "Discover");
-        assert_eq!(reg.text("de", "nav.discover"), "Entdecken");
-        assert_eq!(reg.text("fr", "nav.discover"), "Discover");
+        let reg = LocaleRegistry::load(None, &[]);
+        assert_eq!(reg.text("en", "nav.library"), "Library");
+        assert_eq!(reg.text("de", "nav.library"), "Bibliothek");
+        assert_eq!(reg.text("fr", "nav.library"), "Library");
         assert_eq!(reg.text("de", "missing.key"), "missing.key");
     }
 }

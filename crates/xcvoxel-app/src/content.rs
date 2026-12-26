@@ -1,0 +1,445 @@
+//! Mods, resource packs, shaders and data packs of an instance.
+
+use std::path::{Path, PathBuf};
+
+use futures_util::{StreamExt as _, stream};
+use serde::{Deserialize, Serialize};
+use xcvoxel_core::{ContentType, InstanceRecord, StoreConfigRecord};
+use xcvoxel_instance::content::{DISABLED_SUFFIX, detect_kind, import_file};
+use xcvoxel_instance::index::enabled_name;
+use xcvoxel_instance::{ContentIndex, ContentItem, ContentKind, InstanceError, TrackedFile};
+use xcvoxel_net::DownloadProgress;
+use xcvoxel_store::install::{InstallReport, download_main_file, go_back, install_items};
+use xcvoxel_store::manual::{find_downloaded, import_downloaded};
+use xcvoxel_store::{
+    ContentUpdates, InstallPlan, InstanceDirs, ManualDownload, PlannedItem, ProjectSummary, Target,
+    Unresolved, UpdateCandidate, Version, complete_origins, find_updates, plan_install,
+    plan_missing_mods,
+};
+
+use crate::deletion::{Deletion, delete};
+use crate::error::{AppError, AppResult, blocking};
+use crate::instances::write_json;
+use crate::launcher::Launcher;
+
+/// Files the user still has to download in the browser.
+const MANUAL_FILE: &str = ".index/manual.json";
+/// Projects whose versions are looked up at the same time.
+const VERSION_REQUESTS: usize = 6;
+
+#[derive(Serialize, Deserialize)]
+struct ManualList(Vec<ManualDownload>);
+
+/// What the instance needs from mods and packs.
+pub fn target_of(inst: &InstanceRecord) -> Target {
+    Target::new(&inst.mc_version, inst.loader)
+}
+
+impl Launcher {
+    /// Content of one kind. Reads many files, so call it on a worker thread.
+    pub fn scan_content(&self, inst: &InstanceRecord, kind: ContentKind) -> Vec<ContentItem> {
+        self.inner.scanner.scan(&self.instance_dir(inst), &self.game_dir(inst), kind)
+    }
+
+    /// Data packs of a single world.
+    pub fn scan_world_packs(&self, inst: &InstanceRecord, world: &Path) -> Vec<ContentItem> {
+        let index = ContentIndex::new(&self.instance_dir(inst));
+        self.inner.scanner.scan_dir(&world.join("datapacks"), ContentKind::DataPack, &index)
+    }
+
+    /// Everything in the instance that came from a store.
+    pub fn tracked_files(&self, inst: &InstanceRecord) -> Vec<TrackedFile> {
+        let (index, game_dir) = (ContentIndex::new(&self.instance_dir(inst)), self.game_dir(inst));
+        let files = |kind: ContentKind| {
+            let folder = game_dir.join(kind.dir_name());
+            // Other programs can delete a file, but not what is known about it.
+            let exists = move |file: &TrackedFile| {
+                let name = enabled_name(&file.file_name);
+                let disabled = format!("{name}{DISABLED_SUFFIX}");
+                folder.join(name).exists() || folder.join(disabled).exists()
+            };
+            index.list(kind).into_iter().filter(exists)
+        };
+        ContentKind::ALL.into_iter().flat_map(files).collect()
+    }
+
+    /// The newest version of a project, for an instance if there is one.
+    pub async fn newest_version(
+        &self,
+        inst: Option<&InstanceRecord>,
+        project: &ProjectSummary,
+    ) -> AppResult<Version> {
+        let target = inst.map(target_of).unwrap_or_default();
+        let registry = self.registry();
+        let store = registry.get(&project.store_id)?;
+        let versions = store.versions(&project.id, project.content_type, &target).await?;
+        xcvoxel_store::resolve::pick(versions).ok_or_else(|| AppError::NoVersion {
+            project: project.title.clone(),
+            target: inst.map_or_else(
+                || "any Minecraft".into(),
+                |inst| format!("{} {}", inst.loader, inst.mc_version),
+            ),
+        })
+    }
+
+    /// Work out what has to be installed for these projects. Without a version the newest is
+    /// used.
+    pub async fn plan_content(
+        &self,
+        inst: &InstanceRecord,
+        projects: Vec<(ProjectSummary, Option<Version>)>,
+    ) -> AppResult<InstallPlan> {
+        let find = async |(project, version): (ProjectSummary, Option<Version>)| {
+            let version = match version {
+                Some(version) => Ok(version),
+                None => self.newest_version(Some(inst), &project).await,
+            };
+            (project, version)
+        };
+        let mut found = stream::iter(projects).map(find).buffered(VERSION_REQUESTS);
+        let (mut wanted, mut unresolved, mut last) = (Vec::new(), Vec::new(), None);
+        while let Some((project, version)) = found.next().await {
+            match version {
+                Ok(version) => wanted.push((project, version)),
+                Err(err @ AppError::NoVersion { .. }) => {
+                    let needed_by = String::new();
+                    unresolved.push(Unresolved { name: project.title, needed_by });
+                    last = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(err) = last.filter(|_| wanted.is_empty()) {
+            return Err(err);
+        }
+        let installed = self.tracked_files(inst);
+        let mut plan = plan_install(&self.registry(), wanted, &target_of(inst), &installed).await?;
+        plan.unresolved.append(&mut unresolved);
+        Ok(plan)
+    }
+
+    /// Work out how to install newer versions, together with anything new they require.
+    pub async fn plan_updates(
+        &self,
+        inst: &InstanceRecord,
+        content_type: ContentType,
+        updates: Vec<UpdateCandidate>,
+    ) -> AppResult<InstallPlan> {
+        let wanted = |UpdateCandidate { tracked: old, version, .. }| {
+            let project =
+                ProjectSummary::new(&old.store_id, old.project_id, old.name, content_type);
+            (project, Some(version))
+        };
+        self.plan_content(inst, updates.into_iter().map(wanted).collect()).await
+    }
+
+    /// Look for mods other mods are missing.
+    pub async fn plan_missing(&self, inst: &InstanceRecord, ids: &[String]) -> InstallPlan {
+        plan_missing_mods(&self.registry(), ids, &target_of(inst)).await
+    }
+
+    /// Install planned items. Files that need the browser are remembered for later.
+    pub async fn install_content<P>(
+        &self,
+        inst: &InstanceRecord,
+        items: &[PlannedItem],
+        on_progress: P,
+    ) -> AppResult<InstallReport>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+    {
+        let staging = self.staging()?;
+        let dirs = InstanceDirs {
+            instance: &self.instance_dir(inst),
+            game: &self.game_dir(inst),
+            staging: staging.path(),
+        };
+        let report =
+            install_items(self.net(), dirs, items, self.concurrency(), on_progress).await?;
+        self.remember_manual(inst, &report.manual)?;
+        Ok(report)
+    }
+
+    /// Download a file that belongs to no instance as a whole, for example a data pack for one
+    /// world. Returns its path.
+    pub async fn download_file<P>(
+        &self,
+        version: &Version,
+        folder: &Path,
+        on_progress: P,
+    ) -> AppResult<PathBuf>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+    {
+        Ok(download_main_file(self.net(), version, folder, on_progress).await?)
+    }
+
+    /// Download a world and unpack it next to the instance's other worlds. Returns its folder.
+    pub async fn install_world<P>(
+        &self,
+        inst: &InstanceRecord,
+        version: &Version,
+        on_progress: P,
+    ) -> AppResult<PathBuf>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+    {
+        let temp = tempfile::tempdir().map_err(AppError::io(std::env::temp_dir()))?;
+        let archive = self.download_file(version, temp.path(), on_progress).await?;
+        let game_dir = self.game_dir(inst);
+        blocking(move || {
+            // The folder is only removed once the world is unpacked.
+            let _temp = temp;
+            Ok(xcvoxel_instance::worlds::import_world(&archive, &game_dir)?)
+        })
+        .await
+    }
+
+    /// Find out where files come from, then look for newer versions of everything.
+    pub async fn check_updates(
+        &self,
+        inst: &InstanceRecord,
+        kind: ContentKind,
+    ) -> AppResult<ContentUpdates> {
+        let mut items = self.scan_in_background(inst, kind).await?;
+        let registry = self.registry();
+        let index = ContentIndex::new(&self.instance_dir(inst));
+        let changed = complete_origins(&registry, &mut items).await;
+        // Some may have been deleted meanwhile, or the whole instance.
+        let left = changed.iter().map(|ix| &items[*ix]).filter(|item| item.path.exists());
+        for file in left.filter_map(|item| item.tracked.as_ref()) {
+            index.put(kind, file)?;
+        }
+        let found = find_updates(&registry, &items, kind.content_type(), &target_of(inst)).await;
+        Ok(ContentUpdates { recognized: !changed.is_empty(), ..found })
+    }
+
+    pub(crate) async fn scan_in_background(
+        &self,
+        inst: &InstanceRecord,
+        kind: ContentKind,
+    ) -> AppResult<Vec<ContentItem>> {
+        let (launcher, inst) = (self.clone(), inst.clone());
+        blocking(move || Ok(launcher.scan_content(&inst, kind))).await
+    }
+
+    /// Copy files the user picked or dropped into the matching folders. Returns the kinds.
+    pub async fn add_files(
+        &self,
+        inst: &InstanceRecord,
+        files: Vec<PathBuf>,
+    ) -> AppResult<Vec<ContentKind>> {
+        let game_dir = self.game_dir(inst);
+        blocking(move || {
+            let mut kinds = Vec::new();
+            for file in files {
+                let kind = detect_kind(&file).ok_or_else(|| {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    AppError::Other(format!("{name} is neither a mod nor a pack"))
+                })?;
+                match import_file(&game_dir, &file, kind) {
+                    // Adding a file again changes nothing.
+                    Ok(_) | Err(InstanceError::AlreadyExists(_)) => {}
+                    Err(err) => return Err(err.into()),
+                }
+                kinds.push(kind);
+            }
+            Ok(kinds)
+        })
+        .await
+    }
+
+    /// Delete mods or packs, and forget where they came from.
+    pub async fn remove_content(
+        &self,
+        inst: &InstanceRecord,
+        items: Vec<ContentItem>,
+        deletion: Deletion,
+    ) -> AppResult<()> {
+        let index = ContentIndex::new(&self.instance_dir(inst));
+        blocking(move || {
+            let paths: Vec<_> = items.iter().map(|item| item.path.clone()).collect();
+            let result = delete(&paths, deletion);
+            // Even if one of them could not be deleted, the others are gone.
+            for item in items.iter().filter(|item| !item.path.exists()) {
+                index.remove(item.kind, &item.file_name)?;
+                if let Some(tracked) = &item.tracked {
+                    index.forget_previous(item.kind, tracked, None)?;
+                }
+            }
+            result
+        })
+        .await
+    }
+
+    /// Versions that updates replaced and the user can go back to.
+    pub fn previous_versions(&self, inst: &InstanceRecord, kind: ContentKind) -> Vec<TrackedFile> {
+        let kept = ContentIndex::new(&self.instance_dir(inst)).previous_versions(kind);
+        kept.into_iter().map(|(entry, _)| entry).collect()
+    }
+
+    /// Swap files with the versions that were there before.
+    pub async fn go_back(&self, inst: &InstanceRecord, items: Vec<ContentItem>) -> AppResult<()> {
+        let (staging, instance, game) =
+            (self.staging()?, self.instance_dir(inst), self.game_dir(inst));
+        blocking(move || {
+            let dirs = InstanceDirs { instance: &instance, game: &game, staging: staging.path() };
+            for item in &items {
+                if let Some(tracked) = &item.tracked {
+                    go_back(dirs, item.kind, tracked)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    // ---- Files from the browser -------------------------------------------------------------
+
+    /// Files the instance still waits for.
+    pub fn manual_downloads(&self, inst: &InstanceRecord) -> Vec<ManualDownload> {
+        std::fs::read(self.instance_dir(inst).join(MANUAL_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<ManualList>(&raw).ok())
+            .map(|list| list.0)
+            .unwrap_or_default()
+    }
+
+    fn save_manual(&self, inst: &InstanceRecord, list: Vec<ManualDownload>) -> AppResult<()> {
+        let path = self.instance_dir(inst).join(MANUAL_FILE);
+        if list.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return Ok(());
+        }
+        write_json(&path, &ManualList(list))
+    }
+
+    pub(crate) fn remember_manual(
+        &self,
+        inst: &InstanceRecord,
+        more: &[ManualDownload],
+    ) -> AppResult<()> {
+        if more.is_empty() {
+            return Ok(());
+        }
+        let mut list = self.manual_downloads(inst);
+        list.retain(|old| more.iter().all(|new| new.path != old.path));
+        list.extend_from_slice(more);
+        self.save_manual(inst, list)
+    }
+
+    /// Forget files the user does not want after all.
+    pub fn skip_manual(&self, inst: &InstanceRecord) -> AppResult<()> {
+        self.save_manual(inst, Vec::new())
+    }
+
+    /// Folder the browser saves files to.
+    pub fn download_folder(&self) -> Option<PathBuf> {
+        self.config()
+            .download_folder
+            .or_else(|| directories::UserDirs::new()?.download_dir().map(Path::to_path_buf))
+    }
+
+    /// Take over wanted files that have arrived in the download folder. Returns how many.
+    pub async fn collect_manual(&self, inst: &InstanceRecord) -> AppResult<usize> {
+        let Some(folder) = self.download_folder() else { return Ok(0) };
+        let (launcher, inst) = (self.clone(), inst.clone());
+        blocking(move || {
+            let mut list = launcher.manual_downloads(&inst);
+            let found = find_downloaded(&folder, &list);
+            if found.is_empty() {
+                return Ok(0);
+            }
+            let staging = launcher.staging()?;
+            let dirs = InstanceDirs {
+                instance: &launcher.instance_dir(&inst),
+                game: &launcher.game_dir(&inst),
+                staging: staging.path(),
+            };
+            for (index, path) in &found {
+                import_downloaded(dirs, &list[*index], path)?;
+            }
+            let mut index = 0;
+            list.retain(|_| {
+                index += 1;
+                found.iter().all(|(done, _)| *done != index - 1)
+            });
+            launcher.save_manual(&inst, list)?;
+            Ok(found.len())
+        })
+        .await
+    }
+
+    /// `(id, name, address)` of all stores, for packs that refer to them.
+    pub(crate) fn store_names(&self) -> AppResult<Vec<(String, String, Option<String>)>> {
+        let name = |store: StoreConfigRecord| (store.id, store.name, store.base_url);
+        Ok(self.db().list_stores()?.into_iter().map(name).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use xcvoxel_core::LauncherConfig;
+
+    use super::*;
+    use crate::instances::tests::{fabric, launcher};
+
+    #[tokio::test]
+    async fn only_files_that_are_there_count_as_installed() {
+        let (_tmp, launcher) = launcher();
+        let inst = launcher.create_instance(fabric("A")).expect("create");
+        let index = ContentIndex::new(&launcher.instance_dir(&inst));
+        for name in ["gone.jar", "off.jar", "on.jar"] {
+            let file = TrackedFile { file_name: name.into(), ..TrackedFile::default() };
+            index.put(ContentKind::Mod, &file).expect("put");
+        }
+        for name in ["off.jar.disabled", "on.jar"] {
+            fs::write(launcher.game_dir(&inst).join("mods").join(name), name).expect("file");
+        }
+        let names = || -> Vec<String> {
+            launcher.tracked_files(&inst).into_iter().map(|file| file.file_name).collect()
+        };
+        assert_eq!(names(), ["off.jar", "on.jar"]);
+
+        let mut mods = launcher.scan_content(&inst, ContentKind::Mod);
+        mods.retain(|item| !item.enabled);
+        launcher.remove_content(&inst, mods, Deletion::Final).await.expect("remove");
+        assert_eq!(names(), ["on.jar"]);
+        assert_eq!(index.get(ContentKind::Mod, "off.jar"), None);
+    }
+
+    #[tokio::test]
+    async fn files_from_the_browser_are_picked_up() {
+        let (tmp, launcher) = launcher();
+        let inst = launcher.create_instance(fabric("A")).expect("create");
+        let downloads = tmp.path().join("downloads");
+        fs::create_dir_all(&downloads).expect("dir");
+        let config = LauncherConfig {
+            download_folder: Some(downloads.clone()),
+            ..LauncherConfig::default()
+        };
+        launcher.save_config(&config).expect("config");
+        let wanted = |name: &str| ManualDownload {
+            title: name.into(),
+            page_url: "https://example.org".into(),
+            file_name: format!("{name}.jar"),
+            hashes: xcvoxel_net::FileHashes::default(),
+            fingerprint: None,
+            size: Some(3),
+            path: format!("mods/{name}.jar"),
+            tracked: None,
+        };
+        launcher.remember_manual(&inst, &[wanted("one"), wanted("two")]).expect("remember");
+        assert_eq!(launcher.collect_manual(&inst).await.expect("nothing yet"), 0);
+
+        fs::write(downloads.join("two.jar"), "two").expect("file");
+        assert_eq!(launcher.collect_manual(&inst).await.expect("collect"), 1);
+        assert!(launcher.game_dir(&inst).join("mods/two.jar").is_file());
+        let left = launcher.manual_downloads(&inst);
+        assert_eq!((left.len(), left[0].title.as_str()), (1, "one"));
+        launcher.skip_manual(&inst).expect("skip");
+        assert!(launcher.manual_downloads(&inst).is_empty());
+    }
+}

@@ -7,7 +7,7 @@ pub mod provision;
 
 pub use detect::{
     JavaInstallation, detect_installations, parse_java_major, probe_java_executable,
-    select_best_runtime, select_exact_runtime,
+    select_exact_runtime,
 };
 pub use error::{JavaError, JavaResult};
 pub use provision::{
