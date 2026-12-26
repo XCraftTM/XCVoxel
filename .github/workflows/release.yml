@@ -8,6 +8,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      systems:
+        description: Systems to build packages for
+        default: '["windows-latest", "windows-11-arm", "ubuntu-22.04", "ubuntu-22.04-arm", "macos-latest"]'
 
 permissions:
   contents: read
@@ -20,28 +24,13 @@ env:
 
 jobs:
   packages:
-    name: Packages for ${{ matrix.name }}
+    name: Packages (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-            arch: x64
-          - name: Windows on ARM
-            os: windows-11-arm
-            arch: arm64
-          # An older system, so the programs also run on older distributions.
-          - name: Linux
-            os: ubuntu-22.04
-            arch: x86_64
-          - name: Linux on ARM
-            os: ubuntu-22.04-arm
-            arch: aarch64
-          - name: macOS
-            os: macos-latest
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
+        # An older Ubuntu, so the programs also run on older distributions.
+        os: ${{ fromJSON(inputs.systems || '["windows-latest", "windows-11-arm", "ubuntu-22.04", "ubuntu-22.04-arm", "macos-latest"]') }}
     defaults:
       run:
         shell: bash
@@ -50,7 +39,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.targets }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -71,11 +60,19 @@ jobs:
             cargo install cargo-generate-rpm --version 0.21.1 --locked
           fi
 
-      - name: Collect license texts
+      - name: Collect license texts and names
         run: |
           mkdir -p dist
           cargo xtask licenses dist/LICENSES.txt
           echo "VERSION=$(cargo pkgid -p xcvoxel-ui | sed 's/.*[#@]//')" >> "$GITHUB_ENV"
+          # Windows and Linux have names of their own for the same processors.
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Windows-ARM64) arch=arm64 ;;
+            Windows-*) arch=x64 ;;
+            *-ARM64) arch=aarch64 ;;
+            *) arch=x86_64 ;;
+          esac
+          echo "ARCH=$arch" >> "$GITHUB_ENV"
 
       - name: Package for Windows
         if: runner.os == 'Windows'
@@ -84,7 +81,7 @@ jobs:
           cargo packager --release --formats nsis --packages xcvoxel-ui
           cargo xtask portable --programs target/release \
             --with LICENSE --with THIRD_PARTY_NOTICES.md --with dist/LICENSES.txt \
-            "dist/xcvoxel_${VERSION}_${{ matrix.arch }}_portable.zip"
+            "dist/xcvoxel_${VERSION}_${ARCH}_portable.zip"
 
       - name: Package for Linux
         if: runner.os == 'Linux'
@@ -94,14 +91,14 @@ jobs:
           # for AppImages refuses that.
           tools=~/.cache/.cargo-packager/AppImage
           source=https://github.com/tauri-apps/binary-releases/releases/download/apprun-old
-          curl -sSfL --create-dirs -o "$tools/AppRun-${{ matrix.arch }}" "$source/AppRun-${{ matrix.arch }}"
-          chmod 755 "$tools/AppRun-${{ matrix.arch }}"
+          curl -sSfL --create-dirs -o "$tools/AppRun-${ARCH}" "$source/AppRun-${ARCH}"
+          chmod 755 "$tools/AppRun-${ARCH}"
           cargo packager --release --formats deb,appimage --packages xcvoxel-ui
           cargo generate-rpm -p crates/xcvoxel-ui -o dist/
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse \
             --repo=target/flatpak target/flatpak-build packaging/linux/dev.xcrafttm.xcvoxel.yml
-          flatpak build-bundle target/flatpak "dist/xcvoxel_${VERSION}_${{ matrix.arch }}.flatpak" \
+          flatpak build-bundle target/flatpak "dist/xcvoxel_${VERSION}_${ARCH}.flatpak" \
             dev.xcrafttm.xcvoxel
 
       - name: Package for macOS
