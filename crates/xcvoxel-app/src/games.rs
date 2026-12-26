@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
+use xcvoxel_auth::AuthError;
 use xcvoxel_core::{InstanceRecord, safe_join};
 use xcvoxel_launch::{
     LaunchEvent, PrepareConfig, PreparedLaunch, QuickPlay, RunningInstanceHandle, client_file,
@@ -146,6 +147,10 @@ impl Launcher {
             games.insert(inst.id.clone(), Game { start, state, _mark: mark });
         }
         let slot = Slot { launcher: self, id: &inst.id, start };
+        // The sign-in is checked right before the start, but nothing is downloaded without one.
+        if self.accounts().active_account()?.is_none() {
+            return Err(AuthError::NoActiveAccount.into());
+        }
 
         let settings = self.settings(&inst)?;
         let group_dir = match settings.sync_group.as_deref().filter(|name| !name.is_empty()) {
@@ -303,6 +308,17 @@ mod tests {
     use xcvoxel_core::LauncherPaths;
 
     use super::*;
+    use crate::instances;
+
+    #[tokio::test]
+    async fn nothing_starts_without_an_account() {
+        let (_tmp, launcher) = instances::tests::launcher();
+        let inst = launcher.create_instance(instances::tests::fabric("Test")).expect("create");
+        let started = launcher.launch(LaunchRequest::new(&inst.id), |event| panic!("{event:?}"));
+        let refused = started.await;
+        assert!(matches!(refused, Err(AppError::Auth(AuthError::NoActiveAccount))), "{refused:?}");
+        assert!(!launcher.is_active(&inst.id));
+    }
 
     #[test]
     fn an_instance_runs_only_once_across_programs() {

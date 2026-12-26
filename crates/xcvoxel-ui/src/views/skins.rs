@@ -18,7 +18,7 @@ use xcvoxel_app::AppResult;
 use xcvoxel_app::default_skins::{DEFAULT_SKINS, DefaultSkin, default_skin};
 use xcvoxel_app::render_player;
 use xcvoxel_app::skins::SavedSkin;
-use xcvoxel_auth::{AccountKind, PlayerProfile};
+use xcvoxel_auth::PlayerProfile;
 
 use crate::backend;
 use crate::components::{
@@ -128,13 +128,12 @@ impl SkinsPage {
 
     // ---- Data -------------------------------------------------------------------------------
 
-    fn microsoft_account(&self, cx: &gpui_kit::App) -> Option<String> {
-        let account = self.shell.read(cx).state.active_account()?;
-        (account.kind == AccountKind::Microsoft).then(|| account.id.clone())
+    fn active_account(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.shell.read(cx).state.active_account().map(|account| account.id.clone())
     }
 
     fn load_profile(&mut self, cx: &mut Context<Self>) {
-        self.account = self.microsoft_account(cx);
+        self.account = self.active_account(cx);
         self.profile = None;
         self.selected = Some(self.given_look(cx));
         self.cape = None;
@@ -661,9 +660,7 @@ impl SkinsPage {
                 });
             })
             .into_any_element();
-        let has_account = state.active_account().is_some();
-        let key = if has_account { "skins.offline_account" } else { "skins.account_needed" };
-        let text = state.t(key);
+        let text = state.t("skins.account_needed");
         Some(notice_box(IconName::Info, p.accent_aqua, text, Some(sign_in), p))
     }
 }
@@ -697,7 +694,7 @@ fn tile(
 
 impl Render for SkinsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.account != self.microsoft_account(cx) {
+        if self.account != self.active_account(cx) {
             self.load_profile(cx);
         }
         self.update_preview(window, cx);

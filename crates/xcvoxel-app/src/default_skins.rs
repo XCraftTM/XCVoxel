@@ -104,17 +104,20 @@ pub fn default_skin(player: Uuid) -> (usize, bool) {
 
 #[cfg(test)]
 mod tests {
-    use xcvoxel_auth::offline_uuid;
-
     use super::*;
 
     #[test]
     fn players_look_like_in_the_game() {
         // Computed with Java: Math.floorMod(uuid.hashCode(), 18)
-        for (name, index) in
-            [("XCTester", 10), ("Notch", 4), ("Steve", 11), ("Player", 13), ("Dinnerbone", 2)]
-        {
-            assert_eq!(default_skin(offline_uuid(name)), (index % 9, index < 9), "{name}");
+        for (player, index) in [
+            ("9c22a2c4-6e9f-355d-9baf-a6e29a9dbb91", 10),
+            ("b50ad385-829d-3141-a216-7e7d7539ba7f", 4),
+            ("5627dd98-e6be-3c21-b8a8-e92344183641", 11),
+            ("a01e3843-e521-3998-958a-f459800e4d11", 13),
+            ("4d258a81-2358-3084-8166-05b9faccad80", 2),
+        ] {
+            let player = Uuid::parse_str(player).expect("uuid");
+            assert_eq!(default_skin(player), (index % 9, index < 9), "{player}");
         }
     }
 

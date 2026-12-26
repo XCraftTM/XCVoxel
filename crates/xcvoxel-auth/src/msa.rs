@@ -12,6 +12,8 @@ const MSA_TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/
 const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const MC_XBOX_LOGIN_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
+/// Unlike `entitlements/mcstore`, this one also knows Game Pass.
+const MC_LICENSE_URL: &str = "https://api.minecraftservices.com/entitlements/license";
 const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profile";
 const MSA_SCOPE: &str = "XboxLive.signin offline_access";
 
@@ -192,6 +194,25 @@ struct McLoginResponse {
     expires_in: i64,
 }
 
+/// What an account may play.
+#[derive(Debug, Deserialize)]
+struct McLicenses {
+    #[serde(default)]
+    items: Vec<McLicense>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McLicense {
+    name: String,
+}
+
+impl McLicenses {
+    /// `product_minecraft` would leave out Game Pass.
+    fn include_java_edition(&self) -> bool {
+        self.items.iter().any(|item| item.name == "game_minecraft")
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct McProfileResponse {
     id: String,
@@ -206,8 +227,8 @@ struct McSkin {
     url: String,
 }
 
-/// Exchange a Microsoft OAuth2 access token through Xbox Live -> XSTS -> Minecraft Services
-/// and load the user's Minecraft Java profile.
+/// Exchange a Microsoft OAuth2 access token through Xbox Live -> XSTS -> Minecraft Services, make
+/// sure that the account owns Minecraft: Java Edition, and load its profile.
 pub async fn complete_minecraft_auth(
     http: &reqwest::Client,
     msa_access_token: &str,
@@ -284,10 +305,26 @@ pub async fn complete_minecraft_auth(
     }
     let mc_login: McLoginResponse = mc_resp.json().await?;
 
-    // 4. Fetch Minecraft Java profile (also validates ownership)
+    // 4. Does the account own the game?
+    let license_resp = http
+        .get(MC_LICENSE_URL)
+        .query(&[("requestId", Uuid::new_v4().to_string())])
+        .bearer_auth(&mc_login.access_token)
+        .send()
+        .await?;
+    if !license_resp.status().is_success() {
+        let status = license_resp.status().as_u16();
+        let body = license_resp.text().await.unwrap_or_default();
+        return Err(AuthError::HttpStatus { status, body });
+    }
+    if !license_resp.json::<McLicenses>().await?.include_java_edition() {
+        return Err(AuthError::NoMinecraftLicense);
+    }
+
+    // 5. The player
     let profile_resp = http.get(MC_PROFILE_URL).bearer_auth(&mc_login.access_token).send().await?;
     if profile_resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(AuthError::NoMinecraftLicense);
+        return Err(AuthError::NoPlayerName);
     }
     if !profile_resp.status().is_success() {
         let status = profile_resp.status().as_u16();
@@ -349,6 +386,20 @@ mod tests {
 
         let child = map_xsts_error(2148916238, "");
         assert!(child.to_string().contains("Family"));
+    }
+
+    #[test]
+    fn only_java_edition_counts_as_owned() {
+        for (items, owned) in [
+            (r#"[{ "name": "product_minecraft" }, { "name": "game_minecraft" }]"#, true),
+            (r#"[{ "name": "product_game_pass_pc" }, { "name": "game_minecraft" }]"#, true),
+            (r#"[{ "name": "game_minecraft_bedrock" }]"#, false),
+            ("[]", false),
+        ] {
+            let answer = format!(r#"{{ "items": {items}, "signature": "jwt" }}"#);
+            let licenses: McLicenses = serde_json::from_str(&answer).expect("answer");
+            assert_eq!(licenses.include_java_edition(), owned, "{items}");
+        }
     }
 
     #[test]

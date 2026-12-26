@@ -2,11 +2,12 @@ use thiserror::Error;
 
 pub type AuthResult<T> = Result<T, AuthError>;
 
+pub const APP_NOT_APPROVED: &str = "Microsoft accepted the sign-in, but Mojang has not approved this launcher's client ID yet (aka.ms/mce-reviewappid)";
+pub const NO_LICENSE: &str = "this Microsoft account does not own Minecraft: Java Edition";
+pub const NO_PLAYER_NAME: &str = "this account owns Minecraft: Java Edition, but has no player name yet; choose one on minecraft.net";
+
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error("invalid username '{0}': expected 1-16 characters")]
-    InvalidUsername(String),
-
     #[error("no active account selected; add or select an account first")]
     NoActiveAccount,
 
@@ -25,13 +26,14 @@ pub enum AuthError {
     #[error("Xbox Live error ({code}): {message}")]
     XboxLive { code: u64, message: String },
 
-    #[error(
-        "Microsoft accepted the sign-in, but Mojang has not approved this launcher's client ID yet (aka.ms/mce-reviewappid). Use an offline account until then."
-    )]
+    #[error("{APP_NOT_APPROVED}")]
     AppNotApproved,
 
-    #[error("this Microsoft account does not own Minecraft: Java Edition")]
+    #[error("{NO_LICENSE}")]
     NoMinecraftLicense,
+
+    #[error("{NO_PLAYER_NAME}")]
+    NoPlayerName,
 
     #[error("HTTP authentication request failed: {0}")]
     Http(#[from] reqwest::Error),

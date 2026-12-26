@@ -34,7 +34,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `crates/xcvoxel-net` | Downloads with progress, retries and checksums, rate limits per host, HTTP cache, blob store, signatures, whether there is a connection |
 | `crates/xcvoxel-meta` | Metadata of Minecraft and all mod loaders, installers of Forge and NeoForge, rules, launch profiles |
 | `crates/xcvoxel-java` | Finds Java and installs it from Mojang or Adoptium |
-| `crates/xcvoxel-auth` | Microsoft sign-in, offline accounts, profile and skins, keyring |
+| `crates/xcvoxel-auth` | Microsoft sign-in, ownership of the game, profile and skins, keyring |
 | `crates/xcvoxel-launch` | Prepares and starts games, watches the process, explains crashes, sync groups |
 | `crates/xcvoxel-instance` | What is in an instance: mods and their metadata, content index, components, worlds, servers, screenshots, logs, `instance.toml` |
 | `crates/xcvoxel-store` | `StoreProvider`, registry and combined search, dependencies, updates, installing content |
@@ -54,6 +54,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 ## Good to know
 
 - **Work can be cancelled at any await.** Files go into `Launcher::staging()` first, and new instances get their folder from `new_instance_dir()`, so nothing half done is left behind (`xcvoxel-app/src/unfinished.rs`). Steps that change an instance run in one `blocking` call to their end.
+- **No way to play without an account that owns the game.** Mojang only approves launchers that make sure of this. So there are no offline accounts and no switch that turns the check off, not even for tests. Those that start real games call `xcvoxel-launch` themselves (`tests/live_launch.rs`).
 - **CurseForge answers are never cached or saved.** Its terms forbid it.
 - **Nothing of Minecraft is part of the repository.** Icons with items and blocks are drawn on the user's computer (`xcvoxel-app/src/render.rs`, `game_pictures.rs`), skins are loaded from Mojang.
 - **Files of instances are deleted with `Deletion`** (`xcvoxel-app/src/deletion.rs`), and from the interface with `XcVoxelShell::delete`. Windows does not move a folder while a file manager shows something inside of it, so the entries are moved one by one then. Where there is no recycle bin, the user is asked first.

@@ -57,7 +57,7 @@ publisher = "XCraftTM"
 homepage = "https://github.com/XCraftTM/XCVoxel"
 copyright = "GPL-3.0-only"
 category = "Game"
-long-description = "Keeps every Minecraft version and modpack in an instance of its own and installs mods, resource packs, shaders and modpacks from Modrinth, CurseForge and other stores."
+long-description = "Keeps every Minecraft version and modpack in an instance of its own and installs mods, resource packs, shaders and modpacks from Modrinth, CurseForge and other stores. To play, you need a Microsoft account that owns Minecraft: Java Edition. NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT."
 out-dir = "../../dist"
 binaries = [{ path = "xcvoxel", main = true }, { path = "xcvoxel-cli" }]
 icons = ["../../packaging/icons/*"]

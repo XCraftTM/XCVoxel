@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 keyring.workspace = true
-md-5.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

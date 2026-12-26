@@ -42,7 +42,7 @@ The first version.
 - Links on the websites of Modrinth and CurseForge can open in XCVoxel.
 
 ### Accounts
-- Sign-in with Microsoft, several accounts, offline accounts.
+- Sign-in with Microsoft and several accounts. A game only starts with an account that owns Minecraft: Java Edition.
 - Skins with a 3D preview and a collection, and capes.
 
 ### Launcher

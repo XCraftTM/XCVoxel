@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use xcvoxel_auth::offline_launch_auth;
+use xcvoxel_auth::LaunchAuth;
 use xcvoxel_core::{
     GraphicsBackend, InstanceRecord, LauncherConfig, LauncherPaths, LoaderKind, MemoryOptions,
     OwnOptions, TweakOptions, WindowOptions,
@@ -83,7 +83,12 @@ async fn launch(loader: LoaderKind, mc_version: &str, loader_marker: &str) -> Ve
         prepared.loader_version, prepared.java.version_string
     );
     // Let a second run prove that everything is reused.
-    let auth = offline_launch_auth("XCVoxelTest").expect("offline account");
+    // Nobody signs in on a test computer. The game notices and stays in its main menu.
+    let auth = LaunchAuth {
+        username: "XCVoxelTest".into(),
+        uuid: "00000000-0000-4000-8000-000000000001".into(),
+        access_token: "0".into(),
+    };
     let (tx, mut events) = mpsc::unbounded_channel();
     let mut handle = start_prepared_instance(prepared, auth, tx).await.expect("start");
 

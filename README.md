@@ -2,6 +2,8 @@
 
 An open-source launcher for Minecraft: Java Edition, written in Rust. Easy to use like the Modrinth App, with the depth of Prism Launcher, and open for stores of your own.
 
+**NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
+
 ![Library with instances in categories](docs/images/library.png)
 
 ## What it does
@@ -17,13 +19,23 @@ An open-source launcher for Minecraft: Java Edition, written in Rust. Easy to us
 - **Skins and capes** with a 3D preview.
 - **AI assistants** such as Claude, Codex and Copilot can look after your instances, and a command line does it for scripts.
 - **Works offline:** what was loaded before starts without the internet.
-- No ads, no telemetry. Tokens are kept in the keyring of your system, never in files.
+- No ads, no telemetry.
 
 The interface is available in English and German, with three themes and three sizes.
 
 ![Search for mods with filters](docs/images/discover.png)
 
 ![Mods of an instance, with switches and updates](docs/images/content.png)
+
+## Your account
+
+To play, sign in with a Microsoft account that owns Minecraft: Java Edition. XCVoxel asks Mojang's services for that before a game can start. There are no offline or guest accounts.
+
+- You enter your password on Microsoft's own page. XCVoxel never sees it.
+- The sign-in goes straight to Microsoft, Xbox Live and Mojang, without a server in between. The developer gets no data about you.
+- Tokens are kept in the keyring of your system, never in files or logs. Removing the account in the settings deletes them.
+- When you have no internet, you can go on playing with the account that was checked before.
+- The game itself is downloaded from Mojang's servers. XCVoxel does not contain or pass on any part of it.
 
 ## Install
 
@@ -85,4 +97,9 @@ cargo fmt --all -- --check
 
 Forge and NeoForge are installed with their own installers. If you use Forge, please consider [supporting the project](https://www.patreon.com/LexManos).
 
-**Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.** To play, you need an account that owns Minecraft: Java Edition.
+## Contact
+
+XCVoxel is developed and published by [XCraftTM](https://github.com/XCraftTM), who is responsible for it. Mojang and Microsoft are not, so please do not ask them for help with it.
+
+- Problems and ideas: [issues](https://github.com/XCraftTM/XCVoxel/issues)
+- Everything else, also reports about security: [erikselesnev31@gmail.com](mailto:erikselesnev31@gmail.com)

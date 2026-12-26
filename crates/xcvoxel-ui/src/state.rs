@@ -7,7 +7,7 @@ use xcvoxel_app::{
     AppError, AppResult, Assistant, CulpritSearch, IN_USE, Launcher, NewInstance, NewVersion,
     Restart, StoreLinks,
 };
-use xcvoxel_auth::{AccountRecord, DeviceCodePrompt};
+use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE, NO_PLAYER_NAME};
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, GameOptions, GraphicsBackend, InstanceGroupRecord,
     InstanceRecord, LauncherConfig, LauncherPaths, LocaleRegistry, StoreConfigRecord,
@@ -485,6 +485,9 @@ impl LauncherState {
             (OFFLINE, "offline.error"),
             (IN_USE, "notice.in_use"),
             (NEEDS_ROSETTA, "notice.needs_rosetta"),
+            (APP_NOT_APPROVED, "accounts.not_approved"),
+            (NO_LICENSE, "accounts.no_license"),
+            (NO_PLAYER_NAME, "accounts.no_player_name"),
         ];
         match known.iter().find(|(message, _)| text.ends_with(message)) {
             Some((_, key)) => self.t(key).to_string(),

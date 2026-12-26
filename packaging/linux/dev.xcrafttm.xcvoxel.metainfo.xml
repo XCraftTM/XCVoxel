@@ -14,11 +14,15 @@
       XCVoxel keeps every Minecraft version and modpack in an instance of its own and installs
       mods, resource packs, shaders and modpacks from Modrinth, CurseForge and other stores.
     </p>
-    <p>XCVoxel is not an official Minecraft product.</p>
+    <p>To play, you need a Microsoft account that owns Minecraft: Java Edition.</p>
+    <p>
+      NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+    </p>
   </description>
   <launchable type="desktop-id">xcvoxel.desktop</launchable>
   <url type="homepage">https://github.com/XCraftTM/XCVoxel</url>
   <url type="bugtracker">https://github.com/XCraftTM/XCVoxel/issues</url>
+  <url type="contact">mailto:erikselesnev31@gmail.com</url>
   <categories>
     <category>Game</category>
   </categories>

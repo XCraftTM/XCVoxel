@@ -74,7 +74,6 @@ pub struct Job {
 pub struct XcVoxelShell {
     pub state: LauncherState,
     pub search_input: Entity<InputState>,
-    pub offline_name_input: Entity<InputState>,
     pub client_id_input: Entity<InputState>,
     /// Options that apply to all games.
     pub game_options: Entity<GameOptionsView>,
@@ -99,9 +98,6 @@ impl XcVoxelShell {
         let config = &state.config;
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(state.t("library.search")));
-        let offline_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(state.t("accounts.offline_placeholder"))
-        });
         let client_id = config.custom_msa_client_id.clone().unwrap_or_default();
         let client_id_input = cx.new(|cx| InputState::new(window, cx).default_value(client_id));
         let (shell, automatic) = (cx.entity(), state.t("settings.window_auto"));
@@ -112,11 +108,6 @@ impl XcVoxelShell {
                 if matches!(event, InputEvent::Change) {
                     this.state.search = input.read(cx).value().to_string();
                     cx.notify();
-                }
-            }),
-            cx.subscribe_in(&offline_name_input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.add_offline_account(window, cx);
                 }
             }),
             cx.subscribe(&client_id_input, |this, input, event, cx| {
@@ -144,7 +135,6 @@ impl XcVoxelShell {
         let mut this = Self {
             state,
             search_input,
-            offline_name_input,
             client_id_input,
             game_options,
             library_top: Rc::default(),
@@ -905,18 +895,6 @@ impl XcVoxelShell {
         cx.notify();
     }
 
-    pub fn add_offline_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.offline_name_input.read(cx).value().to_string();
-        match backend::launcher(cx).accounts().add_offline_account(&name) {
-            Ok(_) => {
-                self.state.auth_error = None;
-                self.offline_name_input.update(cx, |input, cx| input.set_value("", window, cx));
-            }
-            Err(err) => self.state.auth_error = Some(err.to_string()),
-        }
-        self.accounts_changed(cx);
-    }
-
     pub fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
         self.state.auth_in_progress = true;
         self.state.auth_error = None;
@@ -991,13 +969,8 @@ impl XcVoxelShell {
     pub fn set_locale(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.state.config.locale = code.to_string();
         self.state.save_config();
-        for (input, key) in [
-            (&self.search_input, "library.search"),
-            (&self.offline_name_input, "accounts.offline_placeholder"),
-        ] {
-            let text = self.state.t(key);
-            input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
-        }
+        let text = self.state.t("library.search");
+        self.search_input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
         let (shell, automatic) = (cx.entity(), self.state.t("settings.window_auto"));
         self.game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
         self.pages.update(cx, |pages, _| pages.forget());

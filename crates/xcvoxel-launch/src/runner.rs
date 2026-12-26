@@ -88,7 +88,7 @@ pub fn build_command_args(prepared: &PreparedLaunch, auth: &LaunchAuth) -> Vec<S
         ("auth_session", format!("token:{}:{}", auth.access_token, auth.uuid)),
         ("clientid", "0".to_string()),
         ("auth_xuid", "0".to_string()),
-        ("user_type", auth.user_type.clone()),
+        ("user_type", "msa".to_string()),
         ("user_properties", "{}".to_string()),
         ("version_type", profile.version_type.clone()),
         ("natives_directory", text(&prepared.natives_dir)),

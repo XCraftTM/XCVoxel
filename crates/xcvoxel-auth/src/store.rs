@@ -10,24 +10,15 @@ use crate::error::{AuthError, AuthResult};
 use crate::msa::{
     CompletedMinecraftAuth, complete_minecraft_auth, refresh_msa_token, resolve_msa_client_id,
 };
-use crate::offline::{offline_launch_auth, offline_uuid};
 use crate::vault::{OsKeyringVault, SecretVault};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AccountKind {
-    Microsoft,
-    Offline,
-}
-
-/// Public account metadata persisted in `accounts.json`.
+/// Public metadata of a Microsoft account that owns the game, persisted in `accounts.json`.
 ///
 /// Never contains OAuth refresh tokens or Minecraft access tokens — all secrets live
 /// exclusively inside the OS Keyring via [`SecretVault`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub id: String,
-    pub kind: AccountKind,
     pub username: String,
     pub uuid: String,
     pub active: bool,
@@ -42,7 +33,6 @@ pub struct LaunchAuth {
     pub username: String,
     pub uuid: String,
     pub access_token: String,
-    pub user_type: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -84,52 +74,15 @@ impl AccountManager {
         let raw = fs::read_to_string(&self.accounts_path).map_err(|source| {
             xcvoxel_core::CoreError::Io { path: self.accounts_path.clone(), source }
         })?;
-        let parsed: AccountsFile = serde_json::from_str(&raw)?;
+        let mut parsed: AccountsFile = serde_json::from_str(&raw)?;
+        // Before the first release, there also were accounts without a sign-in.
+        parsed.accounts.retain(|account| account.expires_at.is_some());
         Ok(parsed.accounts)
     }
 
     pub fn active_account(&self) -> AuthResult<Option<AccountRecord>> {
         let accounts = self.list_accounts()?;
         Ok(accounts.iter().find(|a| a.active).cloned().or_else(|| accounts.into_iter().next()))
-    }
-
-    pub fn add_offline_account(&self, username: &str) -> AuthResult<AccountRecord> {
-        let clean = username.trim();
-        if clean.is_empty() || clean.len() > 16 {
-            return Err(AuthError::InvalidUsername(username.to_string()));
-        }
-
-        let mut accounts = self.list_accounts()?;
-        for acc in &mut accounts {
-            acc.active = false;
-        }
-
-        let uuid = offline_uuid(clean).hyphenated().to_string();
-        if let Some(existing) = accounts
-            .iter_mut()
-            .find(|a| a.kind == AccountKind::Offline && a.username.eq_ignore_ascii_case(clean))
-        {
-            existing.username = clean.to_string();
-            existing.uuid = uuid;
-            existing.active = true;
-            let updated = existing.clone();
-            self.save_accounts(&accounts)?;
-            return Ok(updated);
-        }
-
-        let record = AccountRecord {
-            id: Uuid::new_v4().to_string(),
-            kind: AccountKind::Offline,
-            username: clean.to_string(),
-            uuid,
-            active: true,
-            skin_url: None,
-            expires_at: None,
-            created_at: unix_now(),
-        };
-        accounts.push(record.clone());
-        self.save_accounts(&accounts)?;
-        Ok(record)
     }
 
     /// Persist a completed Microsoft account into `accounts.json` and store its secrets
@@ -147,9 +100,7 @@ impl AccountManager {
         let now = unix_now();
         let expires_at = Some(now + auth.mc_expires_in.max(60));
 
-        let record = if let Some(existing) =
-            accounts.iter_mut().find(|a| a.kind == AccountKind::Microsoft && a.uuid == auth.uuid)
-        {
+        let record = if let Some(existing) = accounts.iter_mut().find(|a| a.uuid == auth.uuid) {
             existing.username = auth.username.clone();
             existing.active = true;
             existing.skin_url = auth.skin_url.clone();
@@ -158,7 +109,6 @@ impl AccountManager {
         } else {
             let rec = AccountRecord {
                 id: Uuid::new_v4().to_string(),
-                kind: AccountKind::Microsoft,
                 username: auth.username.clone(),
                 uuid: auth.uuid.clone(),
                 active: true,
@@ -242,59 +192,49 @@ impl AccountManager {
             None => self.active_account()?.ok_or(AuthError::NoActiveAccount)?,
         };
 
-        match &account.kind {
-            AccountKind::Offline => offline_launch_auth(&account.username),
-            AccountKind::Microsoft => {
-                let now = unix_now();
-                let still_valid = account.expires_at.is_some_and(|exp| exp > now + 120);
-                if still_valid
-                    && let Some(token) = self.vault.get_secret(&mc_access_key(&account.id))?
-                {
-                    return Ok(LaunchAuth {
-                        username: account.username,
-                        uuid: account.uuid,
-                        access_token: token,
-                        user_type: "msa".to_string(),
-                    });
-                }
-
-                let refresh = self
-                    .vault
-                    .get_secret(&msa_refresh_key(&account.id))?
-                    .ok_or(AuthError::ReauthRequired)?;
-                let client_id = resolve_msa_client_id(msa_client_id_override);
-                let renew = async {
-                    let msa = refresh_msa_token(http, &client_id, &refresh).await?;
-                    let completed = complete_minecraft_auth(http, &msa.access_token).await?;
-                    AuthResult::Ok((msa, completed))
-                };
-                let (msa, completed) = match renew.await {
-                    Ok(renewed) => renewed,
-                    // Without the internet, the old sign-in is enough for singleplayer.
-                    Err(AuthError::Http(err)) if err.is_connect() || err.is_timeout() => {
-                        let token = self.vault.get_secret(&mc_access_key(&account.id))?;
-                        return Ok(LaunchAuth {
-                            username: account.username,
-                            uuid: account.uuid,
-                            access_token: token.unwrap_or_else(|| "0".to_string()),
-                            user_type: "msa".to_string(),
-                        });
-                    }
-                    Err(err) => return Err(err),
-                };
-                self.save_microsoft_account(
-                    &completed,
-                    msa.refresh_token.as_deref().or(Some(refresh.as_str())),
-                )?;
-
-                Ok(LaunchAuth {
-                    username: completed.username,
-                    uuid: completed.uuid,
-                    access_token: completed.mc_access_token,
-                    user_type: "msa".to_string(),
-                })
-            }
+        let now = unix_now();
+        let still_valid = account.expires_at.is_some_and(|exp| exp > now + 120);
+        if still_valid && let Some(token) = self.vault.get_secret(&mc_access_key(&account.id))? {
+            return Ok(LaunchAuth {
+                username: account.username,
+                uuid: account.uuid,
+                access_token: token,
+            });
         }
+
+        let refresh = self
+            .vault
+            .get_secret(&msa_refresh_key(&account.id))?
+            .ok_or(AuthError::ReauthRequired)?;
+        let client_id = resolve_msa_client_id(msa_client_id_override);
+        let renew = async {
+            let msa = refresh_msa_token(http, &client_id, &refresh).await?;
+            let completed = complete_minecraft_auth(http, &msa.access_token).await?;
+            AuthResult::Ok((msa, completed))
+        };
+        let (msa, completed) = match renew.await {
+            Ok(renewed) => renewed,
+            // Without the internet, the old sign-in is enough for singleplayer.
+            Err(AuthError::Http(err)) if err.is_connect() || err.is_timeout() => {
+                let token = self.vault.get_secret(&mc_access_key(&account.id))?;
+                return Ok(LaunchAuth {
+                    username: account.username,
+                    uuid: account.uuid,
+                    access_token: token.unwrap_or_else(|| "0".to_string()),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        self.save_microsoft_account(
+            &completed,
+            msa.refresh_token.as_deref().or(Some(refresh.as_str())),
+        )?;
+
+        Ok(LaunchAuth {
+            username: completed.username,
+            uuid: completed.uuid,
+            access_token: completed.mc_access_token,
+        })
     }
 
     fn save_accounts(&self, accounts: &[AccountRecord]) -> AuthResult<()> {
@@ -377,18 +317,29 @@ mod tests {
     }
 
     #[test]
-    fn offline_account_crud_and_active_switching() {
+    fn switches_between_accounts_and_forgets_those_without_a_sign_in() {
         let tmp = TempDir::new().expect("temp dir");
-        let mgr = AccountManager::with_vault(
-            tmp.path().join("accounts.json"),
-            Arc::new(MemoryVault::default()),
-        );
+        let path = tmp.path().join("accounts.json");
+        let old = r#"{ "accounts": [{ "id": "x", "kind": { "type": "offline" }, "username": "Alex",
+            "uuid": "", "active": true, "skin_url": null, "expires_at": null, "created_at": 0 }] }"#;
+        fs::write(&path, old).expect("write");
+        let mgr = AccountManager::with_vault(path, Arc::new(MemoryVault::default()));
+        assert_eq!(mgr.active_account().expect("read"), None);
 
-        let a = mgr.add_offline_account("PlayerOne").unwrap();
-        let b = mgr.add_offline_account("PlayerTwo").unwrap();
-        assert_eq!(mgr.active_account().unwrap().unwrap().id, b.id);
-
-        mgr.set_active_account(&a.id).unwrap();
+        let sign_in = |name: &str, uuid: &str| {
+            let auth = CompletedMinecraftAuth {
+                username: name.into(),
+                uuid: uuid.into(),
+                mc_access_token: "token".into(),
+                mc_expires_in: 86400,
+                skin_url: None,
+            };
+            mgr.save_microsoft_account(&auth, None).expect("save")
+        };
+        let (one, two) = (sign_in("PlayerOne", "1"), sign_in("PlayerTwo", "2"));
+        assert_eq!(mgr.active_account().unwrap().unwrap().id, two.id);
+        mgr.set_active_account(&one.id).unwrap();
         assert_eq!(mgr.active_account().unwrap().unwrap().username, "PlayerOne");
+        assert_eq!(mgr.list_accounts().unwrap().len(), 2);
     }
 }

@@ -275,10 +275,6 @@ enum AccountCommand {
     List,
     /// Sign in with Microsoft.
     Login,
-    /// Add an account for singleplayer.
-    Offline {
-        name: String,
-    },
     /// Play with this account from now on.
     Use {
         name: String,
@@ -550,9 +546,6 @@ async fn account(launcher: &Launcher, command: AccountCommand, show: Printer) ->
                 })
                 .await?;
         }
-        AccountCommand::Offline { name } => {
-            accounts.add_offline_account(&name)?;
-        }
         AccountCommand::Use { name } => {
             accounts.set_active_account(&find(&name)?.id)?;
         }
@@ -564,13 +557,12 @@ async fn account(launcher: &Launcher, command: AccountCommand, show: Printer) ->
         .map(|account| {
             json!({
                 "name": account.username,
-                "kind": account.kind,
                 "uuid": account.uuid,
                 "active": account.active,
             })
         })
         .collect();
-    show.table(&list, &["name", "kind", "active"]);
+    show.table(&list, &["name", "uuid", "active"]);
     Ok(())
 }
 

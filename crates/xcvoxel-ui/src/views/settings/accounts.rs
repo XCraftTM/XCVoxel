@@ -1,13 +1,12 @@
-//! Microsoft and offline accounts.
+//! Microsoft accounts.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, ClipboardItem, Context, SharedString, div};
-use xcvoxel_auth::{AccountKind, AccountRecord, DeviceCodePrompt};
+use xcvoxel_auth::{AccountRecord, DeviceCodePrompt};
 
 use crate::components::{
     NeedsInternet as _, account_head, badge, button, card, card_row, hint, icon_button, input_row,
@@ -57,20 +56,6 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
             .into_any_element()
     };
 
-    let offline = h_flex()
-        .gap(u(8.0))
-        .child(
-            div().w(u(200.0)).child(
-                Input::new(&shell.offline_name_input)
-                    .aria_label(state.t("accounts.offline_placeholder")),
-            ),
-        )
-        .child(
-            button("add-offline")
-                .label(state.t("action.add"))
-                .on_click(cx.listener(|this, _, window, cx| this.add_offline_account(window, cx))),
-        );
-
     v_flex()
         .gap(u(20.0))
         .child(accounts)
@@ -83,21 +68,12 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
                 .child(error)
         }))
         .children(state.device_code_prompt.as_ref().map(|code| device_code(state, code, cx)))
-        .child(
-            card(p)
-                .child(setting_row(
-                    state.t("accounts.add_microsoft"),
-                    Some(state.t("accounts.add_microsoft_hint")),
-                    microsoft,
-                    p,
-                ))
-                .child(setting_row(
-                    state.t("accounts.add_offline"),
-                    Some(state.t("accounts.add_offline_hint")),
-                    offline,
-                    p,
-                )),
-        )
+        .child(card(p).child(setting_row(
+            state.t("accounts.add_microsoft"),
+            Some(state.t("accounts.add_microsoft_hint")),
+            microsoft,
+            p,
+        )))
         .child(card(p).child(input_row(
             state.t("accounts.client_id"),
             state.t("accounts.client_id_hint"),
@@ -117,21 +93,11 @@ fn account_row(
     let p = state.palette;
     let (use_id, remove_id, name) =
         (account.id.clone(), account.id.clone(), account.username.clone());
-    let kind = state.t(match account.kind {
-        AccountKind::Microsoft => "accounts.microsoft",
-        AccountKind::Offline => "accounts.offline",
-    });
     let entity = cx.entity();
 
     card_row(p)
         .child(account_head(account, 38.0, p))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().child(account.username.clone()))
-                .child(hint(kind, p)),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(account.username.clone()))
         .child(if active {
             badge(state.t("accounts.active"), p.accent_aqua).into_any_element()
         } else {
