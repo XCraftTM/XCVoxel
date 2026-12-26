@@ -212,6 +212,7 @@ impl DiscoverPage {
             registry.get(&store).ok()?.filters(content).await.ok()
         };
         self.groups_task = Some(backend::run(cx, work, |this, groups, _| {
+            this.groups_task = None;
             this.groups = groups.unwrap_or_default();
         }));
     }

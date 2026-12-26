@@ -51,11 +51,12 @@ The first version.
 - A right click anywhere on an entry opens the same menu as its three dots, and the middle mouse button scrolls every list like in a browser.
 - Several instances can be selected at once to move, pin or delete them.
 - Pages, tabs, tiles and pictures move gently to their place. The settings reduce that to fading, or turn it off.
+- While something loads, its outline is already there. Downloads show their progress as a ring in the side bar, and the list of them opens from there.
 - Three themes, three sizes, English and German. Everything can be reached with the keyboard, `Ctrl+K` finds anything, and the shortcuts can be changed.
 - AI assistants can look after your instances over the Model Context Protocol. The settings connect Claude, Claude Code, Codex, GitHub Copilot, Cursor, Antigravity and Windsurf with a switch, and the window shows at once what they change.
 - Command line `xcvoxel-cli` for terminals and scripts.
 - Updates itself after asking. Every release is signed.
-- Files that several instances use take up space only once, and downloads nobody needs any more are deleted.
+- Files that several instances use take up space only once, and downloads nobody needs any more are deleted. The cache of the stores can be cleared in the settings.
 - Deleted worlds, mods, screenshots and folders of instances go to the recycle bin. Where there is none, as on many USB sticks, XCVoxel asks before they are gone for good.
 - For Windows, macOS and Linux, on Intel, AMD and ARM: installer, portable ZIP, DMG, AppImage, Flatpak, `.deb` and `.rpm`.
 - Portable mode, no ads, no telemetry.

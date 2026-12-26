@@ -5,7 +5,7 @@ use gpui_kit::SharedString;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
     AppError, AppResult, Assistant, CulpritSearch, IN_USE, Launcher, NewInstance, NewVersion,
-    Restart, StoreLinks,
+    Removable, Restart, StoreLinks,
 };
 use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE, NO_PLAYER_NAME};
 use xcvoxel_core::{
@@ -36,7 +36,6 @@ pub enum Page {
     Project(Browse, (String, String)),
     Skins,
     Playtime,
-    Downloads,
     Settings(SettingsSection),
 }
 
@@ -282,8 +281,8 @@ pub struct LauncherState {
     pub assistants: Vec<Assistant>,
     /// Whether terminals know the command line, on systems where the launcher can change that.
     pub in_terminals: Option<bool>,
-    /// Bytes of downloads nothing uses any more. `None` while they are counted.
-    pub unused_files: Option<u64>,
+    /// Space that can be freed. `None` while it is counted.
+    pub removable: Option<Removable>,
     pub plugins: Vec<InstalledPlugin>,
     pub accounts: Vec<AccountRecord>,
     pub java_installations: Vec<JavaInstallation>,
@@ -359,7 +358,7 @@ impl LauncherState {
             store_links: Vec::new(),
             assistants: Vec::new(),
             in_terminals: None,
-            unused_files: None,
+            removable: None,
             plugins: launcher.plugins(),
             accounts: launcher.accounts().list_accounts().unwrap_or_default(),
             java_installations: Vec::new(),
@@ -869,6 +868,12 @@ impl LauncherState {
         self.tasks.push(ActiveTask { kind, instances, projects, progress });
     }
 
+    /// How far all tasks together are, from 0 to 100. `None` while nobody knows.
+    pub fn progress(&self) -> Option<f32> {
+        let known: Vec<f32> = self.tasks.iter().filter_map(ActiveTask::percent).collect();
+        (!known.is_empty()).then(|| known.iter().sum::<f32>() / known.len() as f32)
+    }
+
     /// Projects marked while looking for something for `instance`.
     pub fn picked(&self, instance: Option<&str>) -> &[ProjectSummary] {
         match self.picked.0.as_deref() == instance {
@@ -1199,7 +1204,7 @@ pub mod tests {
         assert_eq!(*state.page(), overview);
         assert!(state.can_go(true));
         // Another page takes the place of everything that was ahead.
-        state.navigate(Page::Downloads);
+        state.navigate(Page::Skins);
         assert!(!state.can_go(true));
 
         // Pages of instances that are gone are skipped.
@@ -1209,7 +1214,7 @@ pub mod tests {
         assert_eq!(*state.page(), Page::Library);
         assert!(!state.can_go(false));
         state.go(true);
-        assert_eq!(*state.page(), Page::Downloads);
+        assert_eq!(*state.page(), Page::Skins);
     }
 
     #[test]

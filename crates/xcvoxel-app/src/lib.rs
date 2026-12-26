@@ -50,4 +50,5 @@ pub use request::{OpenTarget, StartRequest, project_of_page};
 pub use self_update::{NewVersion, VERSION};
 pub use shortcuts::ShortcutPlace;
 pub use skins::SavedSkin;
+pub use storage::Removable;
 pub use xcvoxel_update::Restart;

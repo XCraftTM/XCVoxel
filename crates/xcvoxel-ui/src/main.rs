@@ -16,6 +16,7 @@ mod plates;
 mod reorder;
 mod rich_text;
 mod shell;
+mod skeleton;
 mod state;
 mod theme_bridge;
 mod views;

@@ -265,15 +265,26 @@ pub fn storage(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEleme
         }),
     );
 
-    let unused = match state.unused_files {
-        None => hint(state.t("settings.unused_counting"), p).into_any_element(),
-        Some(0) => hint(state.t("settings.unused_none"), p).into_any_element(),
-        Some(bytes) => button("delete-unused")
-            .label(state.tf("settings.unused_delete", &[("size", &format::bytes(bytes))]))
-            .disabled(shell.is_busy(cx))
-            .on_click(cx.listener(|this, _, _, cx| this.delete_unused_files(cx)))
-            .into_any_element(),
+    let delete = |id: &'static str, bytes: Option<u64>| match bytes {
+        None => Err(hint(state.t("settings.counting"), p)),
+        Some(0) => Err(hint(state.t("settings.nothing_there"), p)),
+        Some(bytes) => {
+            let label = state.tf("settings.delete_size", &[("size", &format::bytes(bytes))]);
+            Ok(button(id).label(label))
+        }
     };
+    let cache = delete("clear-cache", state.removable.map(|removable| removable.cache))
+        .map(|button| button.on_click(cx.listener(|this, _, _, cx| this.clear_cache(cx))));
+    let unused = delete("delete-unused", state.removable.map(|removable| removable.unused_files))
+        .map(|button| {
+            button
+                .disabled(shell.is_busy(cx))
+                .on_click(cx.listener(|this, _, _, cx| this.delete_unused_files(cx)))
+        });
+    let [cache, unused] = [cache, unused].map(|control| match control {
+        Ok(button) => button.into_any_element(),
+        Err(hint) => hint.into_any_element(),
+    });
 
     let watched = state
         .config
@@ -337,6 +348,12 @@ pub fn storage(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEleme
                             this.state.save_config();
                             cx.notify();
                         })),
+                    p,
+                ))
+                .child(setting_row(
+                    state.t("settings.cache"),
+                    Some(state.t("settings.cache_hint")),
+                    cache,
                     p,
                 ))
                 .child(setting_row(

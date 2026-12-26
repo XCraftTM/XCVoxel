@@ -12,17 +12,43 @@ use crate::launcher::Launcher;
 /// Looking at every downloaded file takes a while on slow drives.
 const CLEAN_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// Bytes that can be freed without losing anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Removable {
+    /// Downloaded files that no instance uses any more.
+    pub unused_files: u64,
+    /// Answers of stores and pictures, which are fetched again when somebody looks at them.
+    pub cache: u64,
+}
+
 impl Launcher {
-    /// Size of downloaded files that no instance uses any more.
-    pub async fn unused_files(&self) -> AppResult<u64> {
+    pub async fn removable(&self) -> AppResult<Removable> {
         let launcher = self.clone();
         blocking(move || {
-            Ok(launcher.unused_since(Duration::ZERO).iter().map(|(_, size)| size).sum())
+            let unused_files =
+                launcher.unused_since(Duration::ZERO).iter().map(|(_, size)| size).sum();
+            let pictures = fs::read_dir(launcher.web_images_dir()).into_iter().flatten().flatten();
+            let pictures: u64 = pictures.filter_map(|file| Some(file.metadata().ok()?.len())).sum();
+            let answers = launcher.db().cache_size()?;
+            Ok(Removable { unused_files, cache: pictures + answers })
         })
         .await
     }
 
-    /// Delete them. Nothing should be installed at the same time.
+    /// Delete what stores said, and pictures. Games still start without a connection after it.
+    pub async fn clear_cache(&self) -> AppResult<()> {
+        let launcher = self.clone();
+        blocking(move || {
+            for file in fs::read_dir(launcher.web_images_dir()).into_iter().flatten().flatten() {
+                // One that is being written right now stays.
+                let _ = fs::remove_file(file.path());
+            }
+            Ok(launcher.db().clear_cache()?)
+        })
+        .await
+    }
+
+    /// Delete unused files. Nothing should be installed at the same time.
     pub async fn delete_unused_files(&self) -> AppResult<()> {
         let launcher = self.clone();
         blocking(move || {
@@ -73,7 +99,7 @@ mod tests {
         fs::write(&blob, "left over").expect("file");
         let old = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
         fs::File::options().write(true).open(&blob).expect("open").set_modified(old).expect("age");
-        assert_eq!(launcher.unused_files().await.expect("size"), 9);
+        assert_eq!(launcher.removable().await.expect("size").unused_files, 9);
         launcher.clean_up_downloads();
         assert!(!blob.exists());
 
@@ -84,5 +110,17 @@ mod tests {
         assert!(blob.exists());
         launcher.delete_unused_files().await.expect("delete");
         assert!(!blob.exists());
+    }
+
+    #[tokio::test]
+    async fn the_cache_can_be_cleared() {
+        let (_tmp, launcher) = launcher();
+        let picture = launcher.web_images_dir().join("abc");
+        fs::create_dir_all(launcher.web_images_dir()).expect("dir");
+        fs::write(&picture, "picture").expect("file");
+        assert_eq!(launcher.removable().await.expect("size").cache, 7);
+        launcher.clear_cache().await.expect("clear");
+        assert!(!picture.exists());
+        assert_eq!(launcher.removable().await.expect("size").cache, 0);
     }
 }

@@ -15,10 +15,11 @@ use xcvoxel_instance::{ContentItem, ContentKind, WorldInfo};
 use super::{form_body, pick_files};
 use crate::backend;
 use crate::components::{
-    Disableable as _, button, card, card_row, empty_state, hint, icon_button, loading, local_icon,
+    Disableable as _, button, card, card_row, empty_state, hint, icon_button, local_icon,
     small_icon, switch, u,
 };
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::LauncherState;
 use crate::views::content::{made_for, misfit};
 
@@ -150,7 +151,7 @@ impl Render for DataPacks {
         let state = &self.shell.read(cx).state;
         let p = state.palette;
         let list = match &self.packs {
-            None => loading().into_any_element(),
+            None => skeleton::rows(3, 56.0, 36.0, p),
             Some(packs) if packs.is_empty() => empty_state(
                 IconName::Package,
                 state.t("worlds.data_packs_empty"),

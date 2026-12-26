@@ -21,12 +21,13 @@ use xcvoxel_store::{InstallPlan, PlannedItem};
 use super::install::install_items;
 use crate::backend;
 use crate::components::{
-    Disableable as _, ListScroll as _, NeedsInternet as _, bar, button, hint, loading, local_icon,
-    pick_box, pickable_entry, remote_icon, section_title, small_icon, u,
+    Disableable as _, ListScroll as _, NeedsInternet as _, bar, button, hint, local_icon, pick_box,
+    pickable_entry, remote_icon, section_title, small_icon, u,
 };
 use crate::format;
 use crate::list_keys::{ListKey, ListKeys};
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::LauncherState;
 use crate::views::project::open_changelog;
 
@@ -312,10 +313,9 @@ impl Render for Review {
         let state = &self.shell.read(cx).state;
         let body = match &self.plan {
             None => v_flex()
-                .h(u(180.0))
-                .items_center()
-                .child(loading())
+                .gap(u(12.0))
                 .child(hint(state.t("install.planning"), state.palette))
+                .child(skeleton::rows(4, 56.0, 36.0, state.palette))
                 .into_any_element(),
             Some(Err(err)) => v_flex()
                 .gap(u(16.0))

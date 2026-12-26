@@ -24,10 +24,11 @@ use super::{confirm_harmless, form_body, pick_files};
 use crate::backend;
 use crate::components::{
     Disableable as _, NeedsInternet as _, badge, button, checkbox, choice, hint, labeled_input,
-    list_item, loading, notice_box, time_ago, u,
+    list_item, notice_box, time_ago, u,
 };
 use crate::format;
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::{InstanceTab, LauncherState, NoticeKind};
 use crate::views::library;
 
@@ -367,7 +368,7 @@ impl Render for PackForm {
         });
         form_body()
             .children(versions)
-            .when(self.loading.is_some(), |el| el.child(div().h(u(120.0)).child(loading())))
+            .when(self.loading.is_some(), |el| el.child(skeleton::text(p)))
             .children(body)
             .children(self.error.clone().map(|error| {
                 notice_box(IconName::CircleAlert, p.status_danger, error, open_page, p)
@@ -547,7 +548,7 @@ impl Render for VersionsDialog {
         let state = &self.shell.read(cx).state;
         let p = state.palette;
         let versions = match &self.versions {
-            None => return div().h(u(160.0)).child(loading()),
+            None => return div().pt(u(6.0)).child(skeleton::rows(4, 56.0, 0.0, p)),
             Some(Err(err)) => {
                 let text = state.explain(err);
                 return div().pt(u(6.0)).child(notice_box(

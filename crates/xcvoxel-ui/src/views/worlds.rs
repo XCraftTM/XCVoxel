@@ -25,12 +25,13 @@ use xcvoxel_launch::QuickPlay;
 use crate::backend;
 use crate::components::{
     Menu, MenuItem, button, card, card_row, cover, empty_state, exact_time, hint, icon_button,
-    loading, local_icon, more_button, play_icon_button, segmented, small_icon, u,
+    local_icon, more_button, play_icon_button, segmented, small_icon, u,
 };
 use crate::dialogs::prompt::{self, Prompt};
 use crate::dialogs::{self, confirm, pick_files, pick_target};
 use crate::reorder::Reorder;
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::{LauncherState, NoticeKind};
 use crate::theme_bridge::XcPalette;
 use crate::views::instance_actions::{open_folder, shortcut_menu};
@@ -223,7 +224,7 @@ impl WorldsTab {
     fn servers_list(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         let Some(servers) = &self.servers else {
-            return loading().into_any_element();
+            return skeleton::rows(4, 68.0, 44.0, p);
         };
         let mut rows = servers.visible().peekable();
         if rows.peek().is_none() {
@@ -420,7 +421,7 @@ impl WorldsTab {
     fn worlds_list(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         let Some(worlds) = &self.worlds else {
-            return loading().into_any_element();
+            return skeleton::rows(4, 68.0, 44.0, p);
         };
         if worlds.is_empty() {
             return empty_state(

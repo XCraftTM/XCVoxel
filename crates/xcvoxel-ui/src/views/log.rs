@@ -24,10 +24,11 @@ use super::diagnosis::{self, Shown};
 use crate::backend;
 use crate::components::{
     ListScroll as _, NeedsInternet as _, PAGE_PADDING, button, choice, empty_state, icon_button,
-    loading, notice_box, page_width, segmented, small_icon, u,
+    notice_box, page_width, segmented, small_icon, u,
 };
 use crate::dialogs::confirm_harmless;
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::{
     FocusTarget, InstanceRunState, InstanceTab, LauncherState, LogBuffer, NoticeKind,
 };
@@ -633,7 +634,7 @@ impl Render for LogTab {
                     };
                     diagnosis::render(found, &shown, cx)
                 }
-                _ => loading().into_any_element(),
+                _ => skeleton::text(p),
             },
             Some(log) => div()
                 .relative()

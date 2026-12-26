@@ -15,7 +15,6 @@ use gpui_kit::component::menu::{
 };
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis, ScrollbarHandle};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{self, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -692,16 +691,11 @@ pub fn notice_box(
         .children(action)
 }
 
-/// Spinner in the middle of a page or list that is still loading.
-pub fn loading() -> impl IntoElement {
-    appear_late(div().flex().size_full().items_center().justify_center().child(Spinner::new()))
-}
-
-/// Show that something is loading only after a moment. Most things are there before, and a
-/// spinner that flashes makes them seem slower than they are.
+/// Show that something is loading only after a moment. Most things are there before, and
+/// something that flashes makes them seem slower than they are.
 pub fn appear_late(hint: Div) -> impl IntoElement {
-    let late = |time: f32| (2.0 * time - 1.0).max(0.0);
-    let animation = Animation::new(Duration::from_millis(500)).with_easing(late);
+    let late = |time: f32| (1.6 * time - 0.6).max(0.0);
+    let animation = Animation::new(Duration::from_millis(400)).with_easing(late);
     hint.with_animation("appear-late", animation, |hint, shown| hint.opacity(shown))
 }
 

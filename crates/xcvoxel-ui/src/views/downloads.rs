@@ -1,66 +1,142 @@
-//! Downloads: running and finished background tasks.
+//! Downloads: running and finished background tasks, behind a button of the rail.
+
+use std::f32::consts::TAU;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, SharedString, div};
+use gpui_kit::{
+    Anchor, Animation, AnimationExt as _, AnyElement, Bounds, Context, FontWeight, Hsla,
+    PathBuilder, Pixels, SharedString, Window, canvas, div, point, px,
+};
 
 use crate::components::{
-    card, card_row, empty_state, hint, icon_button, icon_plate, progress_bar, section_title,
-    small_icon, time_ago, u,
+    button, card_row, empty_state, hint, icon_button, icon_plate, progress_bar, small_icon,
+    time_ago, u,
 };
 use crate::format;
 use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::{ActiveTask, FinishedTask, LauncherState, TaskKind};
 
-pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
+/// Button that shows how far the downloads are, and opens the list of them.
+pub fn rail_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
     let state = &shell.state;
     let p = state.palette;
-    if state.tasks.is_empty() && state.finished_tasks.is_empty() {
-        return empty_state(
-            IconName::Download,
-            state.t("downloads.idle_title"),
-            Some(state.t("downloads.idle_body")),
-            None,
-            p,
+    let busy = !state.tasks.is_empty();
+    // The ring is full while it goes away.
+    let percent = if busy { state.progress() } else { Some(100.0) };
+    let color = if busy || shell.downloads_open { p.accent_aqua } else { p.text_secondary };
+
+    let icon = div().relative().flex().items_center().justify_center().size(u(34.0));
+    let icon = motion::switch_over(icon, "downloads-ring", busy, cx, move |el, shown| {
+        el.text_color(color)
+            .when(shown > 0.01, |el| el.child(ring(percent, p.accent_aqua.opacity(shown))))
+            .child(Icon::new(IconName::Download).size(u(21.0 - 6.0 * shown)))
+    });
+    let label = state.t("nav.downloads");
+    let entity = cx.entity();
+    Popover::new("downloads-list")
+        .anchor(Anchor::LeftCenter)
+        .offset(px(16.0))
+        .open(shell.downloads_open)
+        .on_open_change(cx.listener(|this, open, _, cx| this.show_downloads(*open, cx)))
+        .trigger(
+            button("downloads")
+                .ghost()
+                .size(u(44.0))
+                .p(px(0.0))
+                .rounded(p.radius_md)
+                .accessibility_label(label.clone())
+                .tooltip(label)
+                .child(icon),
         )
-        .into_any_element();
+        .p(px(0.0))
+        .content(move |_, _, cx| entity.update(cx, |shell, cx| list(shell, cx)))
+}
+
+/// Circle that fills up. It turns while nobody knows how much there is to do.
+fn ring(percent: Option<f32>, color: Hsla) -> AnyElement {
+    let circle = move |from: f32, share: f32| {
+        let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, _: &mut _| {
+            paint_arc(bounds, 0.0, 1.0, color.opacity(0.22), window);
+            paint_arc(bounds, from, share, color, window);
+        };
+        canvas(|_, _, _| {}, paint).absolute().inset_0()
+    };
+    let Some(percent) = percent else {
+        let turning = Animation::new(Duration::from_millis(1100)).repeat();
+        return div()
+            .absolute()
+            .inset_0()
+            .with_animation("turning", turning, move |el, turn| el.child(circle(turn, 0.28)))
+            .into_any_element();
+    };
+    circle(0.0, percent / 100.0).into_any_element()
+}
+
+/// Part of a circle, both counted in turns from the top.
+fn paint_arc(bounds: Bounds<Pixels>, from: f32, share: f32, color: Hsla, window: &mut Window) {
+    const STROKE: f32 = 2.5;
+    if share <= 0.0 {
+        return;
+    }
+    let radius = (bounds.size.width - px(STROKE)) / 2.0;
+    let at = |turn: f32| {
+        let (sin, cos) = (turn * TAU).sin_cos();
+        bounds.center() + point(radius * sin, -radius * cos)
+    };
+    let mut path = PathBuilder::stroke(px(STROKE));
+    path.move_to(at(from));
+    // Two halves, because an arc cannot end where it starts.
+    for half in [0.5, 1.0] {
+        let to = at(from + share * half);
+        path.arc_to(point(radius, radius), px(0.0), false, true, to);
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn list(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
+    let state = &shell.state;
+    let p = state.palette;
+    let panel = v_flex().w(u(400.0));
+    if state.tasks.is_empty() && state.finished_tasks.is_empty() {
+        let (title, body) = (state.t("downloads.idle_title"), state.t("downloads.idle_body"));
+        let empty = empty_state(IconName::Download, title, Some(body), None, p);
+        return panel.h(u(230.0)).child(empty).into_any_element();
     }
 
-    v_flex()
-        .id("downloads")
-        .size_full()
-        .overflow_y_scrollbar()
+    let title = |label: &str| {
+        div()
+            .px(u(18.0))
+            .pt(u(14.0))
+            .pb(u(8.0))
+            .text_size(u(13.0))
+            .text_color(p.text_muted)
+            .child(state.t(label))
+    };
+    let running = state.tasks.iter().enumerate().map(|(ix, task)| active_row(state, ix, task, cx));
+    let running: Vec<_> = running.collect();
+    let finished = state.finished_tasks.iter().enumerate();
+    panel
         .child(
             v_flex()
-                .px(u(28.0))
-                .py(u(28.0))
-                .max_w(u(876.0))
-                .gap(u(28.0))
-                .when(!state.tasks.is_empty(), |el| {
-                    let rows = state.tasks.iter().enumerate();
-                    el.child(
-                        v_flex()
-                            .gap(u(12.0))
-                            .child(section_title(state.t("downloads.active"), p))
-                            .child(card(p).children(rows.map(|(ix, task)| {
-                                let row = div().child(active_row(state, ix, task, cx));
-                                motion::enter_later(row, ("task-in", ix), (0.0, -8.0), cx)
-                            }))),
-                    )
+                .id("downloads")
+                .max_h(u(440.0))
+                .overflow_y_scrollbar()
+                .pb(u(4.0))
+                .when(!running.is_empty(), |el| {
+                    el.child(title("downloads.active")).children(running)
                 })
                 .when(!state.finished_tasks.is_empty(), |el| {
-                    let rows = state.finished_tasks.iter();
-                    el.child(
-                        v_flex()
-                            .gap(u(12.0))
-                            .child(section_title(state.t("downloads.finished"), p))
-                            .child(card(p).children(
-                                rows.enumerate().map(|(ix, task)| finished_row(state, ix, task)),
-                            )),
-                    )
+                    el.child(title("downloads.finished"))
+                        .children(finished.map(|(ix, task)| finished_row(state, ix, task)))
                 }),
         )
         .into_any_element()

@@ -9,7 +9,6 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -26,6 +25,7 @@ use crate::components::{
     small_icon, switch, u,
 };
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 
 const LIST_HEIGHT: f32 = 232.0;
 const ROW_HEIGHT: f32 = 36.0;
@@ -291,7 +291,7 @@ impl VersionPicker {
         let state = &self.shell.read(cx).state;
         let p = state.palette;
         let Some(builds) = &self.builds else {
-            return Spinner::new().into_any_element();
+            return skeleton::outline(skeleton::block(180.0, 32.0, p));
         };
         if builds.is_empty() {
             return hint(state.t("create.no_builds"), p).into_any_element();
@@ -337,13 +337,7 @@ impl VersionPicker {
         };
         if state.mojang_manifest.is_none() {
             if state.manifest_loading {
-                return message(
-                    h_flex()
-                        .gap(u(10.0))
-                        .child(Spinner::new())
-                        .child(hint(state.t("create.loading"), p))
-                        .into_any_element(),
-                );
+                return skeleton::rows(6, ROW_HEIGHT, 0.0, p);
             }
             let shell = self.shell.clone();
             return message(

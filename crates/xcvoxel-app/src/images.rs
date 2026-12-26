@@ -17,7 +17,7 @@ const MAX_DOWNLOAD: usize = 24 * 1024 * 1024;
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 impl Launcher {
-    fn web_images_dir(&self) -> PathBuf {
+    pub(crate) fn web_images_dir(&self) -> PathBuf {
         self.paths().image_cache_dir().join("web")
     }
 

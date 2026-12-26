@@ -14,11 +14,12 @@ use xcvoxel_pack::{ExportFormat, ExportOptions, suggested_files};
 use super::{form_body, pick_target};
 use crate::backend;
 use crate::components::{
-    Disableable as _, button, checkbox, hint, icon_button, labeled_input, loading, pressable,
-    segmented, small_icon, u,
+    Disableable as _, button, checkbox, hint, icon_button, labeled_input, pressable, segmented,
+    small_icon, u,
 };
 use crate::file_choice::{Choice, FileChoice};
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::NoticeKind;
 
 struct ExportForm {
@@ -212,7 +213,7 @@ impl Render for ExportForm {
         let can_export = self.files.as_ref().is_some_and(|files| !files.selected().is_empty());
         let files = match &self.files {
             Some(files) => self.file_rows(files, cx).into_any_element(),
-            None => div().h(u(230.0)).child(loading()).into_any_element(),
+            None => div().h(u(230.0)).child(skeleton::rows(5, 44.0, 0.0, p)).into_any_element(),
         };
         form_body()
             .child(

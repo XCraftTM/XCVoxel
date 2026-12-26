@@ -14,9 +14,10 @@ use xcvoxel_pack::{FoundInstance, find_instances, scan_folder};
 use super::{form_body, pick_folder};
 use crate::backend;
 use crate::components::{
-    Disableable as _, button, checkbox, hint, icon_plate, list_item, loading, local_icon, u,
+    Disableable as _, button, checkbox, hint, icon_plate, list_item, local_icon, u,
 };
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::NoticeKind;
 use crate::views::library::version_label;
 
@@ -180,7 +181,7 @@ impl Render for ImportForm {
         let p = state.palette;
         let form = cx.entity();
         let body = match &self.found {
-            None => div().h(u(160.0)).child(loading()).into_any_element(),
+            None => skeleton::rows(3, 56.0, 36.0, p),
             Some(found) if found.is_empty() => {
                 let key = if self.nothing_in_folder { "import.not_here" } else { "import.empty" };
                 hint(state.t(key), p).into_any_element()

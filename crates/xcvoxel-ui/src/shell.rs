@@ -82,6 +82,7 @@ pub struct XcVoxelShell {
     drawn: Option<(Page, usize, f32)>,
     /// Side from which the open page of the setup came.
     pub setup_side: f32,
+    pub downloads_open: bool,
     /// Where the library page started in the window when it was drawn last.
     pub library_top: Rc<Cell<f32>>,
     pub instance_order: Reorder,
@@ -133,6 +134,7 @@ impl XcVoxelShell {
             game_options,
             drawn: None,
             setup_side: 1.0,
+            downloads_open: false,
             library_top: Rc::default(),
             instance_order: Reorder::new("instances"),
             group_order: Reorder::new("groups"),
@@ -276,16 +278,18 @@ impl XcVoxelShell {
 
     pub fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if page == Page::Settings(SettingsSection::Storage) {
-            let launcher = backend::launcher(cx);
-            let count = async move { launcher.unused_files().await };
-            backend::run(cx, count, |shell, bytes, _| shell.state.unused_files = bytes.ok())
-                .detach();
+            self.free_space(async { Ok(()) }, cx);
         }
         if page == Page::Settings(SettingsSection::Assistants) {
             self.read_assistants(cx);
         }
         self.recording = None;
         self.state.navigate(page);
+        cx.notify();
+    }
+
+    pub fn show_downloads(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.downloads_open = open;
         cx.notify();
     }
 
@@ -305,13 +309,28 @@ impl XcVoxelShell {
     }
 
     pub fn delete_unused_files(&mut self, cx: &mut Context<Self>) {
-        self.state.unused_files = None;
+        let launcher = backend::launcher(cx);
+        self.free_space(async move { launcher.delete_unused_files().await }, cx);
+    }
+
+    pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        let launcher = backend::launcher(cx);
+        self.free_space(async move { launcher.clear_cache().await }, cx);
+    }
+
+    /// Do this and count again what can be deleted.
+    fn free_space(
+        &mut self,
+        work: impl Future<Output = AppResult<()>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.removable = None;
         let launcher = backend::launcher(cx);
         let work = async move {
-            launcher.delete_unused_files().await?;
-            launcher.unused_files().await
+            work.await?;
+            launcher.removable().await
         };
-        backend::run(cx, work, |shell, result, _| shell.state.unused_files = result.ok()).detach();
+        backend::run(cx, work, |shell, result, _| shell.state.removable = result.ok()).detach();
         cx.notify();
     }
 
@@ -1257,7 +1276,6 @@ impl Render for XcVoxelShell {
         let side = self.side_of_page(cx);
         let page = match self.state.page() {
             Page::Library => views::library::render(self, window, cx),
-            Page::Downloads => views::downloads::render(self, cx),
             Page::Settings(section) => views::settings::render(self, *section, cx),
             Page::Discover(_)
             | Page::Project(..)
@@ -1302,7 +1320,7 @@ impl Render for XcVoxelShell {
             }))
             .on_action(cx.listener(|this, _: &OpenSkins, _, cx| this.open_page(Page::Skins, cx)))
             .on_action(cx.listener(|this, _: &OpenDownloads, _, cx| {
-                this.open_page(Page::Downloads, cx);
+                this.show_downloads(!this.downloads_open, cx);
             }))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go(false, cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go(true, cx)))

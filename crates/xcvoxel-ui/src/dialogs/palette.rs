@@ -22,6 +22,7 @@ const RECENT: usize = 5;
 enum Target {
     Play(String),
     Page(Page),
+    Downloads,
     NewInstance,
     ImportPack,
     ImportLauncher,
@@ -75,7 +76,11 @@ fn pages(state: &LauncherState, all: bool) -> Vec<Entry> {
         page(discover, "nav.discover", IconName::Compass),
         page(Page::Skins, "nav.skins", IconName::Shirt),
         page(Page::Playtime, "nav.playtime", IconName::ChartColumn),
-        page(Page::Downloads, "nav.downloads", IconName::Download),
+        Entry {
+            target: Target::Downloads,
+            label: state.t("nav.downloads"),
+            icon: IconName::Download,
+        },
         page(settings, "nav.settings", IconName::Settings),
     ];
     if all {
@@ -104,6 +109,7 @@ fn actions(state: &LauncherState) -> Vec<Entry> {
 
 fn go(shell: &Entity<XcVoxelShell>, target: Target, window: &mut Window, cx: &mut App) {
     match target {
+        Target::Downloads => shell.update(cx, |shell, cx| shell.show_downloads(true, cx)),
         Target::NewInstance => new_instance::open(shell, None, window, cx),
         Target::ImportPack => modpack::open_source(shell, window, cx),
         Target::ImportLauncher => import::open(shell, window, cx),

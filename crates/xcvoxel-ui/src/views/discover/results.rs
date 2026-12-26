@@ -24,7 +24,7 @@ use super::filters::PANEL_WIDTH;
 use crate::assets::instance_icon;
 use crate::components::{
     Disableable as _, HoverUnless as _, ListScroll as _, NeedsInternet as _, Pressable, button,
-    choice, cover, empty_state, hint, icon_button, loading, notice_box, page_width, pick_box,
+    choice, cover, empty_state, hint, icon_button, notice_box, page_width, pick_box,
     pickable_entry, pressable, remote_icon, reverse_button, side_look, small_icon, tag,
     tiles_per_line, title_link, u,
 };
@@ -33,6 +33,7 @@ use crate::format;
 use crate::list_keys::ListKey;
 use crate::motion;
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::{LauncherState, Page};
 use crate::theme_bridge::XcPalette;
 use crate::views::content::{kind_icon, type_label};
@@ -210,7 +211,7 @@ impl DiscoverPage {
     fn list(&self, state: &LauncherState, window: &Window, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         let Some(results) = &self.results else {
-            return loading().into_any_element();
+            return self.outline(state, window);
         };
         if results.hits.is_empty() {
             if self.is_offline {
@@ -229,28 +230,7 @@ impl DiscoverPage {
             let body = Some(state.t(body));
             return empty_state(icon, state.t(title), body, None, p).into_any_element();
         }
-        let width = self.width(window);
-        let is_wide = width > WIDE_ROW;
-        // Room for the button with the details, with its name or only an icon.
-        let details = match can_pick(self.shown.content) {
-            true if is_wide => 80.0,
-            true => 36.0,
-            false => 0.0,
-        };
-        let shape = match self.layout(state) {
-            LibraryLayout::Grid => Shape {
-                columns: tiles_per_line(width, CARD_WIDTH, GAP),
-                tags: CARD_TAGS,
-                is_grid: true,
-                is_wide: false,
-            },
-            LibraryLayout::List => Shape {
-                columns: 1,
-                tags: ((width - BESIDE_TAGS - details) / TAG_WIDTH).clamp(1.0, 5.0) as usize,
-                is_grid: false,
-                is_wide,
-            },
-        };
+        let shape = self.shape(state, window);
         div()
             .id("results")
             .role(Role::ListBox)
@@ -276,6 +256,66 @@ impl DiscoverPage {
             )
             .list_scrollbar(&self.scroll, ScrollbarAxis::Vertical)
             .into_any_element()
+    }
+
+    /// How projects are arranged in the window.
+    fn shape(&self, state: &LauncherState, window: &Window) -> Shape {
+        let width = self.width(window);
+        let is_wide = width > WIDE_ROW;
+        // Room for the button with the details, with its name or only an icon.
+        let details = match can_pick(self.shown.content) {
+            true if is_wide => 80.0,
+            true => 36.0,
+            false => 0.0,
+        };
+        match self.layout(state) {
+            LibraryLayout::Grid => Shape {
+                columns: tiles_per_line(width, CARD_WIDTH, GAP),
+                tags: CARD_TAGS,
+                is_grid: true,
+                is_wide: false,
+            },
+            LibraryLayout::List => Shape {
+                columns: 1,
+                tags: ((width - BESIDE_TAGS - details) / TAG_WIDTH).clamp(1.0, 5.0) as usize,
+                is_grid: false,
+                is_wide,
+            },
+        }
+    }
+
+    /// Projects that nobody knows yet.
+    fn outline(&self, state: &LauncherState, window: &Window) -> AnyElement {
+        const LINES: usize = 6;
+        let p = state.palette;
+        let shape = self.shape(state, window);
+        let surface = || div().rounded(p.radius_md).bg(p.bg_surface);
+        let entry = |ix: usize| match shape.is_grid {
+            true => surface()
+                .h(u(CARD_HEIGHT))
+                .child(skeleton::block(0.0, PICTURE_HEIGHT, p).w_full())
+                .child(
+                    h_flex()
+                        .p(u(12.0))
+                        .gap(u(10.0))
+                        .child(skeleton::block(42.0, 42.0, p))
+                        .child(skeleton::lines(ix, p)),
+                )
+                .child(v_flex().px(u(12.0)).child(skeleton::lines(ix + 2, p))),
+            false => surface()
+                .flex()
+                .items_center()
+                .h(u(ROW_HEIGHT))
+                .px(u(14.0))
+                .gap(u(14.0))
+                .child(skeleton::block(84.0, 84.0, p))
+                .child(skeleton::lines(ix, p))
+                .child(skeleton::block(104.0, 32.0, p)),
+        };
+        let entries = (0..LINES * shape.columns)
+            .map(|ix| entry(ix).opacity(skeleton::fainter(ix / shape.columns, LINES)));
+        let grid = div().grid().grid_cols(shape.columns as u16).gap(u(GAP)).pr(u(SCROLLBAR));
+        skeleton::outline(grid.children(entries))
     }
 
     fn on_key(
@@ -660,10 +700,11 @@ impl DiscoverPage {
         let picked = state.picked(instance);
         let results = self.results.as_ref();
         let left = if picked.is_empty() {
-            let total: usize =
-                results.map_or(0, |found| found.stores.iter().map(|store| store.total).sum());
-            let count = format::exact(total as u64);
-            hint(state.tf("discover.total", &[("n", &count)]), p).into_any_element()
+            let total = results.map(|found| {
+                let total: usize = found.stores.iter().map(|store| store.total).sum();
+                state.tf("discover.total", &[("n", &format::exact(total as u64))])
+            });
+            hint(total.unwrap_or_default(), p).into_any_element()
         } else {
             let changing = instance.is_some_and(|id| state.is_active(id) || state.is_changing(id));
             let shell = self.shell.clone();

@@ -347,17 +347,17 @@ A desktop program, not a website: a dark window frame holds one lighter page, su
 │ ▦  │ ╭─────────────────────────────────────────────────────────────────╮ │
 │ ◎  │ │ [icon]  Last played instance              ▪ ▪▪ ▪▪▪▪▪   [▶ Play] │ │
 │ 👕 │ ╰─────────────────────────────────────────────────────────────────╯ │
-│ ⬇  │ Library  [ Search instances ]                 [≡] [+▭] [+ New …]   │
-│    │ ▾ Games 2                                                           │
-│ P1 │   [tile] [tile]                                                     │
-│ P2 │ ▾ Normal Versions 8                                                 │
+│ P1 │ Library  [ Search instances ]                 [≡] [+▭] [+ New …]   │
+│ P2 │ ▾ Games 2                                                           │
+│    │   [tile] [tile]                                                     │
+│ ⬇  │ ▾ Normal Versions 8                                                 │
 │ ⚙  │   [tile] [tile] [tile] [tile] [tile]                                │
 │ 🧑 │                                                                     │
 └────┴─────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Rail:** Library, Discover, Skins, Downloads, pinned instances, Settings, account menu.
-- **Title bar:** Back and Forward like in a browser, also with the side buttons of the mouse, and the way to the page. Pills only appear while something downloads or runs, when a new version is there, or without the internet.
+- **Rail:** Library, Discover, Skins, pinned instances, Downloads, Settings, account menu. Downloads is not a page: the ring around its icon shows the progress, and a click opens the list next to it.
+- **Title bar:** Back and Forward like in a browser, also with the side buttons of the mouse, and the way to the page. Pills only appear while a game runs, when a new version is there, or without the internet.
 - **Library:** panel for the last played instance, then categories as tiles or rows.
 - **Menus:** what is behind three dots also opens with a right click anywhere on the element. Both come from one `Menu` (`components.rs`), so they cannot differ.
 - **Moving things:** an entry follows the pointer and the others glide aside at once. Instances, categories, stores, servers, components and the cards of projects all use `reorder.rs`.
@@ -372,6 +372,7 @@ A desktop program, not a website: a dark window frame holds one lighter page, su
 - **Instance page:** `Overview` (worlds, folders, screenshots, modpack), `Content`, `Worlds` (with servers), `Screenshots`, `Log` (as text or as a diagnosis), `Settings` (general, version, game, Java, advanced).
 - **Playtime page:** opens from the total time in the library, with bars for each day or month and the instances that were played.
 - **Diagnosis of a log:** opens by itself after a crash. What helps is right there: the fix, a switch and the version from before for each suspicious mod, and the search for the mod behind a problem. A click on a message leads to its line in the text.
+- **Loading** (`skeleton.rs`): lists and pages show the outline of what is about to appear, in its shape. It only comes after a moment, because most things are there before.
 - **Movement** (`motion.rs`): short, at most 0.45 seconds, and it shows where something comes from. New pages come from the right and the way back from the left, highlights glide to the selected entry, tiles appear one after the other. Nothing moves while nothing happens, because the launcher often stays open next to a game. The setting has three levels: all, only fading, none.
 - **Setup:** language, theme and sign-in, one after the other, in place of the whole launcher. It comes back when nobody is signed in any more. Links and files that were opened meanwhile wait for its end.
 - **Settings:** Appearance, Shortcuts, Game, Java, Advanced, Stores, Plugins, AI & command line, Storage, Accounts, About.

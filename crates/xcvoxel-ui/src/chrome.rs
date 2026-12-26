@@ -22,9 +22,7 @@ use crate::components::{
 use crate::dialogs;
 use crate::motion;
 use crate::shell::XcVoxelShell;
-use crate::state::{
-    ActiveTask, Browse, InstanceTab, LauncherState, Page, SettingsSection, TaskKind,
-};
+use crate::state::{ActiveTask, Browse, InstanceTab, LauncherState, Page, SettingsSection};
 use crate::views::content::kind_label;
 use crate::views::instance::tab_label;
 use crate::views::instance_actions::instance_menu;
@@ -155,7 +153,6 @@ fn crumbs(state: &LauncherState) -> Vec<(SharedString, Page)> {
         Page::Playtime => {
             vec![(state.t("nav.library"), Page::Library), named("nav.playtime")]
         }
-        Page::Downloads => vec![named("nav.downloads")],
         Page::Settings(section) => {
             let first = Page::Settings(SettingsSection::Appearance);
             vec![(state.t("nav.settings"), first), named(section_label(*section))]
@@ -183,7 +180,7 @@ fn offline(state: &LauncherState, cx: &Context<XcVoxelShell>) -> Option<impl Int
     })
 }
 
-/// Pills for running games and downloads. Empty while nothing is going on.
+/// Pills for running games. Empty while nobody plays.
 fn activity(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> Vec<AnyElement> {
     const MAX_PILLS: usize = 3;
     let state = &shell.state;
@@ -212,22 +209,6 @@ fn activity(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> Vec<AnyElem
                     this.open_instance(&id, InstanceTab::Overview, cx);
                 }))
                 .into_any_element(),
-        );
-    }
-    for (ix, task) in state.tasks.iter().enumerate() {
-        if matches!(task.kind, TaskKind::Launch { .. }) {
-            continue;
-        }
-        let label = state.task_title(&task.kind);
-        pills.push(
-            pill(
-                SharedString::from(format!("activity-job-{ix}")),
-                progress_circle("pill-job", task.percent()),
-                label,
-                p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Downloads, cx)))
-            .into_any_element(),
         );
     }
     pills.truncate(MAX_PILLS);
@@ -341,14 +322,6 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
         .child(rail_item(shell, "library", IconName::LayoutGrid, on_library, Page::Library, cx))
         .child(rail_item(shell, "discover", IconName::Compass, on_discover, discover, cx))
         .child(rail_item(shell, "skins", IconName::Shirt, *page == Page::Skins, Page::Skins, cx))
-        .child(rail_item(
-            shell,
-            "downloads",
-            IconName::Download,
-            *page == Page::Downloads,
-            Page::Downloads,
-            cx,
-        ))
         .when(!pinned.is_empty(), |rail| {
             rail.child(div().flex_none().w(u(28.0)).h(px(1.0)).my(u(4.0)).bg(p.border_default))
                 .child(
@@ -362,6 +335,7 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
                 )
         })
         .child(div().flex_1())
+        .child(crate::views::downloads::rail_button(shell, cx))
         .child(rail_item(
             shell,
             "settings",
@@ -387,10 +361,8 @@ fn rail_item(
         Page::Discover(_) | Page::Project(..) => "nav.discover",
         Page::Skins => "nav.skins",
         Page::Playtime => "nav.playtime",
-        Page::Downloads => "nav.downloads",
         Page::Settings(_) => "nav.settings",
     });
-    let busy = page == Page::Downloads && !shell.state.tasks.is_empty();
     pressable(id, label.clone(), p)
         .aria_selected(active)
         .relative()
@@ -405,9 +377,6 @@ fn rail_item(
         .hover_unless(active, move |s| s.bg(p.bg_surface).text_color(p.text_primary))
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .child(Icon::new(icon).size(u(21.0)))
-        .when(busy, |el| {
-            el.child(div().absolute().right(u(8.0)).top(u(8.0)).child(dot(p.accent_aqua)))
-        })
         .on_click(cx.listener(move |this, _, _, cx| this.open_page(page.clone(), cx)))
 }
 
@@ -430,7 +399,7 @@ fn account_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
         .iter()
         .map(|a| (a.id.clone(), a.username.clone().into(), a.id == active.id))
         .collect();
-    let manage = state.t("accounts.manage");
+    let (add, manage) = (state.t("accounts.add"), state.t("accounts.manage"));
     let entity = cx.entity();
 
     button("account")
@@ -450,16 +419,23 @@ fn account_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
                         entity.update(cx, |shell, cx| shell.use_account(&id, cx))
                     }));
             }
-            let entity = entity.clone();
-            menu.separator().item(
-                MenuItem::new(manage.clone()).icon(small_icon(IconName::Users)).on_click(
-                    move |_, _, cx| {
-                        entity.update(cx, |shell, cx| {
-                            shell.open_page(Page::Settings(SettingsSection::Accounts), cx);
-                        });
-                    },
-                ),
-            )
+            let open = |label: &SharedString, icon, signs_in: bool| {
+                let entity = entity.clone();
+                let open = move |shell: &mut XcVoxelShell, cx: &mut Context<XcVoxelShell>| {
+                    shell.open_page(Page::Settings(SettingsSection::Accounts), cx);
+                    if signs_in {
+                        shell.start_microsoft_login(cx);
+                    }
+                };
+                MenuItem::new(label.clone())
+                    .icon(small_icon(icon))
+                    .on_click(move |_, _, cx| entity.update(cx, open))
+            };
+            menu.separator().item(open(&add, IconName::UserPlus, true)).item(open(
+                &manage,
+                IconName::Users,
+                false,
+            ))
         })
         .into_any_element()
 }

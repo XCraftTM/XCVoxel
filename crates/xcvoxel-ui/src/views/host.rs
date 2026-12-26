@@ -44,9 +44,7 @@ impl PageHost {
             Page::Skins => cx.new(|cx| SkinsPage::new(shell, cx)).into(),
             Page::Playtime => cx.new(|_| PlaytimePage::new(shell)).into(),
             // Drawn by the shell itself.
-            Page::Library | Page::Downloads | Page::Settings(_) => {
-                cx.new(|_| gpui_kit::Empty).into()
-            }
+            Page::Library | Page::Settings(_) => cx.new(|_| gpui_kit::Empty).into(),
         }
     }
 }

@@ -18,7 +18,9 @@ use crate::backend;
 use crate::components::{
     button, card, hint, icon_button, icon_plate, list_item, pressable, remote_icon, small_icon, u,
 };
+use crate::skeleton;
 use crate::state::LauncherState;
+use crate::theme_bridge::XcPalette;
 use crate::views::library::version_line;
 
 pub(super) const PANEL_WIDTH: f32 = 268.0;
@@ -558,6 +560,7 @@ impl DiscoverPage {
             group(FilterKind::Environment, Ways::On),
         ];
         let second = [
+            self.groups_task.is_some().then(|| outline(p)),
             group(FilterKind::Category, Ways::Both),
             group(FilterKind::Feature, Ways::Both),
             group(FilterKind::Resolution, Ways::Both),
@@ -634,6 +637,15 @@ impl DiscoverPage {
             )
             .into_any_element()
     }
+}
+
+/// Groups of the store, before it said which ones it has.
+fn outline(p: XcPalette) -> AnyElement {
+    let chips = [92.0, 116.0, 74.0, 104.0, 84.0, 128.0, 96.0, 70.0];
+    let chips = chips.map(|width| skeleton::block(width, 28.0, p));
+    let title = skeleton::line(0.4, 12.0, p);
+    let chips = h_flex().flex_wrap().gap(u(6.0)).children(chips);
+    skeleton::outline(v_flex().gap(u(12.0)).child(title).child(chips))
 }
 
 fn group_label(text: SharedString) -> impl IntoElement {

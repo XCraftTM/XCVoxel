@@ -29,14 +29,15 @@ use xcvoxel_store::{ContentUpdates, ManualDownload, UpdateCandidate};
 use crate::backend;
 use crate::components::{
     Disableable as _, ListScroll as _, Menu, MenuItem, NeedsInternet as _, bar, button, choice,
-    empty_state, hint, icon_button, list_item, list_slot, loading, local_icon, more_button,
-    notice_box, pick_box, pickable_entry, segmented, small_icon, switch, title_link, u,
+    empty_state, hint, icon_button, list_item, list_slot, local_icon, more_button, notice_box,
+    pick_box, pickable_entry, segmented, small_icon, switch, title_link, u,
 };
 use crate::dialogs::install::install_items;
 use crate::dialogs::{confirm, pick_files, review};
 use crate::format::version_range;
 use crate::list_keys::{ListKey, ListKeys};
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::{Browse, FocusTarget, InstanceTab, LauncherState, NoticeKind, Page};
 
 const ROW_HEIGHT: f32 = 54.0;
@@ -1126,7 +1127,8 @@ impl ContentTab {
 
     fn list(&mut self, state_empty: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         if self.folder.is_none() {
-            return loading().into_any_element();
+            let p = self.shell.read(cx).state.palette;
+            return skeleton::rows(8, ROW_HEIGHT, 36.0, p);
         }
         if self.visible.is_empty() {
             return state_empty;

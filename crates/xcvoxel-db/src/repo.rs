@@ -574,6 +574,20 @@ impl Database {
         let delete = "DELETE FROM http_cache WHERE delete_after < ?1";
         Ok(self.conn.execute(delete, params![now_unix])?)
     }
+
+    /// Size of the answers that [`Self::clear_cache`] deletes.
+    pub fn cache_size(&self) -> DbResult<u64> {
+        let size = "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM http_cache
+             WHERE delete_after IS NOT NULL";
+        let bytes: i64 = self.conn.query_row(size, [], |row| row.get(0))?;
+        Ok(bytes.unsigned_abs())
+    }
+
+    /// Delete everything but what is needed to play, and give its space back.
+    pub fn clear_cache(&self) -> DbResult<()> {
+        self.prune_cache(i64::MAX)?;
+        Ok(self.conn.execute_batch("VACUUM")?)
+    }
 }
 
 fn normalize_group_name(name: &str) -> String {
@@ -788,5 +802,34 @@ mod tests {
         assert_eq!(db.prune_cache(250).unwrap(), 1);
         assert!(db.get_cache("search").unwrap().is_none());
         assert!(db.get_cache("version").unwrap().is_some());
+    }
+
+    #[test]
+    fn clearing_the_cache_leaves_what_is_needed_to_play() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("test.db");
+        // The launcher and its downloads have a connection each.
+        let (db, _other) = (Database::open(&path).expect("db"), Database::open(&path).expect("db"));
+        for (url, delete_after) in [("search", Some(200)), ("version", None)] {
+            let body = vec![b' '; 1_000_000];
+            let url = url.to_string();
+            let (etag, last_modified) = (None, None);
+            db.put_cache(&HttpCacheEntry {
+                url,
+                etag,
+                last_modified,
+                body,
+                fetched_at: 50,
+                expires_at: 100,
+                delete_after,
+            })
+            .expect("put cache");
+        }
+        assert_eq!(db.cache_size().unwrap(), 1_000_000);
+        db.clear_cache().expect("clear");
+        assert_eq!(db.cache_size().unwrap(), 0);
+        assert!(db.get_cache("version").unwrap().is_some());
+        drop((db, _other));
+        assert!(std::fs::metadata(&path).unwrap().len() < 1_500_000);
     }
 }

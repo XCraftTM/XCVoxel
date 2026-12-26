@@ -22,7 +22,7 @@ use super::content::type_label;
 use super::discover::{install_button, pick_button, releases};
 use crate::backend;
 use crate::components::{
-    ListScroll as _, button, cover, empty_state, hint, list_item, list_slot, loading, pressable,
+    ListScroll as _, button, card, cover, empty_state, hint, list_item, list_slot, pressable,
     remote_icon, segmented, small_icon, switch, time_ago, u,
 };
 use crate::dialogs::install::{self, Wanted};
@@ -32,7 +32,9 @@ use crate::format;
 use crate::reorder::Reorder;
 use crate::rich_text::{RichText, rich_text};
 use crate::shell::XcVoxelShell;
+use crate::skeleton;
 use crate::state::{Browse, LauncherState, Page, SettingsSection};
+use crate::theme_bridge::XcPalette;
 use crate::web_image::web_image;
 
 const VERSION_HEIGHT: f32 = 58.0;
@@ -301,7 +303,7 @@ impl ProjectPage {
     fn version_list(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         match &self.versions {
-            None => return loading().into_any_element(),
+            None => return skeleton::rows(8, VERSION_HEIGHT, 0.0, p),
             Some(Err(err)) => return failed(state, err, None),
             Some(Ok(_)) => {}
         }
@@ -506,7 +508,7 @@ impl Render for Changelog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = &self.shell.read(cx).state;
         let body = match &self.text {
-            None => div().h(u(140.0)).child(loading()).into_any_element(),
+            None => skeleton::text(state.palette),
             Some(Err(err)) => hint(state.explain(err), state.palette).into_any_element(),
             Some(Ok(None)) => {
                 hint(state.t("project.no_changelog"), state.palette).into_any_element()
@@ -515,6 +517,33 @@ impl Render for Changelog {
         };
         v_flex().id("changelog").pt(u(6.0)).max_h(u(480.0)).overflow_y_scrollbar().child(body)
     }
+}
+
+/// Shape of the page while nothing is known about the project.
+fn outline(has_room: bool, p: XcPalette) -> AnyElement {
+    let title = v_flex()
+        .flex_1()
+        .gap(u(12.0))
+        .pt(u(8.0))
+        .child(skeleton::line(0.3, 20.0, p))
+        .child(skeleton::line(0.22, 11.0, p))
+        .child(skeleton::line(0.7, 11.0, p));
+    let header = h_flex()
+        .items_start()
+        .gap(u(20.0))
+        .child(skeleton::block(84.0, 84.0, p))
+        .child(title)
+        .child(skeleton::block(120.0, 34.0, p));
+    let side_bar = v_flex()
+        .gap(u(12.0))
+        .children([150.0, 210.0].map(|height| card(p).w(u(272.0)).h(u(height))));
+    let below = h_flex()
+        .items_start()
+        .gap(u(20.0))
+        .child(div().flex_1().child(skeleton::text(p)))
+        .when(has_room, |row| row.child(side_bar));
+    let page = v_flex().gap(u(24.0)).child(header).child(skeleton::block(240.0, 32.0, p));
+    div().px(u(28.0)).pt(u(24.0)).child(skeleton::outline(page.child(below))).into_any_element()
 }
 
 impl Render for ProjectPage {
@@ -526,7 +555,7 @@ impl Render for ProjectPage {
         }
         let state = &self.shell.read(cx).state;
         let details = match &self.details {
-            None => return loading().into_any_element(),
+            None => return outline(has_room, state.palette),
             Some(Err(_)) if backend::launcher(cx).registry().get(&self.store).is_err() => {
                 return store_missing(state, &self.store, &self.shell);
             }
