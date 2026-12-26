@@ -2,6 +2,7 @@
 
 mod about;
 mod accounts;
+mod assistants;
 mod general;
 mod keys;
 mod plugins;
@@ -20,7 +21,7 @@ use crate::views::game_options::GameSection;
 
 pub use keys::Recording;
 
-pub const SECTIONS: [(SettingsSection, &str, IconName); 10] = [
+pub const SECTIONS: [(SettingsSection, &str, IconName); 11] = [
     (SettingsSection::Appearance, "settings.appearance", IconName::Palette),
     (SettingsSection::Keys, "settings.keys", IconName::Keyboard),
     (SettingsSection::Game, "settings.game", IconName::Gamepad2),
@@ -28,6 +29,7 @@ pub const SECTIONS: [(SettingsSection, &str, IconName); 10] = [
     (SettingsSection::Advanced, "instance.advanced", IconName::Terminal),
     (SettingsSection::Stores, "settings.stores", IconName::Store),
     (SettingsSection::Plugins, "settings.plugins", IconName::Plug),
+    (SettingsSection::Assistants, "settings.assistants", IconName::Bot),
     (SettingsSection::Storage, "settings.storage", IconName::HardDrive),
     (SettingsSection::Accounts, "settings.accounts", IconName::Users),
     (SettingsSection::About, "settings.about", IconName::Info),
@@ -66,6 +68,7 @@ pub fn render(
         SettingsSection::Storage => general::storage(shell, cx),
         SettingsSection::Stores => stores::render(shell, cx),
         SettingsSection::Plugins => plugins::render(shell, cx),
+        SettingsSection::Assistants => assistants::render(shell, cx),
         SettingsSection::Accounts => accounts::render(shell, cx),
         SettingsSection::About => about::render(shell, cx),
     };

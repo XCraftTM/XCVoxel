@@ -50,7 +50,8 @@ The first version.
 - A right click anywhere on an entry opens the same menu as its three dots, and the middle mouse button scrolls every list like in a browser.
 - Several instances can be selected at once to move, pin or delete them.
 - Three themes, three sizes, English and German. Everything can be reached with the keyboard, `Ctrl+K` finds anything, and the shortcuts can be changed.
-- Command line `xcvoxel-cli`, which is also a server for the Model Context Protocol.
+- AI assistants can look after your instances over the Model Context Protocol. The settings connect Claude, Claude Code, Codex, GitHub Copilot, Cursor, Antigravity and Windsurf with a switch, and the window shows at once what they change.
+- Command line `xcvoxel-cli` for terminals and scripts.
 - Updates itself after asking. Every release is signed.
 - Files that several instances use take up space only once, and downloads nobody needs any more are deleted.
 - Deleted worlds, mods, screenshots and folders of instances go to the recycle bin. Where there is none, as on many USB sticks, XCVoxel asks before they are gone for good.

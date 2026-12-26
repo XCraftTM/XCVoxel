@@ -1,6 +1,8 @@
 //! Everything the launcher can do, without a user interface. The desktop app and the command
 //! line both use [`Launcher`].
 
+mod assistants;
+mod command_line;
 mod components;
 pub mod content;
 mod culprit;
@@ -29,6 +31,8 @@ pub mod stores;
 pub mod system;
 mod unfinished;
 
+pub use assistants::{Assistant, mcp_entry};
+pub use command_line::{command_line, in_terminals, set_in_terminals};
 pub use components::{Part, part_of};
 pub use culprit::{CulpritSearch, CulpritStep};
 pub use deletion::Deletion;

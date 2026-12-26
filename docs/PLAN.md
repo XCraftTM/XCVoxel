@@ -482,6 +482,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Formats of packs for Minecraft versions that are newer than the launcher, read from the game's own file.
 - [x] Shortcuts to games on macOS, as small programs in `~/Applications` or on the desktop.
 - [x] Flatpak, and packages for ARM. Versions of Minecraft without files for ARM run translated on macOS and Windows, on Linux they get files from Prism's metadata.
+- [x] AI assistants connected with a switch in the settings, and the command line known to all terminals.
 - [x] Used on Ubuntu with GNOME, with games of every mod loader, and on macOS, Linux and Windows on ARM (`.github/workflows/try.yml`).
 - [x] Diagnosis of logs and crash reports, also those of Java itself: cause, suspicious mods with reasons, changes since the last good game, messages in groups.
 
@@ -529,8 +530,8 @@ Decided at the start:
 
 Decided along the way:
 
-5. **One launcher per data folder.** A second start hands its request over, so two processes never change the same library.
-6. **MCP is part of the command line** (`xcvoxel-cli mcp`), because assistants start it as a program of its own without a window.
+5. **One launcher per data folder.** A second start hands its request over, so two windows never show the same library. The command line may work next to it: the window notices changes in the database, and a locked file keeps both from starting the same instance.
+6. **MCP is part of the command line** (`xcvoxel-cli mcp`), because assistants start it as a program of its own without a window. The settings write it into the lists of known assistants (`assistants.rs`), and the uninstaller takes it out again.
 7. **Own installer script for Windows.** The template of cargo-packager took file types away from other programs and did not give them back. XCVoxel only registers its own links, and asks before it opens those of Modrinth and CurseForge.
 8. **CurseForge answers are not cached**, because its terms forbid it. Servers that pass on its answers without a key are not used for the same reason.
 9. **Minecraft's original skins** are loaded from Mojang and not part of the repository, and neither are the pictures of its items and blocks.

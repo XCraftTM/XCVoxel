@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use xcvoxel_app::stores::StoreProblem;
-use xcvoxel_app::{AppResult, Deletion, LaunchRequest, Launcher, Part};
+use xcvoxel_app::{
+    AppResult, Assistant, Deletion, LaunchRequest, Launcher, Part, set_in_terminals,
+};
 use xcvoxel_core::{LauncherPaths, StoreTrustTier};
 use xcvoxel_instance::JarUse;
 use xcvoxel_launch::{LaunchEvent, LogStream, QuickPlay};
@@ -124,6 +126,9 @@ enum Command {
     Store(StoreCommand),
     /// Serve AI assistants over the Model Context Protocol on standard input and output.
     Mcp,
+    /// Take the launcher out of AI assistants and terminals. The uninstaller does this.
+    #[command(hide = true)]
+    Disconnect,
 }
 
 #[derive(Subcommand)]
@@ -328,6 +333,13 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> AppResult<ExitCode> {
+    if matches!(cli.command, Command::Disconnect) {
+        for assistant in Assistant::all().iter().filter(|assistant| assistant.connected) {
+            assistant.connect(false)?;
+        }
+        set_in_terminals(false).map_err(|err| error(err.to_string()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let paths = match cli.data_dir {
         Some(folder) => LauncherPaths::from_root(folder, false),
         None => LauncherPaths::detect()?,
@@ -335,6 +347,7 @@ async fn run(cli: Cli) -> AppResult<ExitCode> {
     let launcher = Launcher::open(paths)?;
     let show = Printer { json: cli.json };
     match cli.command {
+        Command::Disconnect => {}
         Command::Mcp => mcp::serve(launcher).await.map_err(|err| error(err.to_string()))?,
         Command::Launch(args) => return launch(&launcher, args).await,
         Command::List => show.table(
@@ -647,7 +660,7 @@ async fn launch(launcher: &Launcher, args: LaunchArgs) -> AppResult<ExitCode> {
                 done?;
                 break;
             }
-            _ = tokio::signal::ctrl_c() => launcher.stop(&inst.id),
+            _ = tokio::signal::ctrl_c() => { launcher.stop(&inst.id); }
         }
     }
     let code = ended.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(1);

@@ -492,11 +492,9 @@ pub async fn call(
         "instance_status" => {
             launcher.find_instance(&instance?).map(|inst| games.status(&inst.id, lines))
         }
-        "stop_instance" => launcher.find_instance(&instance?).map(|inst| {
-            let was_running = launcher.is_active(&inst.id);
-            launcher.stop(&inst.id);
-            json!({ "stopped": was_running })
-        }),
+        "stop_instance" => launcher
+            .find_instance(&instance?)
+            .map(|inst| json!({ "stopped": launcher.stop(&inst.id) })),
         "read_log" => actions::read_log(launcher, &instance?, args.text("file"), lines).await,
         "list_worlds" => actions::list_worlds(launcher, &instance?),
         "back_up_world" => {

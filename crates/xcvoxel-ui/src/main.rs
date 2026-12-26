@@ -41,7 +41,25 @@ fn smoke_exit() -> Option<Duration> {
     args.nth(1)?.parse().ok().map(Duration::from_millis)
 }
 
+/// An AppImage starts only one program, so this one makes way for the command line if asked to.
+#[cfg(target_os = "linux")]
+fn become_command_line() {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == "cli")
+        && let Ok(program) = std::env::current_exe()
+    {
+        let err =
+            std::process::Command::new(program.with_file_name("xcvoxel-cli")).args(args).exec();
+        eprintln!("could not start the command line: {err}");
+        std::process::exit(1);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    become_command_line();
     let start = Instant::now();
     tracing_subscriber::fmt()
         .with_ansi(std::io::stdout().is_terminal())

@@ -1,5 +1,7 @@
 //! Starting and stopping games.
 
+use std::fs::{self, File, TryLockError};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -27,6 +29,8 @@ static NEXT_START: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Game {
     start: u64,
     state: GameState,
+    /// Keeps other programs from starting the same instance.
+    _mark: Option<File>,
 }
 
 enum GameState {
@@ -72,9 +76,34 @@ impl Drop for Slot<'_> {
 }
 
 impl Launcher {
-    /// Whether a game is being prepared or running.
+    /// Whether a game is being prepared or running, no matter if the window or the command line
+    /// started it.
     pub fn is_active(&self, instance_id: &str) -> bool {
         lock(&self.inner.games).contains_key(instance_id)
+            || File::open(self.mark(instance_id))
+                .is_ok_and(|mark| matches!(mark.try_lock(), Err(TryLockError::WouldBlock)))
+    }
+
+    /// File that is locked while a game is being prepared or running.
+    fn mark(&self, instance_id: &str) -> PathBuf {
+        self.paths().cache_dir().join("running").join(instance_id)
+    }
+
+    fn take_mark(&self, instance_id: &str) -> AppResult<Option<File>> {
+        let mark = self.mark(instance_id);
+        let open = || {
+            fs::create_dir_all(mark.parent()?).ok()?;
+            File::options().write(true).create(true).truncate(false).open(&mark).ok()
+        };
+        let Some(mark) = open() else {
+            return Ok(None);
+        };
+        match mark.try_lock() {
+            Ok(()) => Ok(Some(mark)),
+            Err(TryLockError::WouldBlock) => Err(AppError::AlreadyRunning),
+            // Some network drives have no locks.
+            Err(TryLockError::Error(_)) => Ok(None),
+        }
     }
 
     /// Whether any game is being prepared or running.
@@ -82,17 +111,21 @@ impl Launcher {
         !lock(&self.inner.games).is_empty()
     }
 
-    /// Cancel the preparation, or end the running game.
-    pub fn stop(&self, instance_id: &str) {
-        match lock(&self.inner.games).get_mut(instance_id).map(|game| &mut game.state) {
-            Some(GameState::Preparing(cancel)) => {
+    /// Cancel the preparation, or end the running game. Returns whether this program started it.
+    pub fn stop(&self, instance_id: &str) -> bool {
+        let mut games = lock(&self.inner.games);
+        let Some(game) = games.get_mut(instance_id) else {
+            return false;
+        };
+        match &mut game.state {
+            GameState::Preparing(cancel) => {
                 if let Some(cancel) = cancel.take() {
                     let _ = cancel.send(());
                 }
             }
-            Some(GameState::Running(handle)) => handle.kill(),
-            None => {}
+            GameState::Running(handle) => handle.kill(),
         }
+        true
     }
 
     /// Prepare and start a game. Returns after it was closed.
@@ -108,8 +141,9 @@ impl Launcher {
             if games.contains_key(&inst.id) {
                 return Err(AppError::AlreadyRunning);
             }
+            let mark = self.take_mark(&inst.id)?;
             let state = GameState::Preparing(Some(cancel_tx));
-            games.insert(inst.id.clone(), Game { start, state });
+            games.insert(inst.id.clone(), Game { start, state, _mark: mark });
         }
         let slot = Slot { launcher: self, id: &inst.id, start };
 
@@ -137,8 +171,9 @@ impl Launcher {
             handle = start_prepared_instance(prepared, auth, tx) => handle?,
             _ = &mut cancelled => return Err(AppError::Cancelled),
         };
-        let state = GameState::Running(handle);
-        lock(&self.inner.games).insert(inst.id.clone(), Game { start, state });
+        if let Some(game) = lock(&self.inner.games).get_mut(&inst.id) {
+            game.state = GameState::Running(handle);
+        }
 
         while let Some(event) = events.recv().await {
             match &event {
@@ -261,4 +296,27 @@ fn folder_name(group: &str) -> String {
         xcvoxel_net::HashAlgorithm::Sha1,
     );
     hash[..16].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use xcvoxel_core::LauncherPaths;
+
+    use super::*;
+
+    #[test]
+    fn an_instance_runs_only_once_across_programs() {
+        let folder = tempfile::tempdir().expect("folder");
+        let open = || Launcher::open(LauncherPaths::from_root(folder.path(), false));
+        let [window, assistant] = [open().expect("open"), open().expect("open twice")];
+        let mark = window.take_mark("one").expect("free");
+        assert!(mark.is_some());
+        assert!(assistant.is_active("one"));
+        assert!(!assistant.is_active("two"));
+        assert!(matches!(assistant.take_mark("one"), Err(AppError::AlreadyRunning)));
+        assert!(!assistant.stop("one"), "only the program that started it can end it");
+        drop(mark);
+        assert!(!assistant.is_active("one"));
+        assert!(assistant.take_mark("one").expect("free again").is_some());
+    }
 }

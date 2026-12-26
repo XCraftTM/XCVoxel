@@ -15,8 +15,8 @@ use gpui_kit::{
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use xcvoxel_app::{
-    AppError, AppResult, Deletion, LaunchRequest, Launcher, OpenTarget, ShortcutPlace,
-    StartRequest, StoreLinks,
+    AppError, AppResult, Assistant, Deletion, LaunchRequest, Launcher, OpenTarget, ShortcutPlace,
+    StartRequest, StoreLinks, in_terminals,
 };
 use xcvoxel_core::{ContentType, LoaderKind, unix_now};
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
@@ -48,6 +48,8 @@ use crate::views::{self, PageHost};
 const UPDATE_PAUSE: Duration = Duration::from_millis(60);
 /// How often texts about the time are drawn again. They only show minutes.
 const CLOCK: Duration = Duration::from_secs(20);
+/// How often to look for changes other programs made.
+const OTHER_PROGRAMS: Duration = Duration::from_secs(2);
 /// A bit longer than dialogs take to fade out.
 const DIALOG_FADES: Duration = Duration::from_millis(300);
 
@@ -128,9 +130,7 @@ impl XcVoxelShell {
             // Files and instances may have been changed by other programs meanwhile.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    this.state.files_revision += 1;
-                    this.state.refresh_instances();
-                    cx.notify();
+                    this.refresh(cx);
                 }
             }),
         ];
@@ -162,6 +162,7 @@ impl XcVoxelShell {
         };
         this.watch_connection(cx);
         this.watch_clock(cx);
+        this.watch_other_programs(cx);
         this.load_minecraft_versions(cx);
         this.scan_java(cx);
         let clean_up = |launcher: Launcher| {
@@ -293,6 +294,9 @@ impl XcVoxelShell {
             let count = async move { launcher.unused_files().await };
             backend::run(cx, count, |shell, bytes, _| shell.state.unused_files = bytes.ok())
                 .detach();
+        }
+        if page == Page::Settings(SettingsSection::Assistants) {
+            self.read_assistants(cx);
         }
         self.recording = None;
         self.state.navigate(page);
@@ -525,6 +529,35 @@ impl XcVoxelShell {
         .detach();
     }
 
+    /// Show what the command line or an AI assistant changes while the window is open.
+    fn watch_other_programs(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut seen = None;
+            loop {
+                let checked = this.update(cx, |this, cx| {
+                    let changes = backend::launcher(cx).db().changes_elsewhere().ok();
+                    if seen.is_some() && seen != changes {
+                        this.refresh(cx);
+                    }
+                    changes
+                });
+                let Ok(changes) = checked else {
+                    return;
+                };
+                seen = changes;
+                cx.background_executor().timer(OTHER_PROGRAMS).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Read files and instances again, which other programs may have changed.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.state.files_revision += 1;
+        self.state.refresh_instances();
+        cx.notify();
+    }
+
     pub fn check_connection(&self, cx: &mut Context<Self>) {
         let net = backend::launcher(cx).net().clone();
         let check = async move { net.check_connection().await };
@@ -649,6 +682,16 @@ impl XcVoxelShell {
     pub fn read_store_links(&mut self, cx: &mut Context<Self>) {
         let read = |_| StoreLinks::ALL.into_iter().filter(|links| links.open_here()).collect();
         backend::run_blocking(cx, read, |shell, links, _| shell.state.store_links = links).detach();
+    }
+
+    /// Look which AI assistants there are, and whether they and terminals know the launcher.
+    pub fn read_assistants(&mut self, cx: &mut Context<Self>) {
+        let read = |_| (Assistant::all(), in_terminals());
+        backend::run_blocking(cx, read, |shell, (assistants, in_terminals), _| {
+            shell.state.assistants = assistants;
+            shell.state.in_terminals = in_terminals;
+        })
+        .detach();
     }
 
     /// Show the result of a change to stores or plugins.

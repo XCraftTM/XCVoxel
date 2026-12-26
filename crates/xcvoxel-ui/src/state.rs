@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use gpui_kit::SharedString;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
-    AppError, AppResult, CulpritSearch, IN_USE, Launcher, NewInstance, NewVersion, Restart,
-    StoreLinks,
+    AppError, AppResult, Assistant, CulpritSearch, IN_USE, Launcher, NewInstance, NewVersion,
+    Restart, StoreLinks,
 };
 use xcvoxel_auth::{AccountRecord, DeviceCodePrompt};
 use xcvoxel_core::{
@@ -85,6 +85,7 @@ pub enum SettingsSection {
     Advanced,
     Stores,
     Plugins,
+    Assistants,
     Storage,
     Accounts,
     About,
@@ -269,6 +270,10 @@ pub struct LauncherState {
     pub store_problems: Vec<(String, StoreProblem)>,
     /// Links on web pages that open this launcher.
     pub store_links: Vec<StoreLinks>,
+    /// AI assistants on this computer.
+    pub assistants: Vec<Assistant>,
+    /// Whether terminals know the command line, on systems where the launcher can change that.
+    pub in_terminals: Option<bool>,
     /// Bytes of downloads nothing uses any more. `None` while they are counted.
     pub unused_files: Option<u64>,
     pub plugins: Vec<InstalledPlugin>,
@@ -337,6 +342,8 @@ impl LauncherState {
             stores: Vec::new(),
             store_problems: launcher.store_problems(),
             store_links: Vec::new(),
+            assistants: Vec::new(),
+            in_terminals: None,
             unused_files: None,
             plugins: launcher.plugins(),
             accounts: launcher.accounts().list_accounts().unwrap_or_default(),

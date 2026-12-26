@@ -15,7 +15,7 @@ An open-source launcher for Minecraft: Java Edition, written in Rust. Easy to us
 - **Worlds, servers, screenshots:** back up and copy worlds, see who is online, and join either of them directly, even from a shortcut on the desktop. Screenshots are sorted into groups by day, month or year.
 - **When something breaks:** every log and crash report gets a diagnosis with the cause, the fix, and the mods behind it. If nothing points to a mod, XCVoxel finds it by switching off a part of them at a time. An update that went wrong is taken back with one click. Logs are cleaned of names and tokens before they are shared.
 - **Skins and capes** with a 3D preview.
-- **Command line and MCP server** for scripts and AI assistants.
+- **AI assistants** such as Claude, Codex and Copilot can look after your instances, and a command line does it for scripts.
 - **Works offline:** what was loaded before starts without the internet.
 - No ads, no telemetry. Tokens are kept in the keyring of your system, never in files.
 
@@ -53,9 +53,11 @@ xcvoxel-cli launch Survival
 xcvoxel-cli import my-pack.mrpack
 ```
 
-`xcvoxel-cli --help` shows all commands. With `--json`, they print data for scripts.
+`xcvoxel-cli --help` shows all commands. With `--json`, they print data for scripts. The program is next to the launcher, and *Settings → AI & command line* makes it known to all terminals on Windows. In the AppImage, it is `XCVoxel.AppImage cli`, and with Flatpak `flatpak run --command=xcvoxel-cli dev.xcrafttm.xcvoxel`.
 
-`xcvoxel-cli mcp` serves the same functions over the [Model Context Protocol](https://modelcontextprotocol.io), so an AI assistant can find out why an instance crashes or put a modpack together:
+## AI assistants
+
+An assistant can find out why an instance crashes, or put a modpack together. *Settings → AI & command line* connects Claude, Claude Code, Codex, GitHub Copilot, Cursor, Antigravity and Windsurf with a switch. All others that know the [Model Context Protocol](https://modelcontextprotocol.io) need this entry, with the full path of the program:
 
 ```json
 { "mcpServers": { "xcvoxel": { "command": "xcvoxel-cli", "args": ["mcp"] } } }

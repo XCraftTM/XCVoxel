@@ -317,6 +317,10 @@ FunctionEnd
 Section Uninstall
   !insertmacro CLOSE_LAUNCHER
 
+  ; Takes the launcher out of AI assistants and the folders terminals know.
+  nsExec::Exec '"$INSTDIR\${COMMAND_LINE}" disconnect'
+  Pop $0
+
   Delete "$INSTDIR\${PROGRAM}"
   {{#each binaries}}
   Delete "$INSTDIR\\{{this}}"

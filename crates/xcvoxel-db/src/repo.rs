@@ -50,6 +50,11 @@ impl Database {
         Ok(db)
     }
 
+    /// A number that changes when another program, or another connection, writes to the database.
+    pub fn changes_elsewhere(&self) -> DbResult<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// Seed built-in modular content stores on first run without overwriting user edits.
     pub fn seed_default_stores(&self) -> DbResult<()> {
         struct DefaultStoreSpec {
