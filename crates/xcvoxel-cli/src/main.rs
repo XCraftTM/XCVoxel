@@ -542,7 +542,7 @@ async fn account(launcher: &Launcher, command: AccountCommand, show: Printer) ->
         AccountCommand::Login => {
             launcher
                 .sign_in(|prompt| {
-                    eprintln!("Open {} and enter {}", prompt.verification_uri, prompt.user_code);
+                    eprintln!("Open {} (the code is {})", prompt.link(), prompt.user_code);
                 })
                 .await?;
         }
