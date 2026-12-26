@@ -33,12 +33,6 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
     let state = &shell.state;
     let p = state.palette;
 
-    let themes = div()
-        .grid()
-        .grid_cols(3)
-        .gap(u(14.0))
-        .children(state.themes.list().iter().map(|theme| theme_card(state, theme, cx)));
-
     let size = segmented(
         "size",
         SIZES.map(|(_, key)| state.t(key)),
@@ -75,7 +69,10 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
     v_flex()
         .gap(u(28.0))
         .child(
-            v_flex().gap(u(12.0)).child(section_title(state.t("settings.theme"), p)).child(themes),
+            v_flex()
+                .gap(u(12.0))
+                .child(section_title(state.t("settings.theme"), p))
+                .child(theme_cards(state, cx)),
         )
         .child(
             card(p).child(setting_row(state.t("settings.size"), None, size, p)).child(setting_row(
@@ -86,6 +83,16 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
             )),
         )
         .into_any_element()
+}
+
+/// All themes to choose from.
+pub fn theme_cards(
+    state: &LauncherState,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let cards: Vec<_> =
+        state.themes.list().iter().map(|theme| theme_card(state, theme, cx)).collect();
+    div().grid().grid_cols(3).gap(u(14.0)).children(cards)
 }
 
 /// Miniature of the launcher in the theme's own colors.

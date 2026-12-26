@@ -53,12 +53,7 @@ pub fn title_bar(
     let back = step("back", "nav.back", IconName::ArrowLeft, false);
     let forward = step("forward", "nav.forward", IconName::ArrowRight, true);
 
-    let close = cx.listener(|this, _, window, cx| {
-        if this.may_close(window, cx) {
-            window.remove_window();
-        }
-    });
-    TitleBar::new().on_close_window(close).h(u(44.0)).pl(px(0.0)).child(
+    window_bar(cx).child(
         h_flex()
             .size_full()
             .min_w_0()
@@ -76,6 +71,23 @@ pub fn title_bar(
             .children(activity(shell, cx))
             .children(new_version(shell, cx)),
     )
+}
+
+/// Title bar of the setup, which has no pages to go to.
+pub fn bare_title_bar(
+    shell: &XcVoxelShell,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    window_bar(cx).child(h_flex().size_full().justify_end().children(offline(&shell.state, cx)))
+}
+
+fn window_bar(cx: &mut Context<XcVoxelShell>) -> TitleBar {
+    let close = cx.listener(|this, _, window, cx| {
+        if this.may_close(window, cx) {
+            window.remove_window();
+        }
+    });
+    TitleBar::new().on_close_window(close).h(u(44.0)).pl(px(0.0))
 }
 
 /// The way to the open page. All parts but the last one lead there.

@@ -91,6 +91,14 @@ pub enum SettingsSection {
     About,
 }
 
+/// Pages of the setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupStep {
+    Language,
+    Theme,
+    Account,
+}
+
 /// How the last look for a new version of the launcher went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheck {
@@ -286,6 +294,10 @@ pub struct LauncherState {
     pub device_code_prompt: Option<DeviceCodePrompt>,
     pub auth_in_progress: bool,
     pub auth_error: Option<String>,
+    /// The sign-in only failed because Mojang has not approved the launcher yet.
+    pub not_approved: bool,
+    /// Where the setup is, while it [is needed](Self::needs_setup).
+    pub setup: SetupStep,
 
     /// New version of the launcher.
     pub update: Option<NewVersion>,
@@ -332,6 +344,9 @@ impl LauncherState {
         let config = launcher.config();
         let (themes, locales) = appearance_files(&launcher);
         let palette = XcPalette::from_manifest(themes.get(&config.theme_id));
+        // Whoever only needs to sign in again has chosen the rest before.
+        let is_new = config.last_version.is_empty();
+        let setup = if is_new { SetupStep::Language } else { SetupStep::Account };
         Self {
             config,
             themes,
@@ -353,6 +368,8 @@ impl LauncherState {
             device_code_prompt: None,
             auth_in_progress: false,
             auth_error: None,
+            not_approved: false,
+            setup,
             update: None,
             update_check: UpdateCheck::NotYet,
             restart: None,
@@ -941,6 +958,11 @@ impl LauncherState {
     // Accounts, stores and settings
     // -------------------------------------------------------------------------
 
+    /// Nobody uses the launcher without an account.
+    pub fn needs_setup(&self) -> bool {
+        self.accounts.is_empty() && !self.config.waits_for_approval
+    }
+
     pub fn active_account(&self) -> Option<&AccountRecord> {
         self.accounts.iter().find(|a| a.active).or_else(|| self.accounts.first())
     }
@@ -1003,7 +1025,7 @@ pub mod tests {
 
     use super::*;
     use tempfile::TempDir;
-    use xcvoxel_auth::MemoryVault;
+    use xcvoxel_auth::{CompletedMinecraftAuth, MemoryVault};
 
     pub fn state() -> (TempDir, LauncherState) {
         let tmp = TempDir::new().expect("temp dir");
@@ -1029,6 +1051,32 @@ pub mod tests {
             .into_iter()
             .flat_map(|s| s.instances.into_iter().map(|i| i.name))
             .collect()
+    }
+
+    #[test]
+    fn the_setup_stays_until_somebody_signs_in() {
+        let (_tmp, mut state) = state();
+        assert!(state.needs_setup());
+        assert_eq!(state.setup, SetupStep::Language);
+        state.notice_update("1.0.0");
+        let mut again = LauncherState::new(state.launcher.clone()).expect("state");
+        assert!(again.needs_setup());
+        assert_eq!(again.setup, SetupStep::Account, "language and theme are chosen already");
+
+        let player = CompletedMinecraftAuth {
+            username: "Steve".into(),
+            uuid: "1".into(),
+            mc_access_token: "token".into(),
+            mc_expires_in: 86400,
+            skin_url: None,
+        };
+        let accounts = again.launcher.accounts().clone();
+        let account = accounts.save_microsoft_account(&player, None).expect("save");
+        again.refresh_accounts();
+        assert!(!again.needs_setup());
+        accounts.remove_account(&account.id).expect("remove");
+        again.refresh_accounts();
+        assert!(again.needs_setup());
     }
 
     #[test]

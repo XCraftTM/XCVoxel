@@ -133,6 +133,9 @@ pub struct LauncherConfig {
     /// Folder that is watched for files the user downloads in the browser. `None` for the
     /// system's download folder.
     pub download_folder: Option<PathBuf>,
+    /// Mojang has not approved the launcher yet, so nobody can sign in, and its window opens without
+    /// an account. This has to go once it is approved.
+    pub waits_for_approval: bool,
     /// Look for a new version of the launcher when it starts.
     pub look_for_updates: bool,
     /// Launcher version that ran last, to notice an update.
@@ -159,6 +162,7 @@ impl Default for LauncherConfig {
             use_hardlinks: true,
             max_concurrent_downloads: 8,
             download_folder: None,
+            waits_for_approval: false,
             look_for_updates: true,
             last_version: String::new(),
             keys: BTreeMap::new(),

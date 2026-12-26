@@ -41,6 +41,11 @@ def main():
     pictures.mkdir(parents=True, exist_ok=True)
     data = pathlib.Path(tempfile.mkdtemp())
     (data / "config.toml").write_text('locale = "en"\n')
+    # The setup only ends once somebody is signed in. Without a sign-in in the keyring, this one is
+    # only good for looking at the pages: games do not start with it.
+    player = {"id": "test", "username": "Test", "uuid": "", "active": True, "skin_url": None}
+    accounts = {"accounts": [player | {"expires_at": 0, "created_at": 0}]}
+    (data / "accounts.json").write_text(json.dumps(accounts))
     env = dict(
         os.environ,
         XCVOXEL_DATA_DIR=str(data),

@@ -2,9 +2,8 @@
 
 use gpui_kit::component::{TitleBar, WindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, BorrowAppContext as _, Bounds, Context,
-    Entity, Global, KeyBinding, Menu, MenuItem, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, px, size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Global, KeyBinding,
+    Menu, MenuItem, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, px, size,
 };
 use tracing::error;
 use xcvoxel_app::single::Incoming;
@@ -21,7 +20,7 @@ struct MainWindow {
     shell: Option<Entity<XcVoxelShell>>,
     window: Option<AnyWindowHandle>,
     opening: bool,
-    /// Requests that arrived while the window opens.
+    /// Requests that arrived while the window opens, or before somebody signed in.
     waiting: Vec<StartRequest>,
     /// New version of the launcher that takes over when this one ends.
     successor: Option<Restart>,
@@ -128,13 +127,9 @@ fn open(state: Option<LauncherState>, cx: &mut App) {
         let opened = opened.await;
         cx.update(|cx| match opened {
             Ok((window, _)) => {
-                let waiting = cx.update_global(|main: &mut MainWindow, _| {
-                    (main.window, main.opening) = (Some(window), false);
-                    std::mem::take(&mut main.waiting)
-                });
-                for request in waiting {
-                    pass_on(request, cx);
-                }
+                let main = cx.global_mut::<MainWindow>();
+                (main.window, main.opening) = (Some(window), false);
+                hand_out(cx);
             }
             Err(err) => {
                 error!(%err, "could not open the window");
@@ -195,12 +190,23 @@ pub fn handle(incoming: Incoming, cx: &mut App) {
     pass_on(request, cx);
 }
 
+/// Do what had to wait.
+pub fn hand_out(cx: &mut App) {
+    for request in std::mem::take(&mut cx.global_mut::<MainWindow>().waiting) {
+        pass_on(request, cx);
+    }
+}
+
 fn pass_on(request: StartRequest, cx: &mut App) {
     let main = cx.global_mut::<MainWindow>();
     let (Some(window), Some(shell)) = (main.window, main.shell.clone()) else {
         main.waiting.push(request);
         return;
     };
+    if shell.read(cx).state.needs_setup() {
+        cx.global_mut::<MainWindow>().waiting.push(request);
+        return;
+    }
     let _ = window.update(cx, |_, window, cx| {
         shell.update(cx, |shell, cx| shell.handle(request, window, cx));
     });

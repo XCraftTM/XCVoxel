@@ -18,6 +18,7 @@ use xcvoxel_app::{
     AppError, AppResult, Assistant, Deletion, LaunchRequest, Launcher, OpenTarget, ShortcutPlace,
     StartRequest, StoreLinks, in_terminals,
 };
+use xcvoxel_auth::AuthError;
 use xcvoxel_core::{ContentType, LoaderKind, unix_now};
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -886,6 +887,7 @@ impl XcVoxelShell {
     pub fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
         self.state.auth_in_progress = true;
         self.state.auth_error = None;
+        self.state.not_approved = false;
         self.state.device_code_prompt = None;
         let launcher = backend::launcher(cx);
         let (tx, code) = tokio::sync::oneshot::channel();
@@ -909,11 +911,18 @@ impl XcVoxelShell {
                 match result {
                     Ok(account) => {
                         shell.accounts_changed(cx);
+                        shell.state.config.waits_for_approval = false;
+                        shell.state.save_config();
+                        cx.defer(main_window::hand_out);
                         let name = [("name", account.username.as_str())];
                         let title = shell.state.tf("notice.signed_in", &name);
                         shell.state.notify(NoticeKind::Success, title, None);
                     }
-                    Err(err) => shell.state.auth_error = Some(shell.state.explain(&err)),
+                    Err(err) => {
+                        shell.state.not_approved =
+                            matches!(err, AppError::Auth(AuthError::AppNotApproved));
+                        shell.state.auth_error = Some(shell.state.explain(&err));
+                    }
                 }
             });
         }));
@@ -927,6 +936,14 @@ impl XcVoxelShell {
         if let Some(login) = self.login.take() {
             cx.defer(move |_| drop(login));
         }
+        cx.notify();
+    }
+
+    /// Leave the setup without an account, as long as nobody can get one.
+    pub fn look_around(&mut self, cx: &mut Context<Self>) {
+        self.state.config.waits_for_approval = true;
+        self.state.save_config();
+        cx.defer(main_window::hand_out);
         cx.notify();
     }
 
@@ -1199,6 +1216,17 @@ impl Render for XcVoxelShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_notices(window, cx);
         let p = self.state.palette;
+        if self.state.needs_setup() {
+            return v_flex()
+                .track_focus(&self.focus)
+                .size_full()
+                .bg(p.bg_void)
+                .text_color(p.text_primary)
+                .text_sm()
+                .child(chrome::bare_title_bar(self, cx))
+                .child(views::setup::render(self, cx))
+                .into_any_element();
+        }
 
         let page = match self.state.page() {
             Page::Library => views::library::render(self, window, cx),
@@ -1277,5 +1305,6 @@ impl Render for XcVoxelShell {
                         .child(page),
                 ),
             )
+            .into_any_element()
     }
 }

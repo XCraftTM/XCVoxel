@@ -372,7 +372,8 @@ A desktop program, not a website: a dark window frame holds one lighter page, su
 - **Instance page:** `Overview` (worlds, folders, screenshots, modpack), `Content`, `Worlds` (with servers), `Screenshots`, `Log` (as text or as a diagnosis), `Settings` (general, version, game, Java, advanced).
 - **Playtime page:** opens from the total time in the library, with bars for each day or month and the instances that were played.
 - **Diagnosis of a log:** opens by itself after a crash. What helps is right there: the fix, a switch and the version from before for each suspicious mod, and the search for the mod behind a problem. A click on a message leads to its line in the text.
-- **Settings:** Appearance, Shortcuts, Game, Java, Advanced, Stores, Plugins, Storage, Accounts, About.
+- **Setup:** language, theme and sign-in, one after the other, in place of the whole launcher. It comes back when nobody is signed in any more. Links and files that were opened meanwhile wait for its end.
+- **Settings:** Appearance, Shortcuts, Game, Java, Advanced, Stores, Plugins, AI & command line, Storage, Accounts, About.
 - **Palette** (`Ctrl+K`): play, open or change anything by typing.
 - **Messages** appear at the bottom right, never on top of the Play button.
 - **Shortcuts to games** hand `--launch` to the launcher, optionally with `--world` or `--server`. A launcher that was only opened for that shows how far the start is, steps aside when the game shows its window, and ends with it.
@@ -487,7 +488,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Diagnosis of logs and crash reports, also those of Java itself: cause, suspicious mods with reasons, changes since the last good game, messages in groups.
 
 ### Open
-- [ ] Approval of the client id by Mojang. The Microsoft sign-in can only be tested to its end after that.
+- [ ] Approval of the client id by Mojang. The Microsoft sign-in can only be tested to its end after that. Until then, the setup lets people look around without an account after Mojang's refusal. This has to go with the approval: `waits_for_approval` in the configuration and everything that uses it.
 - [ ] Games on a real Mac. The launcher was used on macOS, and games start there up to their window, but GitHub's computers have no graphics card for more.
 
 ### Measured

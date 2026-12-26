@@ -82,7 +82,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `backend.rs` | Runs work on Tokio and brings results back to the views |
 | `chrome.rs` | Title bar with the way to the page, left rail |
 | `components.rs` | Shared building blocks (`pressable`, `pickable_entry`, `segmented`, `card`, `setting_row`, ...). Lengths go through `u(px)` so they follow the interface size. Use `button`, `switch`, `checkbox` and `MenuItem` instead of the library's, which have no pointing hand; Clippy checks that. Texts like "3 h ago" go through `time_ago` or `exact_time`, and things to choose from get their highlight with `hover_unless`. Menus are a `Menu`, which opens behind the three dots of a `more_button` and with a right click on the whole element. Lists get their scroll bar from `list_scrollbar`, which also makes the middle mouse button work, and `tiles_per_line` tells how many tiles fit |
-| `views/`, `dialogs/` | Pages and dialogs. `views/game_options.rs` shows the options of the launcher and of single instances, `views/diagnosis.rs` what a log says about problems, `views/culprit.rs` the search for the mod behind one |
+| `views/`, `dialogs/` | Pages and dialogs. `views/game_options.rs` shows the options of the launcher and of single instances, `views/diagnosis.rs` what a log says about problems, `views/setup.rs` the setup that is shown until somebody signed in, `views/culprit.rs` the search for the mod behind one |
 | `plates.rs`, `assets.rs`, `web_image.rs`, `theme_bridge.rs` | Voxel textures, embedded assets, pictures from the web, theme colors |
 | `keys.rs` | Shortcuts and what users changed about them |
 | `format.rs`, `file_choice.rs` | Times, sizes and counts as text, file dialogs |
@@ -91,7 +91,7 @@ Design rules live in [`docs/PLAN.md`](docs/PLAN.md) section 6. In short: no page
 
 ### Looking at the UI without clicking yourself
 
-The `driver` feature reads commands from stdin and can take screenshots. Point it at a scratch data directory, never at real user data:
+The `driver` feature reads commands from stdin and can take screenshots. Point it at a scratch data directory, never at real user data. Only the setup is there without an account; `.github/try.py` shows the `accounts.json` that leads past it, which is enough for looking but not for playing:
 
 ```bash
 cargo build -p xcvoxel-ui --features driver

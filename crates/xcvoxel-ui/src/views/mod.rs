@@ -14,6 +14,8 @@ pub mod playtime;
 pub mod project;
 pub mod screenshots;
 pub mod settings;
+pub mod setup;
+pub mod sign_in;
 pub mod skins;
 pub mod version_picker;
 pub mod worlds;
