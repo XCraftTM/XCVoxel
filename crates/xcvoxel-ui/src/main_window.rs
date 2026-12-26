@@ -3,13 +3,16 @@
 use gpui_kit::component::{TitleBar, WindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, BorrowAppContext as _, Bounds, Context,
-    Entity, Global, Window, WindowBounds, WindowOptions, px, size,
+    Entity, Global, KeyBinding, Menu, MenuItem, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, px, size,
 };
 use tracing::error;
 use xcvoxel_app::single::Incoming;
 use xcvoxel_app::{Restart, StartRequest, project_of_page};
 
 use crate::backend;
+use crate::chrome::MAC_BUTTONS;
+use crate::keys::OpenSettings;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
 
@@ -23,9 +26,13 @@ struct MainWindow {
     /// New version of the launcher that takes over when this one ends.
     successor: Option<Restart>,
     is_ending: bool,
+    /// The user wants the launcher to end, not only its window to close.
+    quits: bool,
 }
 
 impl Global for MainWindow {}
+
+actions!(menu, [Quit, HideAll, CloseWindow]);
 
 /// Open the window for the first time.
 pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
@@ -37,12 +44,16 @@ pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
         waiting: vec![request],
         successor: None,
         is_ending: false,
+        quits: false,
     });
+    if cfg!(target_os = "macos") {
+        add_menu(&state, cx);
+    }
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.global_mut::<MainWindow>().window = None;
             // Programs on macOS stay in the dock without a window.
-            if cfg!(not(target_os = "macos")) {
+            if cfg!(not(target_os = "macos")) || cx.global::<MainWindow>().quits {
                 quit_if_idle(cx);
             }
         }
@@ -51,15 +62,55 @@ pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
     open(Some(state), cx);
 }
 
+/// The menu at the top of the screen, which every program on macOS has.
+fn add_menu(state: &LauncherState, cx: &mut App) {
+    cx.on_action(|_: &HideAll, cx| cx.hide());
+    cx.on_action(|_: &CloseWindow, cx| close(cx));
+    cx.on_action(|_: &Quit, cx| {
+        cx.global_mut::<MainWindow>().quits = true;
+        close(cx);
+        quit_if_idle(cx);
+    });
+    cx.bind_keys([
+        KeyBinding::new("cmd-h", HideAll, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+    cx.set_menus([Menu::new("XCVoxel").items([
+        MenuItem::action(state.t("nav.settings"), OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action(state.t("menu.hide"), HideAll),
+        MenuItem::action(state.t("menu.quit"), Quit),
+    ])]);
+}
+
+/// Close the window like its button does, which asks first if something is not finished.
+fn close(cx: &mut App) {
+    let main = cx.global::<MainWindow>();
+    let (Some(window), Some(shell)) = (main.window, main.shell.clone()) else {
+        return;
+    };
+    let _ = window.update(cx, |_, window, cx| {
+        if shell.update(cx, |shell, cx| shell.may_close(window, cx)) {
+            window.remove_window();
+        }
+    });
+}
+
 /// `state` is `None` to go on with the state of the window that was closed.
 fn open(state: Option<LauncherState>, cx: &mut App) {
-    cx.global_mut::<MainWindow>().opening = true;
+    let main = cx.global_mut::<MainWindow>();
+    (main.opening, main.quits) = (true, false);
     let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(960.0), px(620.0))),
         // Name of the desktop entry on Linux.
         app_id: Some("xcvoxel".into()),
+        titlebar: Some(TitlebarOptions {
+            traffic_light_position: Some(MAC_BUTTONS),
+            ..TitleBar::title_bar_options()
+        }),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {

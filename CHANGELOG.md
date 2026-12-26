@@ -54,4 +54,5 @@ The first version.
 - Updates itself after asking. Every release is signed.
 - Files that several instances use take up space only once, and downloads nobody needs any more are deleted.
 - Deleted worlds, mods, screenshots and folders of instances go to the recycle bin. Where there is none, as on many USB sticks, XCVoxel asks before they are gone for good.
+- For Windows, macOS and Linux, on Intel, AMD and ARM: installer, portable ZIP, DMG, AppImage, Flatpak, `.deb` and `.rpm`.
 - Portable mode, no ads, no telemetry.

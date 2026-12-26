@@ -481,12 +481,13 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Several instances selected at once, and shortcuts that can be changed.
 - [x] Formats of packs for Minecraft versions that are newer than the launcher, read from the game's own file.
 - [x] Shortcuts to games on macOS, as small programs in `~/Applications` or on the desktop.
+- [x] Flatpak, and packages for ARM. Versions of Minecraft without files for ARM run translated on macOS and Windows, on Linux they get files from Prism's metadata.
+- [x] Used on Ubuntu with GNOME, with games of every mod loader, and on macOS, Linux and Windows on ARM (`.github/workflows/try.yml`).
 - [x] Diagnosis of logs and crash reports, also those of Java itself: cause, suspicious mods with reasons, changes since the last good game, messages in groups.
 
 ### Open
 - [ ] Approval of the client id by Mojang. The Microsoft sign-in can only be tested to its end after that.
-- [ ] First run of the packages for Linux and macOS. The code is checked for both systems, but has only been used on Windows so far.
-- [ ] Flatpak, and packages for ARM.
+- [ ] Games on a real Mac. The launcher was used on macOS, and games start there up to their window, but GitHub's computers have no graphics card for more.
 
 ### Measured
 

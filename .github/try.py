@@ -32,6 +32,7 @@ picture 5-discover
 click label:"Library"
 wait 1500
 picture 6-library
+desktop 7-desktop
 """
 
 
@@ -77,6 +78,12 @@ def main():
                 answer = {"ok": True}
             else:
                 answer = send(f'screenshot "{picture.resolve().as_posix()}"')
+        elif command == "desktop":
+            # With what the system draws around the window.
+            if sys.platform != "darwin":
+                continue
+            subprocess.run(["screencapture", "-x", pictures / f"{name}.png"], check=True)
+            answer = {"ok": True}
         elif command:
             answer = send(step)
         else:

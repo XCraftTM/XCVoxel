@@ -8,7 +8,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Anchor, AnyElement, Context, FontWeight, SharedString, div, px};
+use gpui_kit::{
+    Anchor, AnyElement, Context, FontWeight, Pixels, Point, SharedString, Window, div, point, px,
+};
 use xcvoxel_core::ContentType;
 
 use crate::assets::logo;
@@ -28,7 +30,14 @@ use crate::views::settings::section_label;
 
 pub const RAIL_WIDTH: f32 = 64.0;
 
-pub fn title_bar(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement {
+/// Where macOS puts the buttons of the window: in the middle of the bar, instead of the logo.
+pub const MAC_BUTTONS: Point<Pixels> = point(px(14.0), px(15.0));
+
+pub fn title_bar(
+    shell: &XcVoxelShell,
+    window: &Window,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement {
     let state = &shell.state;
     let p = state.palette;
     let step = |id, label, icon, forward| {
@@ -53,7 +62,12 @@ pub fn title_bar(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl I
         h_flex()
             .size_full()
             .min_w_0()
-            .child(div().flex().flex_none().w(u(RAIL_WIDTH)).justify_center().child(logo(u(24.0))))
+            .child(match cfg!(target_os = "macos") && !window.is_fullscreen() {
+                true => div().flex_none().w(px(84.0)),
+                false => {
+                    div().flex().flex_none().w(u(RAIL_WIDTH)).justify_center().child(logo(u(24.0)))
+                }
+            })
             .child(back)
             .child(forward)
             .child(breadcrumbs(state, cx))

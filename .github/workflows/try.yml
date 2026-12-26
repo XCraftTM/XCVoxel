@@ -12,6 +12,10 @@ on:
       games:
         description: Tests in live_launch.rs, where they make sense
         default: vanilla_26_4_1 vanilla_1_7_10 fabric_26_4
+      tests:
+        description: Run all other tests as well
+        type: boolean
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,11 +62,11 @@ jobs:
         run: python3 .github/try.py target/debug/xcvoxel pictures
 
       - name: Run the tests
-        if: always()
+        if: ${{ always() && inputs.tests }}
         run: cargo test --locked --workspace
 
       - name: Start real games
-        if: always()
+        if: ${{ always() && inputs.games }}
         run: |
           for game in ${{ inputs.games }}; do
             cargo test --locked -p xcvoxel-launch --test live_launch -- \

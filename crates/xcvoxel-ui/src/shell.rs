@@ -1256,7 +1256,7 @@ impl Render for XcVoxelShell {
             .text_color(p.text_primary)
             .text_sm()
             .child(self.middle_scroll.clone())
-            .child(chrome::title_bar(self, cx))
+            .child(chrome::title_bar(self, window, cx))
             .child(
                 div().flex().flex_1().min_h_0().child(chrome::rail(self, cx)).child(
                     div()

@@ -22,6 +22,8 @@ cargo packager --release --formats nsis --packages xcvoxel-ui     # or deb, appi
 cargo xtask portable --programs target/release --with LICENSE dist/portable.zip
 ```
 
+A Flatpak is made from the same programs, see [`linux/dev.xcrafttm.xcvoxel.yml`](linux/dev.xcrafttm.xcvoxel.yml).
+
 The settings are in `crates/xcvoxel-ui/Cargo.toml` under `package.metadata.packager`. Packages you
 build yourself do not look for updates, because they do not know a key (see below).
 
@@ -36,6 +38,17 @@ is signed, and the launcher only accepts releases with the right signature.
    - the secret `XCVOXEL_UPDATE_PRIVATE_KEY` with the content of `update.key`.
 3. Store `update.key` in a safe place outside of the repository, for example in a password manager.
    Without it, launchers that are already installed cannot get another update.
+
+## Try it on other systems
+
+Two workflows can be started by hand under *Actions*, for all systems or a list of them:
+
+- **Try** builds the launcher on macOS, Linux and Windows on ARM, uses it, runs all tests and starts
+  games. The pictures are kept with the run.
+- **Release** only builds the packages if it was not started by a tag.
+
+While the repository is private, both use up the minutes of the account, and macOS costs ten times as
+much as Linux.
 
 ## Publish a version
 

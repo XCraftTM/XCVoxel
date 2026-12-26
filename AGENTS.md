@@ -60,6 +60,8 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 - **Crashes are explained in two steps.** `xcvoxel-launch` reads the text (`crash.rs`, `trace.rs`, `messages.rs`) and knows nothing about installed mods. `xcvoxel-app/src/diagnosis.rs` adds them: who owns a class (`xcvoxel-instance/src/mod_classes.rs`), what changed, and how suspicious each mod is. A new kind of crash needs a `CrashKind`, a text in `locales/`, and a test with a real report.
 - **Buttons for actions that need the internet** get `.needs_internet(state)`, and errors are shown through `LauncherState::explain`.
 - **Official builds** get `XCVOXEL_UPDATE_URL` and `XCVOXEL_UPDATE_KEY` at compile time. Without them, the launcher does not look for updates. CurseForge always needs a key of the user's own. `XCVOXEL_MSA_CLIENT_ID` replaces the client id for the Microsoft sign-in.
+- **Other systems:** the workflow "Try" is started by hand, uses the launcher on macOS and on ARM (`.github/try.py`), starts real games there and keeps the pictures. Processors differ in more than their name: `LaunchProfile::arch` says what a game runs as, and Java has to fit that.
+- **Flatpak** hides the folders of other programs. `user_data_dir()` knows where they are, `is_flatpak()` tells whether it matters.
 - **Tests that need the network** are ignored by default. Those in `xcvoxel-launch/tests/live_launch.rs` start real games:
   ```bash
   cargo test -p xcvoxel-launch --test live_launch fabric_26_4 -- --ignored --nocapture
