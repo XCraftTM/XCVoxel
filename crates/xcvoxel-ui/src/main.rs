@@ -108,7 +108,7 @@ fn run(start: Instant) -> AppResult<()> {
     let launcher = Launcher::open(paths)?;
     let mut state = LauncherState::new(launcher.clone())?;
     state.notice_update(VERSION);
-    let active_theme = state.themes.get(&state.config.theme_id).clone();
+    let active_theme = state.active_theme();
     info!(
         data_root = %state.paths().root().display(),
         portable = state.paths().is_portable(),

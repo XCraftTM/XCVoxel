@@ -9,16 +9,16 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, SharedString, div, px};
 
 use crate::assets::{backdrop, logo};
-use crate::components::{HoverUnless as _, button, hint, page_title, pressable, small_icon, u};
+use crate::components::{
+    HoverUnless as _, button, hint, page_title, pressable, section_title, small_icon, u,
+};
 use crate::motion;
 use crate::plates::Backdrop;
 use crate::shell::XcVoxelShell;
 use crate::state::{LauncherState, SetupStep};
-use crate::views::settings::theme_cards;
+use crate::views::settings::{accent_swatches, theme_cards};
 use crate::views::sign_in::sign_in;
-
-/// Color of the blocks next to the steps.
-const BLOCKS: &str = "#0a6c86";
+use xcvoxel_core::RgbaColor;
 
 pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
     use SetupStep::{Account, Language, Theme};
@@ -27,7 +27,20 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
     let step = state.setup;
     let (title, explanation, content) = match step {
         Language => ("setup.language", "setup.language_hint", languages(state, cx)),
-        Theme => ("setup.theme", "setup.theme_hint", theme_cards(state, cx).into_any_element()),
+        Theme => (
+            "setup.theme",
+            "setup.theme_hint",
+            v_flex()
+                .gap(u(20.0))
+                .child(theme_cards(state, cx))
+                .child(
+                    v_flex()
+                        .gap(u(10.0))
+                        .child(section_title(state.t("settings.accent_color"), p))
+                        .child(accent_swatches(shell, cx)),
+                )
+                .into_any_element(),
+        ),
         Account => ("setup.account", "setup.account_hint", account(state, cx)),
     };
 
@@ -59,6 +72,7 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
         .children(back.map(|to| go("setup-back", "nav.back", to, cx)))
         .children(next.map(|to| go("setup-next", "action.next", to, cx).primary()));
 
+    let blocks = setup_blocks_color(&state.active_theme().colors.accent_aqua);
     let brand = v_flex()
         .relative()
         .flex_none()
@@ -66,7 +80,7 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
         .h_full()
         .items_center()
         .justify_center()
-        .child(backdrop(Backdrop::Plate, BLOCKS, "", px(0.0)))
+        .child(backdrop(Backdrop::Plate, &blocks, "", px(0.0)))
         .child(motion::enter(div().child(logo(u(120.0))), "logo", (0.0, 26.0), cx));
     let page = v_flex()
         .w_full()
@@ -96,6 +110,18 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
         .child(brand)
         .child(v_flex().flex_1().min_w_0().h_full().child(page).child(footer))
         .into_any_element()
+}
+
+/// Deep shade of the active accent color for the decorative blocks behind the logo.
+fn setup_blocks_color(accent_hex: &str) -> String {
+    let color = RgbaColor::parse_hex(accent_hex).unwrap_or(RgbaColor {
+        r: 0x0A,
+        g: 0x6C,
+        b: 0x86,
+        a: 0xFF,
+    });
+    let (h, s, _) = color.to_hsl();
+    RgbaColor::from_hsl(h, s.min(0.85), 0.28, 0xFF).to_rgb_hex()
 }
 
 fn languages(state: &LauncherState, cx: &mut Context<XcVoxelShell>) -> AnyElement {

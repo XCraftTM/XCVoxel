@@ -1,23 +1,29 @@
 //! Appearance, games and storage.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, SharedString, div, px};
-use xcvoxel_core::{Motion, ThemeManifest, UiDensity};
+use gpui_kit::{Anchor, AnyElement, Context, Entity, Hsla, SharedString, div, px};
+use xcvoxel_core::{
+    ACCENT_PRESETS, Motion, SURFACE_PRESETS, SurfaceStyle, ThemeManifest, ThemeOverrides,
+    ThemeRegistry, UiDensity,
+};
 
 use crate::backend;
 use crate::components::{
-    Disableable as _, HoverUnless as _, MenuItem, button, card, card_row, hint, pressable,
-    section_title, segmented, setting_row, small_icon, switch, u,
+    Disableable as _, HoverUnless as _, Menu, MenuItem, Pressable, button, card, card_row, hint,
+    more_button, pressable, section_title, segmented, setting_row, small_icon, switch, u,
 };
-use crate::dialogs::pick_folder;
+use crate::dialogs::{self, pick_folder};
 use crate::format;
 use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
-use crate::theme_bridge::XcPalette;
+use crate::theme_bridge::{XcPalette, foreground_for, parse_hsla};
 use crate::views::game_options::GameSection;
 use crate::views::instance_actions::open_folder;
 use crate::views::instance_settings::GRAPHICS_OPTIONS;
@@ -32,6 +38,34 @@ const MOTIONS: [(Motion, &str); 3] = [
     (Motion::Full, "settings.motion_full"),
     (Motion::Less, "settings.motion_less"),
     (Motion::None, "settings.motion_none"),
+];
+
+const SURFACE_STYLES: [(SurfaceStyle, &str); 3] = [
+    (SurfaceStyle::Theme, "settings.surface_theme"),
+    (SurfaceStyle::Tint, "settings.surface_tint"),
+    (SurfaceStyle::Custom, "settings.surface_custom"),
+];
+
+const ACCENT_KEYS: [&str; 8] = [
+    "color.aqua",
+    "color.blue",
+    "color.violet",
+    "color.pink",
+    "color.coral",
+    "color.orange",
+    "color.gold",
+    "color.mint",
+];
+
+const SURFACE_KEYS: [&str; 8] = [
+    "color.midnight",
+    "color.obsidian",
+    "color.graphite",
+    "color.espresso",
+    "color.forest",
+    "color.plum",
+    "color.burgundy",
+    "color.daylight",
 ];
 
 const PARALLEL_DOWNLOADS: [u8; 4] = [8, 16, 32, 64];
@@ -86,14 +120,28 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
         },
     );
 
+    let themes_dir = state.paths().themes_dir();
+    let open_themes = button("open-themes")
+        .small()
+        .ghost()
+        .icon(small_icon(IconName::FolderOpen))
+        .label(state.t("settings.themes_folder"))
+        .on_click(move |_, _, cx| open_folder(&themes_dir, cx));
+
     v_flex()
         .gap(u(28.0))
         .child(
             v_flex()
                 .gap(u(12.0))
-                .child(section_title(state.t("settings.theme"), p))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(section_title(state.t("settings.theme"), p))
+                        .child(open_themes),
+                )
                 .child(theme_cards(state, cx)),
         )
+        .child(colors_section(shell, cx))
         .child(
             card(p)
                 .child(setting_row(state.t("settings.size"), None, size, p))
@@ -106,6 +154,280 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
                 .child(setting_row(state.t("settings.language"), None, language, p)),
         )
         .into_any_element()
+}
+
+/// Accent and surface color customization controls.
+fn colors_section(
+    shell: &XcVoxelShell,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let state = &shell.state;
+    let p = state.palette;
+    let customized = state.config.theme_colors.is_customized();
+
+    let surface_mode = segmented(
+        "surface-style",
+        SURFACE_STYLES.map(|(_, key)| state.t(key)),
+        SURFACE_STYLES
+            .iter()
+            .position(|(style, _)| *style == state.config.theme_colors.surface_style),
+        p,
+        cx.listener(|this, ix: &usize, window, cx| {
+            this.set_surface_style(SURFACE_STYLES[*ix].0, window, cx);
+        }),
+    );
+
+    let reset = customized.then(|| {
+        button("reset-colors")
+            .small()
+            .ghost()
+            .icon(small_icon(IconName::RotateCcw))
+            .label(state.t("settings.colors_reset"))
+            .on_click(cx.listener(|this, _, window, cx| this.reset_theme_colors(window, cx)))
+    });
+
+    let save_theme = customized.then(|| {
+        let shell_entity = cx.entity();
+        let prompt_title = state.t("settings.save_theme_title");
+        let prompt_hint = state.t("settings.save_theme_hint");
+        let prompt_placeholder = state.t("settings.save_theme_placeholder");
+        let save_label = state.t("action.save");
+        button("save-theme")
+            .small()
+            .icon(small_icon(IconName::Plus))
+            .label(state.t("settings.save_theme"))
+            .on_click(move |_, window, cx| {
+                let shell = shell_entity.clone();
+                let for_submit = shell_entity.clone();
+                let prompt = dialogs::prompt::Prompt {
+                    title: prompt_title.clone(),
+                    explanation: Some(prompt_hint.clone()),
+                    placeholder: prompt_placeholder.clone(),
+                    confirm: save_label.clone(),
+                    ..Default::default()
+                };
+                dialogs::prompt::open(
+                    &shell,
+                    prompt,
+                    move |name, window, cx| {
+                        for_submit.update(cx, |shell, cx| shell.save_custom_theme(name, window, cx))
+                    },
+                    window,
+                    cx,
+                );
+            })
+    });
+
+    let custom_surface_row = (state.config.theme_colors.surface_style == SurfaceStyle::Custom)
+        .then(|| {
+            setting_row(
+                state.t("settings.surface_color"),
+                Some(state.t("settings.surface_color_hint")),
+                surface_swatches(shell, cx),
+                p,
+            )
+        });
+
+    v_flex()
+        .gap(u(12.0))
+        .child(
+            h_flex()
+                .justify_between()
+                .gap(u(12.0))
+                .child(section_title(state.t("settings.colors"), p))
+                .child(h_flex().gap(u(8.0)).children(reset).children(save_theme)),
+        )
+        .child(
+            card(p)
+                .child(setting_row(
+                    state.t("settings.accent_color"),
+                    Some(state.t("settings.accent_color_hint")),
+                    accent_swatches(shell, cx),
+                    p,
+                ))
+                .child(setting_row(
+                    state.t("settings.surface_style"),
+                    Some(state.t("settings.surface_style_hint")),
+                    surface_mode,
+                    p,
+                ))
+                .children(custom_surface_row),
+        )
+}
+
+/// Swatches and custom color picker for the primary accent color.
+pub fn accent_swatches(
+    shell: &XcVoxelShell,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let state = &shell.state;
+    let p = state.palette;
+    let base_accent = &state.themes.get(&state.config.theme_id).colors.accent_aqua;
+    let active_accent = state.config.theme_colors.accent.as_deref().unwrap_or(base_accent);
+
+    let mut choices: Vec<(String, SharedString, Option<String>)> = Vec::new();
+    let base_in_presets = ACCENT_PRESETS.iter().any(|hex| hex.eq_ignore_ascii_case(base_accent));
+    if !base_in_presets {
+        choices.push((base_accent.clone(), state.t("settings.theme_default"), None));
+    }
+    for (hex, key) in ACCENT_PRESETS.into_iter().zip(ACCENT_KEYS) {
+        let value = (!hex.eq_ignore_ascii_case(base_accent)).then(|| hex.to_string());
+        choices.push((hex.to_string(), state.t(key), value));
+    }
+
+    let is_custom = !choices.iter().any(|(hex, _, _)| hex.eq_ignore_ascii_case(active_accent));
+    let featured: Vec<Hsla> = choices.iter().map(|(hex, _, _)| parse_hsla(hex)).collect();
+
+    let swatches = choices.into_iter().enumerate().map(|(ix, (hex, label, value))| {
+        let selected = active_accent.eq_ignore_ascii_case(&hex);
+        color_swatch(
+            ("accent-swatch", ix),
+            &hex,
+            label,
+            selected,
+            p,
+            cx.listener(move |this, _, window, cx| {
+                this.set_accent_color(value.clone(), window, cx);
+            }),
+        )
+    });
+
+    h_flex().flex_wrap().items_center().gap(u(6.0)).children(swatches).child(custom_color_button(
+        &shell.accent_picker,
+        state.t("settings.custom_color"),
+        is_custom.then_some(active_accent),
+        featured,
+        p,
+    ))
+}
+
+/// Swatches and custom color picker for the custom background base color.
+fn surface_swatches(
+    shell: &XcVoxelShell,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let state = &shell.state;
+    let p = state.palette;
+    let active_surface = state
+        .config
+        .theme_colors
+        .surface
+        .as_deref()
+        .unwrap_or(&state.themes.get(&state.config.theme_id).colors.bg_base);
+    let is_custom = !SURFACE_PRESETS.iter().any(|hex| hex.eq_ignore_ascii_case(active_surface));
+    let featured: Vec<Hsla> = SURFACE_PRESETS.iter().map(|hex| parse_hsla(hex)).collect();
+
+    let swatches =
+        SURFACE_PRESETS.into_iter().zip(SURFACE_KEYS).enumerate().map(|(ix, (hex, key))| {
+            let selected = active_surface.eq_ignore_ascii_case(hex);
+            let value = hex.to_string();
+            color_swatch(
+                ("surface-swatch", ix),
+                hex,
+                state.t(key),
+                selected,
+                p,
+                cx.listener(move |this, _, window, cx| {
+                    this.set_surface_color(value.clone(), window, cx);
+                }),
+            )
+        });
+
+    h_flex().flex_wrap().items_center().gap(u(6.0)).children(swatches).child(custom_color_button(
+        &shell.surface_picker,
+        state.t("settings.custom_color"),
+        is_custom.then_some(active_surface),
+        featured,
+        p,
+    ))
+}
+
+fn color_swatch(
+    id: (&'static str, usize),
+    hex: &str,
+    label: SharedString,
+    selected: bool,
+    p: XcPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> Pressable {
+    let fill = parse_hsla(hex);
+    let check_ink = foreground_for(hex);
+    let tooltip = label.clone();
+    pressable(id, label, p)
+        .aria_selected(selected)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(u(28.0))
+        .rounded_full()
+        .border_2()
+        .when(selected, |el| el.border_color(p.accent_aqua))
+        .hover_unless(selected, move |s| s.border_color(p.border_strong))
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(u(20.0))
+                .rounded_full()
+                .bg(fill)
+                .border_1()
+                .border_color(p.border_strong)
+                .when(selected, |el| {
+                    el.child(Icon::new(IconName::Check).size(u(12.0)).text_color(check_ink))
+                }),
+        )
+        .on_click(on_click)
+}
+
+fn custom_color_button(
+    picker: &Entity<ColorPickerState>,
+    label: SharedString,
+    active_hex: Option<&str>,
+    featured: Vec<Hsla>,
+    p: XcPalette,
+) -> impl IntoElement {
+    let icon_color = active_hex.map_or(p.text_secondary, foreground_for);
+    let control = ColorPicker::new(picker)
+        .small()
+        .anchor(Anchor::TopRight)
+        .cursor_pointer()
+        .accessibility_label(label.clone())
+        .icon(Icon::new(IconName::Pipette).size(u(13.0)).text_color(icon_color))
+        .featured_colors(featured);
+
+    let inner = h_flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(u(20.0))
+        .rounded_full()
+        .border_1()
+        .map(|el| match active_hex {
+            Some(hex) => el.bg(parse_hsla(hex)).border_color(p.border_strong),
+            None => el.bg(p.bg_elevated).border_color(p.border_default),
+        })
+        .child(control);
+
+    let tooltip_text = match active_hex {
+        Some(hex) => SharedString::from(format!("{label} ({hex})")),
+        None => label,
+    };
+
+    h_flex()
+        .id(("custom-color", picker.entity_id()))
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(u(28.0))
+        .rounded_full()
+        .border_2()
+        .when(active_hex.is_some(), |el| el.border_color(p.accent_aqua))
+        .hover_unless(active_hex.is_some(), move |s| s.border_color(p.border_strong))
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .child(inner)
 }
 
 /// All themes to choose from.
@@ -125,8 +447,24 @@ fn theme_card(
     cx: &mut Context<XcVoxelShell>,
 ) -> impl IntoElement + use<> {
     let p = state.palette;
-    let t = XcPalette::from_manifest(theme);
+    let preview_manifest = if ThemeRegistry::is_bundled(&theme.id)
+        && ThemeRegistry::is_bundled(&state.config.theme_id)
+    {
+        let preview_overrides = ThemeOverrides {
+            accent: state.config.theme_colors.accent.clone(),
+            surface_style: match state.config.theme_colors.surface_style {
+                SurfaceStyle::Tint => SurfaceStyle::Tint,
+                _ => SurfaceStyle::Theme,
+            },
+            surface: None,
+        };
+        theme.with_overrides(&preview_overrides)
+    } else {
+        theme.clone()
+    };
+    let t = XcPalette::from_manifest(&preview_manifest);
     let selected = theme.id == state.config.theme_id;
+    let is_user = state.themes.is_user(&theme.id);
     let id = theme.id.clone();
     let name = SharedString::from(theme.name.clone());
     let block = |width: f32, height: f32, color| {
@@ -182,7 +520,53 @@ fn theme_card(
                 ),
         );
 
-    pressable(SharedString::from(format!("theme-{id}")), name.clone(), p)
+    let user_menu = is_user.then(|| {
+        let shell = cx.entity();
+        let theme_id = id.clone();
+        let delete_label = state.t("action.delete");
+        let confirm_title = state.tf("settings.delete_theme_title", &[("name", &theme.name)]);
+        let confirm_body = state.t("settings.delete_theme_body");
+        let cancel_label = state.t("action.cancel");
+        Menu::new(move |menu, _, _| {
+            let (shell, theme_id) = (shell.clone(), theme_id.clone());
+            let (title, body, ok, cancel) = (
+                confirm_title.clone(),
+                confirm_body.clone(),
+                delete_label.clone(),
+                cancel_label.clone(),
+            );
+            menu.item(
+                MenuItem::new(delete_label.clone())
+                    .icon(small_icon(IconName::Trash))
+                    .danger(p)
+                    .on_click(move |_, window, cx| {
+                        let (shell, theme_id) = (shell.clone(), theme_id.clone());
+                        dialogs::confirm(
+                            title.clone(),
+                            body.clone(),
+                            ok.clone(),
+                            cancel.clone(),
+                            move |window, cx| {
+                                shell.update(cx, |shell, cx| {
+                                    shell.delete_user_theme(&theme_id, window, cx);
+                                });
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+        })
+    });
+
+    let more = user_menu.as_ref().map(|menu| {
+        menu.behind(
+            more_button(SharedString::from(format!("theme-more-{id}")), state).small(),
+            Anchor::TopRight,
+        )
+    });
+
+    let card = pressable(SharedString::from(format!("theme-{id}")), name.clone(), p)
         .aria_selected(selected)
         .flex()
         .flex_col()
@@ -198,17 +582,27 @@ fn theme_card(
             h_flex()
                 .h(u(42.0))
                 .px(u(12.0))
-                .gap(u(8.0))
+                .gap(u(6.0))
                 .justify_between()
                 .child(div().min_w_0().truncate().child(name))
-                .when(selected, |el| {
-                    el.child(small_icon(IconName::Check).text_color(p.accent_aqua))
-                }),
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap(u(4.0))
+                        .when(selected, |el| {
+                            el.child(small_icon(IconName::Check).text_color(p.accent_aqua))
+                        })
+                        .children(more),
+                ),
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.state.config.theme_id = id.clone();
-            this.apply_appearance(window, cx);
-        }))
+            this.select_theme(&id, window, cx);
+        }));
+
+    match user_menu {
+        Some(menu) => menu.on(card).into_any_element(),
+        None => card.into_any_element(),
+    }
 }
 
 /// One part of the options that apply to all games.

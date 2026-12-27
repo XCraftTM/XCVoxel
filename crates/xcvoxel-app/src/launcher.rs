@@ -1,10 +1,14 @@
 //! The launcher's shared state.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use xcvoxel_auth::{AccountManager, OsKeyringVault, SecretVault};
-use xcvoxel_core::{LauncherConfig, LauncherPaths, LocaleRegistry};
+use xcvoxel_core::{
+    LauncherConfig, LauncherPaths, LocaleRegistry, ThemeManifest, clean_file_name, safe_join,
+};
 use xcvoxel_db::Database;
 use xcvoxel_instance::ContentScanner;
 use xcvoxel_net::NetClient;
@@ -104,6 +108,32 @@ impl Launcher {
     pub fn save_config(&self, config: &LauncherConfig) -> AppResult<()> {
         *self.inner.config.write().unwrap_or_else(PoisonError::into_inner) = config.clone();
         Ok(config.save(&self.inner.paths.config_file())?)
+    }
+
+    /// Save a custom theme manifest into the user's `themes/` directory.
+    pub fn save_user_theme(&self, theme: &ThemeManifest) -> AppResult<PathBuf> {
+        let dir = self.inner.paths.themes_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|source| crate::AppError::Io { path: dir.clone(), source })?;
+        let file = format!("{}.toml", clean_file_name(&theme.id));
+        let path = safe_join(&dir, &file)?;
+        theme.save(&path)?;
+        Ok(path)
+    }
+
+    /// Delete a user-created `.toml` theme from `themes/`.
+    pub fn delete_user_theme(&self, path: &Path) -> AppResult<()> {
+        let dir = self.inner.paths.themes_dir();
+        if path.parent() != Some(dir.as_path())
+            || path.extension().and_then(|e| e.to_str()) != Some("toml")
+        {
+            return Err(crate::AppError::Other("not a user theme file".into()));
+        }
+        if path.exists() {
+            fs::remove_file(path)
+                .map_err(|source| crate::AppError::Io { path: path.to_path_buf(), source })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn concurrency(&self) -> usize {

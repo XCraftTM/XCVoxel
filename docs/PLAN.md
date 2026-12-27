@@ -330,7 +330,7 @@ A desktop program, not a website: a dark window frame holds one lighter page, su
 1. **XC Midnight Aqua** *(Default)* — midnight blue surfaces.
 2. **XC Abyss OLED** — `#000000` frame, near-black page.
 3. **XC Graphite Aqua** — neutral dark gray surfaces.
-4. **Custom User Themes** — Drop any `.toml` file into `themes/`.
+4. **Custom Colors & User Themes** — Users can pick a custom accent color, tint surfaces to match the accent, choose a custom dark or light background color (with automatic contrast-checked text and borders), or save and manage custom `.toml` themes in `themes/`.
 
 **Icons and backgrounds:** icons are the game's own items and blocks, drawn from the user's copy of Minecraft (`xcvoxel-app/src/game_pictures.rs`), or any picture of the user. Nothing of the game is part of the repository. Every icon sits on a small field of blocks in its own color, generated at runtime (`xcvoxel-ui/src/plates.rs`). The wide variant dissolves towards the left behind the "continue playing" panel and the instance header. Users can change both for each instance: another color, a texture of the game, an own picture, or nothing. This is the one decorative element; everything else stays plain.
 

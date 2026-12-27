@@ -363,7 +363,7 @@ pub fn play_icon_button(
 ) -> Pressable {
     icon_surface(id, label, IconName::Play, p)
         .text_color(p.status_play)
-        .hover(move |s| s.bg(p.status_play).text_color(p.text_on_accent))
+        .hover(move |s| s.bg(p.status_play).text_color(p.text_on_play))
 }
 
 /// Icon-only button without colors.

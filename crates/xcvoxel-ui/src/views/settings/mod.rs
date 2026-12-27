@@ -20,7 +20,7 @@ use crate::shell::XcVoxelShell;
 use crate::state::{Page, SettingsSection};
 use crate::views::game_options::GameSection;
 
-pub use general::theme_cards;
+pub use general::{accent_swatches, theme_cards};
 pub use keys::Recording;
 
 pub const SECTIONS: [(SettingsSection, &str, IconName); 11] = [

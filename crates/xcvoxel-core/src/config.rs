@@ -121,11 +121,44 @@ impl Default for PlaytimeConfig {
     }
 }
 
+/// How background surfaces and borders relate to the chosen theme and accent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceStyle {
+    /// Keep the selected theme's own surfaces.
+    #[default]
+    Theme,
+    /// Tint the selected theme's surfaces and borders toward the active accent color.
+    Tint,
+    /// Build surfaces, borders and text around a user-chosen base color.
+    Custom,
+}
+
+/// Optional color overrides applied on top of the selected theme.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeOverrides {
+    /// Custom primary accent color (`#RRGGBB`). `None` uses the theme's own accent.
+    pub accent: Option<String>,
+    /// How background surfaces and borders are colored.
+    pub surface_style: SurfaceStyle,
+    /// Custom base background color (`#RRGGBB`) used when `surface_style == SurfaceStyle::Custom`.
+    pub surface: Option<String>,
+}
+
+impl ThemeOverrides {
+    /// Whether any color differs from the selected theme's defaults.
+    pub fn is_customized(&self) -> bool {
+        self.accent.is_some() || self.surface_style != SurfaceStyle::Theme
+    }
+}
+
 /// Global persisted launcher preferences (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
     pub theme_id: String,
+    pub theme_colors: ThemeOverrides,
     pub locale: String,
     pub density: UiDensity,
     pub motion: Motion,
@@ -160,6 +193,7 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             theme_id: "midnight-aqua".to_string(),
+            theme_colors: ThemeOverrides::default(),
             locale: "en".to_string(),
             density: UiDensity::Default,
             motion: Motion::Full,
@@ -227,6 +261,11 @@ mod tests {
 
         let updated = LauncherConfig {
             theme_id: "abyss-oled".to_string(),
+            theme_colors: ThemeOverrides {
+                accent: Some("#A78BFA".to_string()),
+                surface_style: SurfaceStyle::Tint,
+                surface: None,
+            },
             locale: "de".to_string(),
             density: UiDensity::Compact,
             library_layout: LibraryLayout::List,

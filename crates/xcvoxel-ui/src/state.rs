@@ -11,7 +11,7 @@ use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, GameOptions, GraphicsBackend, InstanceGroupRecord,
     InstanceRecord, LauncherConfig, LauncherPaths, LocaleRegistry, StoreConfigRecord,
-    ThemeRegistry, local_time, unix_now,
+    ThemeManifest, ThemeRegistry, local_time, unix_now,
 };
 use xcvoxel_db::DbResult;
 use xcvoxel_instance::{ContentKind, InstanceSettings};
@@ -342,7 +342,9 @@ impl LauncherState {
     pub fn empty(launcher: Launcher) -> Self {
         let config = launcher.config();
         let (themes, locales) = appearance_files(&launcher);
-        let palette = XcPalette::from_manifest(themes.get(&config.theme_id));
+        let palette = XcPalette::from_manifest(
+            &themes.get(&config.theme_id).with_overrides(&config.theme_colors),
+        );
         // Whoever only needs to sign in again has chosen the rest before.
         let is_new = config.last_version.is_empty();
         let setup = if is_new { SetupStep::Language } else { SetupStep::Account };
@@ -392,6 +394,17 @@ impl LauncherState {
 
     pub fn paths(&self) -> &LauncherPaths {
         self.launcher.paths()
+    }
+
+    /// Selected theme with the user's color overrides applied.
+    pub fn active_theme(&self) -> ThemeManifest {
+        self.themes.get(&self.config.theme_id).with_overrides(&self.config.theme_colors)
+    }
+
+    /// Reload bundled, plugin and user themes from disk.
+    pub fn reload_themes(&mut self) {
+        let (themes, _) = appearance_files(&self.launcher);
+        self.themes = themes;
     }
 
     // -------------------------------------------------------------------------

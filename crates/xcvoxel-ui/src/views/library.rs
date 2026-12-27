@@ -759,7 +759,7 @@ fn quick_play(
         .justify_center()
         .size(u(38.0))
         .rounded(p.radius_sm)
-        .text_color(p.text_on_accent)
+        .text_color(if running { p.text_on_danger } else { p.text_on_play })
         .bg(if running { p.status_danger } else { p.status_play })
         .hover(move |s| {
             s.bg(if running { p.status_danger.opacity(0.85) } else { p.status_play_hover })

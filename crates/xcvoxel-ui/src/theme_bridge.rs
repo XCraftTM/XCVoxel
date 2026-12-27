@@ -30,6 +30,10 @@ pub struct XcPalette {
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
     pub text_on_accent: Hsla,
+    pub text_on_play: Hsla,
+    pub text_on_danger: Hsla,
+    pub text_on_warn: Hsla,
+    pub text_on_info: Hsla,
     pub radius_sm: Pixels,
     pub radius_md: Pixels,
     pub radius_lg: Pixels,
@@ -59,6 +63,10 @@ impl XcPalette {
             text_secondary: parse_hsla(&c.text_secondary),
             text_muted: parse_hsla(&c.text_muted),
             text_on_accent: parse_hsla(&c.text_on_accent),
+            text_on_play: foreground_for(&c.status_play),
+            text_on_danger: foreground_for(&c.status_danger),
+            text_on_warn: foreground_for(&c.status_warn),
+            text_on_info: foreground_for(&c.status_info),
             radius_sm: px(manifest.shape.radius_sm),
             radius_md: px(manifest.shape.radius_md),
             radius_lg: px(manifest.shape.radius_lg),
@@ -68,8 +76,25 @@ impl XcPalette {
 
 pub fn parse_hsla(hex: &str) -> Hsla {
     let rgba = RgbaColor::parse_hex(hex).unwrap_or(RgbaColor { r: 0, g: 0xE5, b: 0xFF, a: 0xFF });
+    rgba_to_hsla(rgba)
+}
+
+fn rgba_to_hsla(rgba: RgbaColor) -> Hsla {
     let [r, g, b, a] = rgba.to_f32_rgba();
     Hsla::from(Rgba { r, g, b, a })
+}
+
+/// High-contrast foreground ink for text or icons placed on top of a colored fill.
+pub fn foreground_for(hex: &str) -> Hsla {
+    let bg = RgbaColor::parse_hex(hex).unwrap_or(RgbaColor { r: 0, g: 0xE5, b: 0xFF, a: 0xFF });
+    rgba_to_hsla(bg.best_foreground())
+}
+
+/// Format an opaque GPUI color as uppercase `#RRGGBB`.
+pub fn hsla_to_hex(color: Hsla) -> String {
+    let Rgba { r, g, b, .. } = Rgba::from(color);
+    let [r, g, b] = [r, g, b].map(|part| (part.clamp(0.0, 1.0) * 255.0).round() as u8);
+    RgbaColor { r, g, b, a: 0xFF }.to_rgb_hex()
 }
 
 /// Apply an XCVoxel theme and interface size to `gpui-component`'s global `Theme`.
@@ -78,9 +103,13 @@ pub fn apply_theme(manifest: &ThemeManifest, density: UiDensity, cx: &mut App) -
         true => (ThemeMode::Dark, WindowAppearance::Dark),
         false => (ThemeMode::Light, WindowAppearance::Light),
     };
-    // What the system draws has to fit, such as the buttons of the window on macOS.
-    cx.set_window_appearance(Some(appearance));
-    Theme::change(mode, None, cx);
+    let mode_changed =
+        Theme::global(cx).mode != mode || Theme::global(cx).font_family.as_ref() != UI_FONT;
+    if mode_changed {
+        // What the system draws has to fit, such as the buttons of the window on macOS.
+        cx.set_window_appearance(Some(appearance));
+        Theme::change(mode, None, cx);
+    }
 
     let p = XcPalette::from_manifest(manifest);
     Theme::update(cx, |theme| {
@@ -135,7 +164,7 @@ pub fn apply_theme(manifest: &ThemeManifest, density: UiDensity, cx: &mut App) -
         colors.button_success = p.status_play;
         colors.button_success_hover = p.status_play_hover;
         colors.button_success_active = p.status_play.opacity(0.85);
-        colors.button_success_foreground = p.text_on_accent;
+        colors.button_success_foreground = p.text_on_play;
 
         colors.button_danger = p.status_danger.alpha(0.18);
         colors.button_danger_hover = p.status_danger.alpha(0.30);
@@ -145,13 +174,13 @@ pub fn apply_theme(manifest: &ThemeManifest, density: UiDensity, cx: &mut App) -
         colors.danger = p.status_danger;
         colors.danger_hover = p.status_danger;
         colors.danger_active = p.status_danger;
-        colors.danger_foreground = p.text_on_accent;
+        colors.danger_foreground = p.text_on_danger;
         colors.warning = p.status_warn;
-        colors.warning_foreground = p.text_on_accent;
+        colors.warning_foreground = p.text_on_warn;
         colors.info = p.status_info;
-        colors.info_foreground = p.text_on_accent;
+        colors.info_foreground = p.text_on_info;
         colors.success = p.status_play;
-        colors.success_foreground = p.text_on_accent;
+        colors.success_foreground = p.text_on_play;
 
         colors.popover = p.bg_elevated;
         colors.popover_foreground = p.text_primary;
@@ -173,9 +202,9 @@ pub fn apply_theme(manifest: &ThemeManifest, density: UiDensity, cx: &mut App) -
         colors.tab_active_foreground = p.text_primary;
 
         colors.switch = p.bg_input;
-        colors.switch_thumb = p.text_primary;
+        colors.switch_thumb = if manifest.is_dark() { p.text_primary } else { p.bg_surface };
         colors.slider_bar = p.accent_aqua;
-        colors.slider_thumb = p.text_primary;
+        colors.slider_thumb = if manifest.is_dark() { p.text_primary } else { p.bg_surface };
         colors.progress_bar = p.accent_aqua;
         colors.skeleton = p.bg_elevated;
 

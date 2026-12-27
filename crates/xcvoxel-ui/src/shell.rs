@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
@@ -19,7 +20,9 @@ use xcvoxel_app::{
     StartRequest, StoreLinks, in_terminals,
 };
 use xcvoxel_auth::AuthError;
-use xcvoxel_core::{ContentType, LoaderKind, unix_now};
+use xcvoxel_core::{
+    ContentType, LoaderKind, SurfaceStyle, ThemeOverrides, ThemeRegistry, unix_now,
+};
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
 
@@ -41,7 +44,7 @@ use crate::state::{
     Browse, FocusTarget, InstanceRunState, InstanceTab, LauncherState, Notice, NoticeKind, Page,
     SettingsSection, TaskKind, UpdateCheck,
 };
-use crate::theme_bridge::apply_theme;
+use crate::theme_bridge::{apply_theme, hsla_to_hex, parse_hsla};
 use crate::views::game_options::GameOptionsView;
 use crate::views::instance_actions::place_label;
 use crate::views::settings::Recording;
@@ -55,6 +58,8 @@ const CLOCK: Duration = Duration::from_secs(20);
 const OTHER_PROGRAMS: Duration = Duration::from_secs(2);
 /// A bit longer than dialogs take to fade out.
 const DIALOG_FADES: Duration = Duration::from_millis(300);
+/// Pause before writing slider-driven theme color edits to disk.
+const SAVE_COLOR_DELAY: Duration = Duration::from_millis(250);
 
 /// Work the user started that goes on when its page is closed.
 struct RunningJob {
@@ -77,6 +82,9 @@ pub struct Job {
 pub struct XcVoxelShell {
     pub state: LauncherState,
     pub search_input: Entity<InputState>,
+    /// Custom color pickers for appearance settings.
+    pub accent_picker: Entity<ColorPickerState>,
+    pub surface_picker: Entity<ColorPickerState>,
     /// Options that apply to all games.
     pub game_options: Entity<GameOptionsView>,
     /// Page that was drawn last, where it is among all that were opened, and the side it came from.
@@ -96,6 +104,7 @@ pub struct XcVoxelShell {
     jobs: Vec<RunningJob>,
     next_job: u64,
     login: Option<Task<()>>,
+    save_config_soon: Option<Task<()>>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -104,6 +113,13 @@ impl XcVoxelShell {
     pub fn new(state: LauncherState, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(state.t("library.search")));
+        let active = state.active_theme();
+        let accent_color = parse_hsla(&active.colors.accent_aqua);
+        let surface_color = parse_hsla(&active.colors.bg_base);
+        let accent_picker =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(accent_color));
+        let surface_picker =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(surface_color));
         let (shell, automatic) = (cx.entity(), state.t("settings.window_auto"));
         let game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
 
@@ -114,6 +130,33 @@ impl XcVoxelShell {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(
+                &accent_picker,
+                window,
+                |this, _, event: &ColorPickerEvent, window, cx| {
+                    let ColorPickerEvent::Change(Some(color)) = event else {
+                        return;
+                    };
+                    let hex = hsla_to_hex(*color);
+                    let base_accent =
+                        &this.state.themes.get(&this.state.config.theme_id).colors.accent_aqua;
+                    this.state.config.theme_colors.accent =
+                        (!hex.eq_ignore_ascii_case(base_accent)).then_some(hex);
+                    this.preview_appearance(window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &surface_picker,
+                window,
+                |this, _, event: &ColorPickerEvent, window, cx| {
+                    let ColorPickerEvent::Change(Some(color)) = event else {
+                        return;
+                    };
+                    this.state.config.theme_colors.surface_style = SurfaceStyle::Custom;
+                    this.state.config.theme_colors.surface = Some(hsla_to_hex(*color));
+                    this.preview_appearance(window, cx);
+                },
+            ),
             cx.on_focus_lost(window, Self::take_focus),
             // Files and instances may have been changed by other programs meanwhile.
             cx.observe_window_activation(window, |this, window, cx| {
@@ -132,6 +175,8 @@ impl XcVoxelShell {
         let mut this = Self {
             state,
             search_input,
+            accent_picker,
+            surface_picker,
             game_options,
             drawn: None,
             setup_side: 1.0,
@@ -146,6 +191,7 @@ impl XcVoxelShell {
             jobs: Vec::new(),
             next_job: 0,
             login: None,
+            save_config_soon: None,
             focus,
             _subscriptions: subscriptions,
         };
@@ -177,12 +223,18 @@ impl XcVoxelShell {
 
     /// Hand the state to the shell of a new window.
     pub fn take_state(&mut self, cx: &App) -> LauncherState {
+        if self.save_config_soon.take().is_some() {
+            self.state.save_config();
+        }
         let empty = LauncherState::empty(backend::launcher(cx));
         std::mem::replace(&mut self.state, empty)
     }
 
     /// Whether the window may close now. Unfinished work would be lost, so ask first.
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.save_config_soon.take().is_some() {
+            self.state.save_config();
+        }
         if self.jobs.is_empty() {
             return true;
         }
@@ -995,9 +1047,133 @@ impl XcVoxelShell {
         self.accounts_changed(cx);
     }
 
+    /// Switch to another base theme. Switching among the bundled XC themes keeps the chosen
+    /// accent and surface tint; switching to a custom/user theme applies that theme's full palette.
+    pub fn select_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current_is_bundled = ThemeRegistry::is_bundled(&self.state.config.theme_id);
+        let next_is_bundled = ThemeRegistry::is_bundled(id);
+        self.state.config.theme_id = id.to_string();
+        if current_is_bundled && next_is_bundled {
+            if self.state.config.theme_colors.surface_style == SurfaceStyle::Custom {
+                self.state.config.theme_colors.surface_style = SurfaceStyle::Theme;
+            }
+        } else {
+            self.state.config.theme_colors = ThemeOverrides::default();
+        }
+        self.apply_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
+    }
+
+    pub fn set_accent_color(
+        &mut self,
+        hex: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base_accent = &self.state.themes.get(&self.state.config.theme_id).colors.accent_aqua;
+        self.state.config.theme_colors.accent =
+            hex.filter(|color| !color.eq_ignore_ascii_case(base_accent));
+        self.apply_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
+    }
+
+    pub fn set_surface_style(
+        &mut self,
+        style: SurfaceStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if style == SurfaceStyle::Custom && self.state.config.theme_colors.surface.is_none() {
+            let current_bg = self.state.active_theme().colors.bg_base;
+            self.state.config.theme_colors.surface = Some(current_bg);
+        }
+        self.state.config.theme_colors.surface_style = style;
+        self.apply_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
+    }
+
+    pub fn set_surface_color(&mut self, hex: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.config.theme_colors.surface_style = SurfaceStyle::Custom;
+        self.state.config.theme_colors.surface = Some(hex);
+        self.apply_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
+    }
+
+    pub fn reset_theme_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.config.theme_colors = ThemeOverrides::default();
+        self.apply_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
+    }
+
+    /// Save the currently customized colors as a reusable `.toml` theme in `themes/`.
+    pub fn save_custom_theme(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        let mut manifest = self.state.active_theme();
+        manifest.id = self.state.themes.free_id(name);
+        manifest.name = name.trim().to_string();
+        manifest.description = String::new();
+        if let Err(err) = backend::launcher(cx).save_user_theme(&manifest) {
+            return Err(self.state.explain(&err).into());
+        }
+        self.state.reload_themes();
+        self.state.config.theme_id = manifest.id;
+        self.state.config.theme_colors = ThemeOverrides::default();
+        self.apply_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
+        Ok(())
+    }
+
+    /// Delete a user-saved `.toml` theme from `themes/`.
+    pub fn delete_user_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.state.themes.user_path(id).map(PathBuf::from) else {
+            return;
+        };
+        let result = backend::launcher(cx).delete_user_theme(&path);
+        if self.state.check(result).is_none() {
+            cx.notify();
+            return;
+        }
+        self.state.reload_themes();
+        if self.state.config.theme_id == id {
+            self.state.config.theme_id = "midnight-aqua".to_string();
+            self.state.config.theme_colors = ThemeOverrides::default();
+        }
+        self.apply_appearance(window, cx);
+        self.sync_color_pickers(window, cx);
+    }
+
+    /// Keep the two color pickers in step with external changes (presets, resets, theme switches).
+    fn sync_color_pickers(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.state.active_theme();
+        let accent = parse_hsla(&active.colors.accent_aqua);
+        let surface = parse_hsla(&active.colors.bg_base);
+        self.accent_picker.update(cx, |picker, cx| picker.set_value(accent, window, cx));
+        self.surface_picker.update(cx, |picker, cx| picker.set_value(surface, window, cx));
+    }
+
+    /// Apply live color changes immediately and write `config.toml` once dragging settles.
+    fn preview_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let manifest = self.state.active_theme();
+        self.state.palette = apply_theme(&manifest, self.state.config.density, cx);
+        self.save_config_soon = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_COLOR_DELAY).await;
+            let _ = this.update(cx, |shell, _| {
+                shell.save_config_soon = None;
+                shell.state.save_config();
+            });
+        }));
+        window.refresh();
+        cx.notify();
+    }
+
     /// Re-apply theme and interface size after either changed.
     pub fn apply_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let manifest = self.state.themes.get(&self.state.config.theme_id).clone();
+        self.save_config_soon = None;
+        let manifest = self.state.active_theme();
         self.state.palette = apply_theme(&manifest, self.state.config.density, cx);
         self.state.save_config();
         window.refresh();
