@@ -20,15 +20,18 @@ use xcvoxel_core::{
 
 use crate::components::{
     Disableable as _, MenuItem, badge, button, card, card_row, checkbox, choice, hint, icon_button,
-    more_button, notice_box, section_title, segmented, setting_row, small_icon, switch, u,
+    more_button, nav_tabs, notice_box, section_title, segmented, setting_row, small_icon, switch,
+    u,
 };
 use crate::dialogs::prompt::{self, Prompt};
 use crate::dialogs::{self, form_body, pick_files, pick_folder};
 use crate::shell::XcVoxelShell;
 use crate::state::{LauncherState, NoticeKind, SyncBackendChoice, SyncTab};
 
-const TABS: [(SyncTab, &str); 2] =
-    [(SyncTab::Instances, "sync.tab_instances"), (SyncTab::Devices, "sync.tab_devices")];
+const TABS: [(SyncTab, IconName, &str); 2] = [
+    (SyncTab::Instances, IconName::Layers, "sync.tab_instances"),
+    (SyncTab::Devices, IconName::RefreshCw, "sync.tab_devices"),
+];
 
 const BACKENDS: [(SyncBackendChoice, &str); 2] = [
     (SyncBackendChoice::Folder, "sync.backend_folder"),
@@ -38,10 +41,10 @@ const BACKENDS: [(SyncBackendChoice, &str); 2] = [
 pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
     let state = &shell.state;
     let p = state.palette;
-    let selected = TABS.iter().position(|(t, _)| *t == state.sync_tab);
-    let tabs = segmented(
+    let selected = TABS.iter().position(|(t, ..)| *t == state.sync_tab);
+    let tabs = nav_tabs(
         "sync-tabs",
-        TABS.map(|(_, key)| state.t(key)),
+        TABS.map(|(_, icon, key)| (icon, state.t(key))),
         selected,
         p,
         cx.listener(|this, ix: &usize, _, cx| {

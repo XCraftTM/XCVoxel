@@ -666,7 +666,64 @@ pub fn list_card(p: XcPalette) -> Div {
     card(p).p(u(4.0))
 }
 
-/// A few exclusive options next to each other, for example the tabs of an instance.
+/// Primary page or section tabs with icons, a gliding tinted pill and a sharp accent indicator.
+pub fn nav_tabs(
+    id: &'static str,
+    tabs: impl IntoIterator<Item = (IconName, SharedString)>,
+    selected: Option<usize>,
+    p: XcPalette,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let on_select = Rc::new(on_select);
+    let inner_radius = p.radius_sm + px(1.0);
+    let items = tabs.into_iter().enumerate().map(move |(ix, (icon, label))| {
+        let is_selected = selected == Some(ix);
+        let on_select = on_select.clone();
+        pressable((id, ix), label.clone(), p)
+            .role(Role::Tab)
+            .aria_selected(is_selected)
+            .flex()
+            .items_center()
+            .h(u(38.0))
+            .px(u(16.0))
+            .gap(u(8.0))
+            .rounded(inner_radius)
+            .text_size(u(14.5))
+            .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+            .text_color(if is_selected { p.text_primary } else { p.text_secondary })
+            .when(is_selected, |el| el.relative().child(motion::selected(id)))
+            .hover_unless(is_selected, move |s| {
+                s.bg(p.bg_elevated.alpha(0.55)).text_color(p.text_primary)
+            })
+            .child(Icon::new(icon).size(u(16.0)).flex_none().text_color(if is_selected {
+                p.accent_aqua
+            } else {
+                p.text_muted
+            }))
+            .child(label)
+            .on_click(move |_, window, cx| on_select(&ix, window, cx))
+    });
+    h_flex()
+        .relative()
+        .flex_none()
+        .p(u(4.0))
+        .gap(u(4.0))
+        .rounded(inner_radius + px(4.0))
+        .bg(p.bg_surface.alpha(0.75))
+        .border_1()
+        .border_color(p.border_subtle)
+        .child(motion::tab_highlight(
+            id,
+            p.accent_aqua_soft,
+            p.accent_aqua.alpha(0.35),
+            Some(p.accent_aqua),
+            inner_radius,
+            false,
+        ))
+        .children(items)
+}
+
+/// A few exclusive options next to each other, for example sub-filters or setting choices.
 pub fn segmented(
     id: &'static str,
     options: impl IntoIterator<Item = SharedString>,
@@ -683,23 +740,36 @@ pub fn segmented(
             .aria_selected(is_selected)
             .flex()
             .items_center()
-            .h(u(28.0))
-            .px(u(13.0))
+            .h(u(34.0))
+            .px(u(14.0))
             .rounded(p.radius_sm)
+            .text_size(u(14.0))
+            .font_weight(if is_selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
             .text_color(if is_selected { p.text_primary } else { p.text_secondary })
             .when(is_selected, |el| el.relative().child(motion::selected(id)))
-            .hover_unless(is_selected, move |s| s.text_color(p.text_primary))
+            .hover_unless(is_selected, move |s| {
+                s.bg(p.bg_elevated.alpha(0.45)).text_color(p.text_primary)
+            })
             .child(label)
             .on_click(move |_, window, cx| on_select(&ix, window, cx))
     });
     h_flex()
         .relative()
         .flex_none()
-        .p(u(3.0))
-        .gap(u(2.0))
-        .rounded(p.radius_sm + px(3.0))
-        .bg(p.bg_void.alpha(0.6))
-        .child(motion::highlight(id, p.bg_input, p.radius_sm, false))
+        .p(u(4.0))
+        .gap(u(3.0))
+        .rounded(p.radius_sm + px(4.0))
+        .bg(p.bg_void.alpha(0.55))
+        .border_1()
+        .border_color(p.border_subtle)
+        .child(motion::tab_highlight(
+            id,
+            p.bg_elevated,
+            p.accent_aqua.alpha(0.32),
+            None,
+            p.radius_sm,
+            false,
+        ))
         .children(options)
 }
 

@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt as _, AnyElement, App, Bounds, Corners, Element,
-    ElementId, Global, GlobalElementId, HitboxBehavior, Hsla, Img, InspectorElementId, LayoutId,
-    MouseMoveEvent, Pixels, SharedString, SpringAnimation, SpringConfig, Styled, Window, canvas,
-    fill, point, px,
+    Animation, AnimationElement, AnimationExt as _, AnyElement, App, BorderStyle, Bounds, Corners,
+    Edges, Element, ElementId, Global, GlobalElementId, HitboxBehavior, Hsla, Img,
+    InspectorElementId, LayoutId, MouseMoveEvent, Pixels, SharedString, SpringAnimation,
+    SpringConfig, Styled, Window, canvas, fill, point, px, quad,
 };
 use xcvoxel_core::Motion;
 
@@ -213,6 +213,18 @@ pub fn highlight(
     corners: impl Into<Corners<Pixels>>,
     stays: bool,
 ) -> impl IntoElement {
+    tab_highlight(group, color, gpui_kit::transparent_black(), None, corners, stays)
+}
+
+/// Gliding highlight with a crisp 1px border and an optional bottom accent indicator for tabs.
+pub fn tab_highlight(
+    group: impl Into<SharedString>,
+    fill_color: Hsla,
+    border_color: Hsla,
+    accent: Option<Hsla>,
+    corners: impl Into<Corners<Pixels>>,
+    stays: bool,
+) -> impl IntoElement {
     let (group, corners) = (group.into(), corners.into());
     let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
         let now = Instant::now();
@@ -234,7 +246,31 @@ pub fn highlight(
             *glide = Glide { from, to, since: now, ..*glide };
         }
         let (place, is_moving) = glide.at(now);
-        window.paint_quad(fill(place, color).corner_radii(corners));
+        if border_color.a > 0.0 {
+            window.paint_quad(quad(
+                place,
+                corners,
+                fill_color,
+                Edges::all(px(1.0)),
+                border_color,
+                BorderStyle::Solid,
+            ));
+        } else {
+            window.paint_quad(fill(place, fill_color).corner_radii(corners));
+        }
+        if let Some(accent) = accent {
+            let inset = (place.size.width * 0.2).clamp(px(10.0), px(18.0));
+            let bar_w = (place.size.width - inset * 2.0).max(px(14.0));
+            let bar_h = px(2.5);
+            let bar = Bounds {
+                origin: point(
+                    place.origin.x + (place.size.width - bar_w) * 0.5,
+                    place.origin.y + place.size.height - bar_h,
+                ),
+                size: gpui_kit::size(bar_w, bar_h),
+            };
+            window.paint_quad(fill(bar, accent).corner_radii(Corners::all(px(2.0))));
+        }
         if is_moving {
             window.request_animation_frame();
         }

@@ -25,7 +25,7 @@ use super::worlds::WorldsTab;
 use crate::backend;
 use crate::components::{
     Disableable as _, NeedsInternet as _, banner, button, card, card_row, hint, icon_plate,
-    pressable, progress_bar, segmented, small_icon, u,
+    nav_tabs, pressable, progress_bar, small_icon, u,
 };
 use crate::dialogs;
 use crate::motion;
@@ -311,9 +311,9 @@ fn header(
                         .child(menu.behind(more, Anchor::TopRight)),
                 ),
         )
-        .child(div().relative().px(u(28.0)).pb(u(16.0)).flex().child(segmented(
+        .child(div().relative().px(u(28.0)).pb(u(16.0)).flex().child(nav_tabs(
             "instance-tabs",
-            tabs.map(|tab| state.t(tab_label(tab))),
+            tabs.map(|tab| (tab_icon(tab), state.t(tab_label(tab)))),
             tabs.iter().position(|other| discriminant(other) == discriminant(&tab)),
             p,
             move |ix, _, cx| {
@@ -321,6 +321,16 @@ fn header(
             },
         )));
     menu.on(header)
+}
+
+fn tab_icon(tab: InstanceTab) -> IconName {
+    match tab {
+        InstanceTab::Content(_) => IconName::Package,
+        InstanceTab::Worlds => IconName::Globe,
+        InstanceTab::Screenshots => IconName::Camera,
+        InstanceTab::Log => IconName::ScrollText,
+        InstanceTab::Settings => IconName::Settings,
+    }
 }
 
 pub fn tab_label(tab: InstanceTab) -> &'static str {

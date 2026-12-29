@@ -23,8 +23,8 @@ use super::content::type_label;
 use super::discover::{install_button, pick_button, releases};
 use crate::backend;
 use crate::components::{
-    ListScroll as _, button, card, cover, empty_state, hint, list_item, list_slot, pressable,
-    remote_icon, segmented, small_icon, switch, time_ago, u,
+    ListScroll as _, button, card, cover, empty_state, hint, list_item, list_slot, nav_tabs,
+    pressable, remote_icon, small_icon, switch, time_ago, u,
 };
 use crate::dialogs::install::{self, Wanted};
 use crate::dialogs::lightbox::{self, Picture};
@@ -264,16 +264,17 @@ impl ProjectPage {
     ) -> AnyElement {
         let p = state.palette;
         let mut tabs = vec![
-            (Tab::About, state.t("project.about")),
-            (Tab::Versions, state.t("project.versions")),
+            (Tab::About, IconName::BookOpen, state.t("project.about")),
+            (Tab::Versions, IconName::Layers, state.t("project.versions")),
         ];
         if !details.gallery.is_empty() {
-            tabs.push((Tab::Gallery, state.t("project.gallery")));
+            tabs.push((Tab::Gallery, IconName::Image, state.t("project.gallery")));
         }
-        let selected = tabs.iter().position(|(tab, _)| *tab == self.tab);
-        let (kinds, labels): (Vec<_>, Vec<_>) = tabs.into_iter().unzip();
+        let selected = tabs.iter().position(|(tab, ..)| *tab == self.tab);
+        let kinds: Vec<_> = tabs.iter().map(|(tab, ..)| *tab).collect();
+        let labels = tabs.into_iter().map(|(_, icon, label)| (icon, label));
         let this = cx.entity();
-        let tabs = segmented("project-tabs", labels, selected, p, move |ix, _, cx| {
+        let tabs = nav_tabs("project-tabs", labels, selected, p, move |ix, _, cx| {
             this.update(cx, |this, cx| {
                 this.tab = kinds[*ix];
                 if this.tab == Tab::Versions && !matches!(this.versions, Some(Ok(_))) {

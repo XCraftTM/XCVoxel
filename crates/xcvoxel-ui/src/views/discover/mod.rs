@@ -18,9 +18,9 @@ use xcvoxel_store::{FilterGroup, ProjectSummary, SearchQuery, UnifiedSearch};
 
 use self::filters::Filters;
 pub use self::results::{install_button, pick_button};
-use super::content::type_label;
+use super::content::{kind_icon, type_label};
 use crate::backend;
-use crate::components::{segmented, u};
+use crate::components::{nav_tabs, u};
 use crate::list_keys::ListKeys;
 use crate::shell::XcVoxelShell;
 use crate::state::{Browse, FocusTarget, LauncherState, Page};
@@ -308,16 +308,16 @@ impl DiscoverPage {
                         && inst.is_none_or(|inst| belongs_into(*content, inst)))
             })
             .collect();
-        let labels = types.iter().map(|content| state.t(type_label(*content)));
+        let labels =
+            types.iter().map(|content| (kind_icon(*content), state.t(type_label(*content))));
         let selected = types.iter().position(|content| *content == self.shown.content);
         let (shell, instance, options) =
             (self.shell.clone(), self.shown.instance.clone(), types.clone());
-        let types =
-            segmented("discover-type", labels, selected, state.palette, move |ix, _, cx| {
-                shell.update(cx, |shell, cx| {
-                    shell.open_discover(options[*ix], instance.clone(), cx);
-                });
+        let types = nav_tabs("discover-type", labels, selected, state.palette, move |ix, _, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_discover(options[*ix], instance.clone(), cx);
             });
+        });
         h_flex().flex_none().child(types).into_any_element()
     }
 }
