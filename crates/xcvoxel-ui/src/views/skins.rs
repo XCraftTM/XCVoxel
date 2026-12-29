@@ -3,11 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, Context, Div, Entity, ExternalPaths, MouseButton, MouseDownEvent,
@@ -16,9 +17,10 @@ use gpui_kit::{
 use image::RgbaImage;
 use xcvoxel_app::AppResult;
 use xcvoxel_app::default_skins::{DEFAULT_SKINS, DefaultSkin, default_skin};
-use xcvoxel_app::render_player;
 use xcvoxel_app::skins::SavedSkin;
+use xcvoxel_app::{render_player, render_player_posed};
 use xcvoxel_auth::PlayerProfile;
+use xcvoxel_core::Motion;
 
 use crate::backend;
 use crate::components::{
@@ -73,6 +75,7 @@ struct PreviewKey {
     look: Look,
     cape: Option<String>,
     angle: f32,
+    walk_step: i32,
 }
 
 pub struct SkinsPage {
@@ -90,9 +93,13 @@ pub struct SkinsPage {
     thumbnails: HashMap<Look, Arc<RenderImage>>,
     preview: Option<(PreviewKey, Arc<RenderImage>)>,
     angle: f32,
+    walk_phase: f32,
+    animating: bool,
+    animation_task: Option<Task<()>>,
     /// Position of the mouse while the player is turned.
     drag: Option<Pixels>,
     saving: bool,
+    importing: bool,
     profile_task: Option<Task<()>>,
 }
 
@@ -118,8 +125,12 @@ impl SkinsPage {
             thumbnails: HashMap::new(),
             preview: None,
             angle: START_ANGLE,
+            walk_phase: 0.0,
+            animating: false,
+            animation_task: None,
             drag: None,
             saving: false,
+            importing: false,
             profile_task: None,
         };
         page.load_profile(cx);
@@ -210,6 +221,9 @@ impl SkinsPage {
     }
 
     fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.animating && self.shell.read(cx).state.config.motion == Motion::None {
+            self.stop_animation();
+        }
         let Some(look) = self.selected.clone() else {
             return;
         };
@@ -218,15 +232,117 @@ impl SkinsPage {
         };
         let cape = self.cape.clone().and_then(|url| self.texture(&url, cx));
         let shown_cape = self.cape.clone().filter(|_| cape.is_some());
-        let key = PreviewKey { look, cape: shown_cape, angle: self.angle };
+        let walk_step = (self.walk_phase * 20.0).round() as i32;
+        let key = PreviewKey { look, cape: shown_cape, angle: self.angle, walk_step };
         if self.preview.as_ref().is_some_and(|(shown, _)| *shown == key) {
             return;
         }
-        let picture = render_player(&skin, cape.as_deref(), key.look.slim(), self.angle, PREVIEW);
+        let picture = render_player_posed(
+            &skin,
+            cape.as_deref(),
+            key.look.slim(),
+            self.angle,
+            self.walk_phase,
+            PREVIEW,
+        );
         if let Some((_, old)) = self.preview.replace((key, to_picture(picture))) {
             // Turning the player creates many pictures, so free the old ones right away.
             let _ = window.drop_image(old);
         }
+    }
+
+    fn stop_animation(&mut self) {
+        self.animating = false;
+        self.walk_phase = 0.0;
+        self.animation_task = None;
+    }
+
+    fn toggle_animation(&mut self, cx: &mut Context<Self>) {
+        if self.animating {
+            self.stop_animation();
+            cx.notify();
+            return;
+        }
+        if self.shell.read(cx).state.config.motion == Motion::None {
+            return;
+        }
+        self.animating = true;
+        self.animation_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(40)).await;
+                let keep = this.update(cx, |this, cx| {
+                    if !this.animating || this.shell.read(cx).state.config.motion == Motion::None {
+                        this.stop_animation();
+                        return false;
+                    }
+                    this.walk_phase = (this.walk_phase + 0.16) % std::f32::consts::TAU;
+                    if this.drag.is_none() {
+                        this.angle = (this.angle + 0.014) % std::f32::consts::TAU;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn import_by_name_or_url(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &self.shell.read(cx).state;
+        let prompt = Prompt {
+            title: state.t("skins.import_title"),
+            explanation: Some(state.t("skins.import_hint")),
+            placeholder: state.t("skins.import_placeholder"),
+            confirm: state.t("library.import"),
+            ..Prompt::default()
+        };
+        let this = cx.entity();
+        prompt::open(
+            &self.shell,
+            prompt,
+            move |value, _, cx| {
+                let query = value.trim().to_string();
+                this.update(cx, |this, cx| this.run_import(query, cx));
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_import(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.importing || query.is_empty() {
+            return;
+        }
+        self.importing = true;
+        let launcher = backend::launcher(cx);
+        backend::run(
+            cx,
+            async move { launcher.import_skin_from_input(&query).await },
+            |this, result, cx| {
+                this.importing = false;
+                match result {
+                    Ok(skin) => {
+                        this.saved = backend::launcher(cx).saved_skins();
+                        this.selected = Some(Look::Saved(skin.file, skin.slim));
+                        this.shell.update(cx, |shell, cx| {
+                            let msg = shell.state.tf("skins.imported", &[("name", &skin.name)]);
+                            shell.state.notify(NoticeKind::Success, msg, None);
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => this.shell.update(cx, |shell, cx| {
+                        shell.state.notify_error("skins.import_failed", &err);
+                        cx.notify();
+                    }),
+                }
+            },
+        )
+        .detach();
+        cx.notify();
     }
 
     // ---- Actions ----------------------------------------------------------------------------
@@ -432,6 +548,19 @@ impl SkinsPage {
                 .disabled(self.saving || changed == (false, false))
                 .on_click(cx.listener(|this, _, _, cx| this.wear(cx)))
         });
+        let animate_toggle = (state.config.motion != Motion::None).then(|| {
+            let (icon, key) = if self.animating {
+                (IconName::Pause, "skins.animate_stop")
+            } else {
+                (IconName::Play, "skins.animate_play")
+            };
+            button("animate-skin")
+                .small()
+                .ghost()
+                .icon(small_icon(icon))
+                .label(state.t(key))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_animation(cx)))
+        });
         v_flex()
             .flex_none()
             .w(u(300.0))
@@ -456,7 +585,12 @@ impl SkinsPage {
                         }),
                     ),
             )
-            .child(hint(state.t("skins.turn"), p))
+            .child(
+                h_flex()
+                    .gap(u(10.0))
+                    .child(hint(state.t("skins.turn"), p))
+                    .children(animate_toggle),
+            )
             .child(arms)
             .children(wear)
             .into_any_element()
@@ -736,7 +870,25 @@ impl Render for SkinsPage {
                                 .flex_1()
                                 .min_w_0()
                                 .gap(u(12.0))
-                                .child(section_title(state.t("skins.library"), p))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .gap(u(12.0))
+                                        .child(section_title(state.t("skins.library"), p))
+                                        .child(
+                                            button("import-skin-online")
+                                                .small()
+                                                .ghost()
+                                                .icon(small_icon(IconName::UserPlus))
+                                                .label(state.t("skins.import_online"))
+                                                .needs_internet(state)
+                                                .loading(self.importing)
+                                                .disabled(self.importing)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.import_by_name_or_url(window, cx);
+                                                })),
+                                        ),
+                                )
                                 .child(grid(skins))
                                 .child(section_title(state.t("skins.originals"), p).pt(u(10.0)))
                                 .child(grid(originals))

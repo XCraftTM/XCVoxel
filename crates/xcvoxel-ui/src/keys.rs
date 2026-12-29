@@ -24,6 +24,7 @@ actions!(
         OpenLibrary,
         OpenDiscover,
         OpenSkins,
+        OpenScreenshots,
         OpenDownloads,
         OpenSettings
     ]
@@ -50,7 +51,7 @@ macro_rules! shortcut {
     };
 }
 
-pub const SHORTCUTS: [Shortcut; 10] = [
+pub const SHORTCUTS: [Shortcut; 11] = [
     shortcut!("search", "keys.search", "ctrl-f", "cmd-f", FocusSearch),
     shortcut!("palette", "keys.palette", "ctrl-k", "cmd-k", OpenPalette),
     shortcut!("new_instance", "library.new_instance", "ctrl-n", "cmd-n", NewInstance),
@@ -59,6 +60,7 @@ pub const SHORTCUTS: [Shortcut; 10] = [
     shortcut!("library", "nav.library", "ctrl-1", "cmd-1", OpenLibrary),
     shortcut!("discover", "nav.discover", "ctrl-2", "cmd-2", OpenDiscover),
     shortcut!("skins", "nav.skins", "ctrl-3", "cmd-3", OpenSkins),
+    shortcut!("screenshots", "nav.screenshots", "ctrl-5", "cmd-5", OpenScreenshots),
     shortcut!("downloads", "nav.downloads", "ctrl-4", "cmd-4", OpenDownloads),
     shortcut!("settings", "nav.settings", "ctrl-,", "cmd-,", OpenSettings),
 ];

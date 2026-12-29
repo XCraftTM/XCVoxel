@@ -7,6 +7,7 @@ use super::discover::DiscoverPage;
 use super::instance::InstancePage;
 use super::playtime::PlaytimePage;
 use super::project::ProjectPage;
+use super::screenshots::ScreenshotsTab;
 use super::skins::SkinsPage;
 use crate::shell::XcVoxelShell;
 use crate::state::Page;
@@ -42,6 +43,7 @@ impl PageHost {
                 cx.new(|cx| ProjectPage::new(shell, browse.clone(), project.clone(), cx)).into()
             }
             Page::Skins => cx.new(|cx| SkinsPage::new(shell, cx)).into(),
+            Page::Screenshots => cx.new(|cx| ScreenshotsTab::global(shell, window, cx)).into(),
             Page::Playtime => cx.new(|_| PlaytimePage::new(shell)).into(),
             // Drawn by the shell itself.
             Page::Library | Page::Settings(_) => cx.new(|_| gpui_kit::Empty).into(),

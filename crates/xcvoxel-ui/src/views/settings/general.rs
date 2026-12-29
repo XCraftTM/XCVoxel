@@ -10,8 +10,8 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Anchor, AnyElement, Context, Entity, Hsla, SharedString, div, px};
 use xcvoxel_core::{
-    ACCENT_PRESETS, Motion, ProxyKind, SURFACE_PRESETS, SurfaceStyle, ThemeManifest,
-    ThemeOverrides, ThemeRegistry, UiDensity,
+    ACCENT_PRESETS, Motion, ProxyKind, SURFACE_PRESETS, ScreenshotUploadKind, SurfaceStyle,
+    ThemeManifest, ThemeOverrides, ThemeRegistry, UiDensity,
 };
 
 use crate::backend;
@@ -76,6 +76,13 @@ const PROXY_KINDS: [(ProxyKind, &str); 4] = [
     (ProxyKind::None, "proxy.none"),
     (ProxyKind::Http, "proxy.http"),
     (ProxyKind::Socks5, "proxy.socks5"),
+];
+
+const UPLOAD_KINDS: [(ScreenshotUploadKind, &str); 4] = [
+    (ScreenshotUploadKind::None, "upload.kind_none"),
+    (ScreenshotUploadKind::CustomHttp, "upload.kind_custom"),
+    (ScreenshotUploadKind::ImgBb, "upload.kind_imgbb"),
+    (ScreenshotUploadKind::Imgur, "upload.kind_imgur"),
 ];
 
 pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
@@ -911,8 +918,120 @@ pub fn storage(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEleme
                     .child(pick_downloads),
             ),
         )
+        .child(screenshot_upload_section(shell, cx))
         .child(instances_storage_section(state, cx))
         .into_any_element()
+}
+
+fn screenshot_upload_section(
+    shell: &XcVoxelShell,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let state = &shell.state;
+    let p = state.palette;
+    let kind = state.config.screenshot_upload.kind;
+    let is_custom = kind == ScreenshotUploadKind::CustomHttp;
+    let needs_config = kind != ScreenshotUploadKind::None;
+
+    let mode = segmented(
+        "upload-kind",
+        UPLOAD_KINDS.map(|(_, key)| state.t(key)),
+        UPLOAD_KINDS.iter().position(|(k, _)| *k == kind),
+        p,
+        cx.listener(|this, ix: &usize, _, cx| {
+            this.set_upload_kind(UPLOAD_KINDS[*ix].0, cx);
+        }),
+    );
+
+    let endpoint_row = is_custom.then(|| {
+        setting_row(
+            state.t("upload.endpoint"),
+            Some(state.t("upload.endpoint_hint")),
+            div().w(u(320.0)).child(Input::new(&shell.upload_endpoint)),
+            p,
+        )
+    });
+    let field_row = is_custom.then(|| {
+        setting_row(
+            state.t("upload.field_name"),
+            Some(state.t("upload.field_name_hint")),
+            div().w(u(200.0)).child(Input::new(&shell.upload_field)),
+            p,
+        )
+    });
+    let json_path_row = is_custom.then(|| {
+        setting_row(
+            state.t("upload.json_path"),
+            Some(state.t("upload.json_path_hint")),
+            div().w(u(240.0)).child(Input::new(&shell.upload_json_path)),
+            p,
+        )
+    });
+    let header_row = is_custom.then(|| {
+        setting_row(
+            state.t("upload.auth_header"),
+            Some(state.t("upload.auth_header_hint")),
+            div().w(u(240.0)).child(Input::new(&shell.upload_header)),
+            p,
+        )
+    });
+
+    let secret_row = needs_config.then(|| {
+        let label_key = match kind {
+            ScreenshotUploadKind::ImgBb => "upload.imgbb_key",
+            ScreenshotUploadKind::Imgur => "upload.imgur_key",
+            _ => "upload.secret",
+        };
+        let hint_key = if state.upload_has_secret {
+            "upload.secret_saved"
+        } else {
+            match kind {
+                ScreenshotUploadKind::ImgBb => "upload.imgbb_hint",
+                ScreenshotUploadKind::Imgur => "upload.imgur_hint",
+                _ => "upload.secret_hint",
+            }
+        };
+        let clear = state.upload_has_secret.then(|| {
+            button("clear-upload-secret")
+                .small()
+                .ghost()
+                .label(state.t("proxy.password_clear"))
+                .on_click(cx.listener(|this, _, window, cx| this.clear_upload_secret(window, cx)))
+        });
+        setting_row(
+            state.t(label_key),
+            Some(state.t(hint_key)),
+            h_flex()
+                .gap(u(8.0))
+                .child(div().w(u(240.0)).child(Input::new(&shell.upload_secret).mask_toggle()))
+                .children(clear),
+            p,
+        )
+    });
+
+    let save_row = needs_config.then(|| {
+        card_row(p).justify_end().child(
+            button("save-upload").primary().label(state.t("action.save")).on_click(
+                cx.listener(|this, _, window, cx| this.save_screenshot_upload(window, cx)),
+            ),
+        )
+    });
+
+    v_flex().gap(u(10.0)).child(section_title(state.t("upload.title"), p)).child(
+        card(p)
+            .child(setting_row(
+                state.t("upload.service"),
+                Some(state.t("upload.service_hint")),
+                mode,
+                p,
+            ))
+            .children(endpoint_row)
+            .children(field_row)
+            .children(json_path_row)
+            .children(header_row)
+            .children(secret_row)
+            .children(save_row),
+    )
 }
 
 fn instances_storage_section(

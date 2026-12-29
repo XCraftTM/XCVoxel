@@ -9,9 +9,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AsyncApp, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, KeyDownEvent,
-    MouseButton, MouseDownEvent, NavigationDirection, PlatformInput, ScrollEvent, SharedString,
-    Subscription, Task, WeakEntity, Window, div,
+    App, AsyncApp, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
+    KeyDownEvent, MouseButton, MouseDownEvent, NavigationDirection, PlatformInput, ScrollEvent,
+    SharedString, Subscription, Task, WeakEntity, Window, div,
 };
 use tokio::sync::mpsc;
 use tokio::sync::watch;
@@ -23,7 +23,8 @@ use xcvoxel_app::{
 use xcvoxel_auth::{AuthError, BrowserCallbackPage};
 use xcvoxel_core::{
     ContentType, DEFAULT_SYNC_PROFILE_ID, LoaderKind, LocalSyncConfig, ProxyConfig, ProxyKind,
-    SurfaceStyle, ThemeOverrides, ThemeRegistry, UpdateChannel, normalize_game_path, unix_now,
+    ScreenshotUploadConfig, ScreenshotUploadKind, SurfaceStyle, ThemeOverrides, ThemeRegistry,
+    UpdateChannel, normalize_game_path, unix_now,
 };
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -35,7 +36,7 @@ use crate::dialogs;
 use crate::dialogs::install::Wanted;
 use crate::keys::{
     FocusSearch, GoBack, GoForward, KEY_CONTEXT, NewInstance, OpenDiscover, OpenDownloads,
-    OpenLibrary, OpenPalette, OpenSettings, OpenSkins,
+    OpenLibrary, OpenPalette, OpenScreenshots, OpenSettings, OpenSkins,
 };
 use crate::main_window;
 use crate::middle_scroll::MiddleScroll;
@@ -99,6 +100,11 @@ pub struct XcVoxelShell {
     pub proxy_port: Entity<InputState>,
     pub proxy_user: Entity<InputState>,
     pub proxy_pass: Entity<InputState>,
+    pub upload_endpoint: Entity<InputState>,
+    pub upload_field: Entity<InputState>,
+    pub upload_json_path: Entity<InputState>,
+    pub upload_header: Entity<InputState>,
+    pub upload_secret: Entity<InputState>,
     /// Options that apply to all games.
     pub game_options: Entity<GameOptionsView>,
     /// Page that was drawn last, where it is among all that were opened, and the side it came from.
@@ -163,6 +169,30 @@ impl XcVoxelShell {
         });
         let proxy_pass = cx.new(|cx| {
             InputState::new(window, cx).placeholder(state.t("proxy.password")).masked(true)
+        });
+        let upload_cfg = &state.config.screenshot_upload;
+        let upload_endpoint = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://upload.example.org/api/upload")
+                .default_value(upload_cfg.endpoint_url.clone())
+        });
+        let upload_field = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("file")
+                .default_value(upload_cfg.field_name.clone())
+        });
+        let upload_json_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("url")
+                .default_value(upload_cfg.response_json_path.clone())
+        });
+        let upload_header = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Authorization")
+                .default_value(upload_cfg.auth_header_name.clone())
+        });
+        let upload_secret = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(state.t("upload.secret")).masked(true)
         });
         let (shell, automatic) = (cx.entity(), state.t("settings.window_auto"));
         let game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
@@ -229,6 +259,11 @@ impl XcVoxelShell {
             proxy_port,
             proxy_user,
             proxy_pass,
+            upload_endpoint,
+            upload_field,
+            upload_json_path,
+            upload_header,
+            upload_secret,
             game_options,
             drawn: None,
             setup_side: 1.0,
@@ -1379,6 +1414,96 @@ impl XcVoxelShell {
     }
 
     // -------------------------------------------------------------------------
+    // Screenshot upload
+    // -------------------------------------------------------------------------
+
+    pub fn set_upload_kind(&mut self, kind: ScreenshotUploadKind, cx: &mut Context<Self>) {
+        self.state.config.screenshot_upload.kind = kind;
+        if kind == ScreenshotUploadKind::None {
+            let cfg = self.state.config.screenshot_upload.clone();
+            let _ = self.state.check(backend::launcher(cx).set_screenshot_upload(cfg, None));
+        }
+        cx.notify();
+    }
+
+    pub fn save_screenshot_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = self.state.config.screenshot_upload.kind;
+        let endpoint_url = self.upload_endpoint.read(cx).value().trim().to_string();
+        let field_name = match self.upload_field.read(cx).value().trim() {
+            "" => "file".to_string(),
+            other => other.to_string(),
+        };
+        let response_json_path = self.upload_json_path.read(cx).value().trim().to_string();
+        let auth_header_name = match self.upload_header.read(cx).value().trim() {
+            "" => "Authorization".to_string(),
+            other => other.to_string(),
+        };
+        let typed_secret = self.upload_secret.read(cx).value().trim().to_string();
+        let secret = (!typed_secret.is_empty()).then_some(typed_secret);
+
+        let cfg = ScreenshotUploadConfig {
+            kind,
+            endpoint_url,
+            field_name,
+            response_json_path,
+            auth_header_name,
+        };
+        let launcher = backend::launcher(cx);
+        if self
+            .state
+            .check(launcher.set_screenshot_upload(cfg.clone(), secret.as_deref()))
+            .is_some()
+        {
+            self.state.config.screenshot_upload = cfg;
+            self.state.upload_has_secret = launcher.has_screenshot_upload_secret();
+            if secret.is_some() {
+                self.upload_secret.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            let title = self.state.t("upload.saved");
+            self.state.notify(NoticeKind::Success, title, None);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_upload_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.state.config.screenshot_upload.clone();
+        let launcher = backend::launcher(cx);
+        if self.state.check(launcher.set_screenshot_upload(cfg, Some(""))).is_some() {
+            self.state.upload_has_secret = false;
+            self.upload_secret.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn upload_screenshot(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.config.screenshot_upload.kind == ScreenshotUploadKind::None {
+            let title = self.state.t("upload.not_configured");
+            let detail = self.state.t("upload.not_configured_hint");
+            self.state.notify(NoticeKind::Info, title, Some(detail.to_string()));
+            self.open_page(Page::Settings(SettingsSection::Storage), cx);
+            return;
+        }
+        let launcher = backend::launcher(cx);
+        let work = async move { launcher.upload_screenshot(&path).await };
+        backend::run_in(window, cx, work, |shell, result, window, cx| match result {
+            Ok(url) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                let note = Notification::success(url.clone())
+                    .title(shell.state.t("upload.done"))
+                    .on_click(move |_, _, cx| cx.open_url(&url));
+                window.push_notification(note, cx);
+            }
+            Err(err) => shell.state.notify_error("upload.failed", &err),
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
     // Network proxy
     // -------------------------------------------------------------------------
 
@@ -2400,7 +2525,9 @@ impl XcVoxelShell {
         use InstanceTab::{Content, Log, Screenshots};
         let has_search = matches!(
             self.state.page(),
-            Page::Discover(_) | Page::Instance(_, Content(_) | Log | Screenshots)
+            Page::Discover(_)
+                | Page::Screenshots
+                | Page::Instance(_, Content(_) | Log | Screenshots)
         );
         if has_search {
             self.state.focus_request = Some(FocusTarget::Search);
@@ -2467,6 +2594,7 @@ impl Render for XcVoxelShell {
             | Page::Project(..)
             | Page::Instance(..)
             | Page::Skins
+            | Page::Screenshots
             | Page::Playtime => self.pages.clone().into_any_element(),
         };
         let page = motion::enter(
@@ -2527,6 +2655,9 @@ impl Render for XcVoxelShell {
                 this.open_discover(ContentType::Modpack, None, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSkins, _, cx| this.open_page(Page::Skins, cx)))
+            .on_action(cx.listener(|this, _: &OpenScreenshots, _, cx| {
+                this.open_page(Page::Screenshots, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenDownloads, _, cx| {
                 this.show_downloads(!this.downloads_open, cx);
             }))

@@ -1,6 +1,6 @@
 //! Screenshot gallery of an instance.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -26,16 +26,16 @@ use xcvoxel_instance::screenshots;
 
 use crate::backend;
 use crate::components::{
-    ListScroll as _, PAGE_PADDING, Pressable, button, checkbox, choice, cover, empty_state, hint,
-    icon_button, page_width, pressable, reverse_button, section_title, small_icon, tiles_per_line,
-    u,
+    ListScroll as _, NeedsInternet as _, PAGE_PADDING, Pressable, button, checkbox, choice, cover,
+    empty_state, hint, icon_button, page_title, page_width, pressable, reverse_button,
+    section_title, small_icon, tiles_per_line, u,
 };
 use crate::dialogs::lightbox::{self, Picture};
 use crate::dialogs::prompt::{self, Prompt};
 use crate::dialogs::{confirm, pick_folder};
 use crate::format;
 use crate::shell::XcVoxelShell;
-use crate::state::{FocusTarget, LauncherState, NoticeKind};
+use crate::state::{FocusTarget, LauncherState, NoticeKind, Page};
 use crate::views::instance_actions::open_folder;
 use crate::web_image::thumbnail;
 
@@ -120,9 +120,16 @@ impl Row {
 
 pub struct ScreenshotsTab {
     shell: Entity<XcVoxelShell>,
-    id: String,
+    /// `Some(id)` for a single instance's tab, `None` for the global gallery across all instances.
+    id: Option<String>,
     seen: Option<u64>,
     files: Option<Vec<Screenshot>>,
+    /// In global mode, maps each screenshot path to `(instance_id, instance_name)`.
+    origins: HashMap<PathBuf, (String, String)>,
+    /// Distinct `(instance_id, instance_name)` pairs that currently have screenshots.
+    origin_instances: Vec<(String, String)>,
+    /// Active instance filter in global mode (`None` = all instances).
+    instance_filter: Option<String>,
     search: Entity<InputState>,
     /// Days back that are shown.
     period: Option<i64>,
@@ -163,6 +170,23 @@ impl ScreenshotsTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_scope(shell, Some(id), window, cx)
+    }
+
+    pub fn global(
+        shell: Entity<XcVoxelShell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_scope(shell, None, window, cx)
+    }
+
+    fn with_scope(
+        shell: Entity<XcVoxelShell>,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let placeholder = shell.read(cx).state.t("screenshots.search");
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let _subscription = cx.subscribe(&search, |this: &mut Self, _, event, cx| {
@@ -175,6 +199,9 @@ impl ScreenshotsTab {
             id,
             seen: None,
             files: None,
+            origins: HashMap::new(),
+            origin_instances: Vec::new(),
+            instance_filter: None,
             search,
             period: None,
             shown: Vec::new(),
@@ -193,8 +220,20 @@ impl ScreenshotsTab {
         let wanted = state.config.screenshots;
         let text = self.search.read(cx).value();
         let since = self.period.map_or(i64::MIN, |days| unix_now() - days * DAY);
-        let files = self.files.as_deref().unwrap_or_default();
-        let groups = screenshots::arrange(files, wanted, text.trim(), since);
+        let files: Vec<Screenshot> = self
+            .files
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|shot| match &self.instance_filter {
+                Some(wanted_id) => {
+                    self.origins.get(&shot.path).is_some_and(|(inst_id, _)| inst_id == wanted_id)
+                }
+                None => true,
+            })
+            .cloned()
+            .collect();
+        let groups = screenshots::arrange(&files, wanted, text.trim(), since);
         (self.shown, self.rows) = (Vec::new(), Vec::new());
         for group in groups {
             let name = group_name(wanted.groups, group[0].taken_at, state);
@@ -264,24 +303,61 @@ impl ScreenshotsTab {
             return;
         }
         self.seen = Some(state.files_revision);
-        let Some(inst) = state.instance(&self.id).cloned() else {
-            return;
-        };
-        self.scan = Some(backend::run_blocking(
-            cx,
-            move |launcher| InstanceOverview::scan(&launcher.game_dir(&inst)).screenshots,
-            |this, files, cx| {
-                this.selected.retain(|path| files.iter().any(|file| file.path == *path));
-                this.files = Some(files);
-                this.arrange(cx);
-            },
-        ));
+        if let Some(id) = &self.id {
+            let Some(inst) = state.instance(id).cloned() else {
+                return;
+            };
+            self.scan = Some(backend::run_blocking(
+                cx,
+                move |launcher| InstanceOverview::scan(&launcher.game_dir(&inst)).screenshots,
+                |this, files, cx| {
+                    this.selected.retain(|path| files.iter().any(|file| file.path == *path));
+                    this.files = Some(files);
+                    this.arrange(cx);
+                },
+            ));
+        } else {
+            self.scan = Some(backend::run_blocking(
+                cx,
+                |launcher| launcher.all_screenshots().unwrap_or_default(),
+                |this, global, cx| {
+                    let mut origins = HashMap::with_capacity(global.len());
+                    let mut instances: Vec<(String, String)> = Vec::new();
+                    let mut files = Vec::with_capacity(global.len());
+                    for entry in global {
+                        if instances.iter().all(|(id, _)| *id != entry.instance_id) {
+                            instances
+                                .push((entry.instance_id.clone(), entry.instance_name.clone()));
+                        }
+                        origins.insert(
+                            entry.shot.path.clone(),
+                            (entry.instance_id, entry.instance_name),
+                        );
+                        files.push(entry.shot);
+                    }
+                    instances.sort_by_key(|(_, name)| name.to_lowercase());
+                    if let Some(filter) = &this.instance_filter
+                        && instances.iter().all(|(id, _)| id != filter)
+                    {
+                        this.instance_filter = None;
+                    }
+                    this.selected.retain(|path| files.iter().any(|file| file.path == *path));
+                    this.origins = origins;
+                    this.origin_instances = instances;
+                    this.files = Some(files);
+                    this.arrange(cx);
+                },
+            ));
+        }
     }
 
     fn open(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let picture = |shot: &Screenshot| Picture {
-            source: shot.path.clone().into(),
-            title: shot.name().into(),
+        let picture = |shot: &Screenshot| {
+            let title = match self.origins.get(&shot.path) {
+                Some((_, inst_name)) => format!("{inst_name} · {}", shot.name()).into(),
+                None => shot.name().into(),
+            };
+            Picture { source: shot.path.clone().into(), title }
         };
         let pictures = self.shown.iter().map(picture).collect();
         let (shell, shown) = (self.shell.clone(), self.shown.clone());
@@ -311,9 +387,25 @@ impl ScreenshotsTab {
             let selected = self.selected.contains(&shot.path);
             let group = SharedString::from(format!("shot-{ix}"));
             let toggled = shot.path.clone();
+            let origin_badge = self.origins.get(&shot.path).map(|(_, name)| {
+                div()
+                    .absolute()
+                    .left(u(8.0))
+                    .bottom(u(8.0))
+                    .max_w(u(TILE_WIDTH - 16.0))
+                    .truncate()
+                    .px(u(7.0))
+                    .py(u(2.0))
+                    .rounded(p.radius_sm)
+                    .bg(p.bg_void.alpha(0.76))
+                    .text_xs()
+                    .text_color(p.text_primary)
+                    .child(name.clone())
+            });
             let tile = screenshot_tile(ix, shot, state)
                 .group(group.clone())
                 .when(selected, |el| el.border_color(p.accent_aqua))
+                .children(origin_badge)
                 .child(
                     div()
                         .absolute()
@@ -384,6 +476,35 @@ impl ScreenshotsTab {
         let reverse = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
             this.change(|view| view.reversed = !view.reversed, cx);
         });
+        let instance_picker = (self.id.is_none() && self.origin_instances.len() > 1).then(|| {
+            let mut options = vec![state.t("screenshots.all_instances")];
+            options.extend(self.origin_instances.iter().map(|(_, name)| name.clone().into()));
+            let selected = match &self.instance_filter {
+                None => Some(0),
+                Some(id) => {
+                    self.origin_instances.iter().position(|(i, _)| i == id).map(|ix| ix + 1)
+                }
+            };
+            let this = cx.entity();
+            let ids: Vec<String> = self.origin_instances.iter().map(|(id, _)| id.clone()).collect();
+            choice("shot-instance", options, selected, "", move |ix, _, cx| {
+                let filter = ix.checked_sub(1).and_then(|i| ids.get(i).cloned());
+                this.update(cx, |this, cx| {
+                    this.instance_filter = filter;
+                    this.start_over(cx);
+                });
+            })
+        });
+        let open_all = self.id.is_some().then(|| {
+            let shell = self.shell.clone();
+            button("all-screenshots")
+                .ghost()
+                .icon(small_icon(IconName::Camera))
+                .label(state.t("screenshots.all_gallery"))
+                .on_click(move |_, _, cx| {
+                    shell.update(cx, |shell, cx| shell.open_page(Page::Screenshots, cx));
+                })
+        });
         h_flex()
             .gap(u(8.0))
             .child(
@@ -393,8 +514,10 @@ impl ScreenshotsTab {
                         .cleanable(true),
                 ),
             )
+            .children(instance_picker)
             .child(period)
             .child(div().flex_1())
+            .children(open_all)
             .child(groups)
             .child(order)
             .child(reverse_button(wanted.reversed, state).on_click(reverse))
@@ -424,6 +547,18 @@ impl ScreenshotsTab {
         let n = self.selected.len().to_string();
         let (shell, paths) =
             (self.shell.clone(), self.selected.iter().cloned().collect::<Vec<_>>());
+        let upload_one = (paths.len() == 1).then(|| {
+            let shell = self.shell.clone();
+            let path = paths[0].clone();
+            button("upload-shot")
+                .ghost()
+                .icon(small_icon(IconName::Upload))
+                .label(state.t("upload.action"))
+                .needs_internet(state)
+                .on_click(move |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.upload_screenshot(path.clone(), window, cx));
+                })
+        });
         h_flex()
             .gap(u(6.0))
             .child(
@@ -435,6 +570,7 @@ impl ScreenshotsTab {
                 ),
             )
             .child(div().flex_1().child(state.tf("content.selected", &[("n", &n)])))
+            .children(upload_one)
             .child(
                 button("export-shots")
                     .ghost()
@@ -479,8 +615,9 @@ impl ScreenshotsTab {
 fn picture_actions(shell: &Entity<XcVoxelShell>, path: &Path, cx: &mut App) -> AnyElement {
     let state = &shell.read(cx).state;
     let p = state.palette;
-    let (for_copy, for_rename, for_delete) = (shell.clone(), shell.clone(), shell.clone());
-    let [copy, rename, reveal, delete] = std::array::from_fn(|_| path.to_path_buf());
+    let (for_copy, for_upload, for_rename, for_delete) =
+        (shell.clone(), shell.clone(), shell.clone(), shell.clone());
+    let [copy, upload, rename, reveal, delete] = std::array::from_fn(|_| path.to_path_buf());
     h_flex()
         .flex_none()
         .gap(u(4.0))
@@ -489,6 +626,18 @@ fn picture_actions(shell: &Entity<XcVoxelShell>, path: &Path, cx: &mut App) -> A
                 copy_picture(&for_copy, copy.clone(), cx);
             },
         ))
+        .child(
+            button("upload-picture")
+                .ghost()
+                .icon(small_icon(IconName::Upload))
+                .tooltip(state.t("upload.action"))
+                .needs_internet(state)
+                .on_click(move |_, window, cx| {
+                    for_upload.update(cx, |shell, cx| {
+                        shell.upload_screenshot(upload.clone(), window, cx);
+                    });
+                }),
+        )
         .child(
             icon_button("rename-picture", state.t("action.rename"), IconName::Pencil, p).on_click(
                 move |_, window, cx| {
@@ -592,18 +741,32 @@ impl Render for ScreenshotsTab {
         self.fit(window, cx);
         let state = &self.shell.read(cx).state;
         let p = state.palette;
+        let is_global = self.id.is_none();
         let Some(files) = &self.files else {
             return div().into_any_element();
         };
+        let heading = is_global.then(|| {
+            div()
+                .flex_none()
+                .px(u(PAGE_PADDING))
+                .pt(u(24.0))
+                .pb(u(6.0))
+                .child(page_title(state.t("nav.screenshots"), p))
+        });
         if files.is_empty() {
-            return empty_state(
-                IconName::Camera,
-                state.t("screenshots.empty_title"),
-                Some(state.t("instance.screenshots_empty")),
-                None,
-                p,
-            )
-            .into_any_element();
+            let body_key =
+                if is_global { "screenshots.global_empty" } else { "instance.screenshots_empty" };
+            return v_flex()
+                .size_full()
+                .children(heading)
+                .child(div().flex_1().child(empty_state(
+                    IconName::Camera,
+                    state.t("screenshots.empty_title"),
+                    Some(state.t(body_key)),
+                    None,
+                    p,
+                )))
+                .into_any_element();
         }
         let bar = match self.selected.is_empty() {
             true => self.toolbar(state, cx),
@@ -611,9 +774,10 @@ impl Render for ScreenshotsTab {
         };
         v_flex()
             .size_full()
-            .pt(u(8.0))
+            .when(!is_global, |el| el.pt(u(8.0)))
+            .children(heading)
             .gap(u(8.0))
-            .child(div().flex_none().h(u(36.0)).px(u(28.0)).child(bar))
+            .child(div().flex_none().h(u(36.0)).px(u(PAGE_PADDING)).child(bar))
             .child(div().flex_1().min_h_0().child(self.list(state, window, cx)))
             .into_any_element()
     }

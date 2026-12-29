@@ -75,6 +75,7 @@ fn pages(state: &LauncherState, all: bool) -> Vec<Entry> {
         page(Page::Library, "nav.library", IconName::LayoutGrid),
         page(discover, "nav.discover", IconName::Compass),
         page(Page::Skins, "nav.skins", IconName::Shirt),
+        page(Page::Screenshots, "nav.screenshots", IconName::Camera),
         page(Page::Playtime, "nav.playtime", IconName::ChartColumn),
         Entry {
             target: Target::Downloads,

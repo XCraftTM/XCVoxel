@@ -3,8 +3,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
+use url::Url;
 use xcvoxel_auth::PlayerProfile;
 use xcvoxel_auth::profile::{fetch_profile, set_cape, upload_skin};
 use xcvoxel_core::write_file_atomic;
@@ -18,6 +20,8 @@ use crate::render::draw_head;
 
 const LIBRARY_FILE: &str = "library.json";
 const MAX_SKIN: usize = 1024 * 1024;
+const MOJANG_PROFILE_API: &str = "https://api.mojang.com";
+const MOJANG_SESSION_API: &str = "https://sessionserver.mojang.com";
 /// Seconds a texture from Mojang's server stays on disk.
 const KEEP_TEXTURE: i64 = 90 * 24 * 60 * 60;
 /// Larger than any head on screen, and a multiple of the eight pixels it consists of.
@@ -105,6 +109,142 @@ impl Launcher {
     /// Put a skin from Mojang's server into the library.
     pub async fn keep_skin(&self, name: &str, url: &str) -> AppResult<SavedSkin> {
         self.add_skin(name, &self.download_texture(url).await?)
+    }
+
+    /// Import a skin from either an HTTPS skin PNG URL or a Minecraft username.
+    pub async fn import_skin_from_input(&self, input: &str) -> AppResult<SavedSkin> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Other("enter a Minecraft username or skin URL".into()));
+        }
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            self.import_skin_from_url("", trimmed).await
+        } else {
+            self.import_skin_from_username(trimmed).await
+        }
+    }
+
+    /// Download a PNG skin from a direct HTTPS URL and add it to the library.
+    pub async fn import_skin_from_url(&self, name: &str, url: &str) -> AppResult<SavedSkin> {
+        let parsed =
+            Url::parse(url.trim()).map_err(|_| AppError::Other("invalid skin URL".into()))?;
+        let is_local = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_local) {
+            return Err(AppError::Other("skin URL must use HTTPS".into()));
+        }
+        let bytes = self.net().get_bytes_limited(parsed.as_str(), &Vec::new(), MAX_SKIN).await?;
+        let fallback_name = parsed
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .and_then(|seg| seg.rsplit_once('.').map(|(stem, _)| stem).or(Some(seg)))
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("Skin");
+        let label = if name.trim().is_empty() { fallback_name } else { name.trim() };
+        self.add_skin(label, &bytes)
+    }
+
+    /// Look up a Minecraft player by username via Mojang's public API and save their current skin.
+    pub async fn import_skin_from_username(&self, username: &str) -> AppResult<SavedSkin> {
+        self.import_skin_from_username_with_bases(username, MOJANG_PROFILE_API, MOJANG_SESSION_API)
+            .await
+    }
+
+    async fn import_skin_from_username_with_bases(
+        &self,
+        username: &str,
+        profile_api: &str,
+        session_api: &str,
+    ) -> AppResult<SavedSkin> {
+        let clean = username.trim();
+        let valid = !clean.is_empty()
+            && clean.len() <= 16
+            && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(AppError::Other("invalid Minecraft username".into()));
+        }
+        #[derive(Deserialize)]
+        struct NameLookup {
+            id: String,
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct SessionProfile {
+            #[serde(default)]
+            properties: Vec<SessionProperty>,
+        }
+        #[derive(Deserialize)]
+        struct SessionProperty {
+            name: String,
+            value: String,
+        }
+        #[derive(Deserialize)]
+        struct TexturesPayload {
+            textures: TexturesMap,
+        }
+        #[derive(Deserialize)]
+        struct TexturesMap {
+            #[serde(rename = "SKIN")]
+            skin: Option<TextureEntry>,
+        }
+        #[derive(Deserialize)]
+        struct TextureEntry {
+            url: String,
+            #[serde(default)]
+            metadata: Option<TextureMetadata>,
+        }
+        #[derive(Deserialize)]
+        struct TextureMetadata {
+            #[serde(default)]
+            model: Option<String>,
+        }
+
+        let lookup_url =
+            format!("{}/users/profiles/minecraft/{clean}", profile_api.trim_end_matches('/'));
+        let lookup: NameLookup =
+            self.net().get_json(&lookup_url).await.map_err(|err| match err {
+                xcvoxel_net::NetError::HttpStatus { status: 404 | 204, .. } => {
+                    AppError::Other(format!("Minecraft player '{clean}' was not found"))
+                }
+                other => AppError::Net(other),
+            })?;
+
+        let session_url = format!(
+            "{}/session/minecraft/profile/{}",
+            session_api.trim_end_matches('/'),
+            lookup.id
+        );
+        let profile: SessionProfile = self.net().get_json(&session_url).await?;
+        let raw_b64 = profile
+            .properties
+            .into_iter()
+            .find(|p| p.name == "textures")
+            .map(|p| p.value)
+            .ok_or_else(|| AppError::Other(format!("{} has no custom skin", lookup.name)))?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64.trim())
+            .map_err(|_| AppError::NotASkin)?;
+        let payload: TexturesPayload =
+            serde_json::from_slice(&decoded).map_err(|_| AppError::NotASkin)?;
+        let skin_entry = payload
+            .textures
+            .skin
+            .ok_or_else(|| AppError::Other(format!("{} has no custom skin", lookup.name)))?;
+        let explicit_slim = skin_entry
+            .metadata
+            .and_then(|m| m.model)
+            .is_some_and(|model| model.eq_ignore_ascii_case("slim"));
+
+        let texture_url = if skin_entry.url.starts_with("http://textures.minecraft.net/") {
+            skin_entry.url.replacen("http://", "https://", 1)
+        } else {
+            skin_entry.url
+        };
+        let mut saved = self.import_skin_from_url(&lookup.name, &texture_url).await?;
+        if explicit_slim && !saved.slim {
+            saved.slim = true;
+            self.update_skin(&saved)?;
+        }
+        Ok(saved)
     }
 
     /// Pixels of a skin or cape, which is either a file in the library or on Mojang's server.
@@ -218,5 +358,65 @@ mod tests {
         assert_eq!(encode(&skin).get_pixel(8, 8).0[3], 255);
         skin.put_pixel(63, 0, Rgba([0, 0, 0, 0]));
         assert_eq!(encode(&skin).get_pixel(40, 8).0[3], 255);
+    }
+
+    #[tokio::test]
+    async fn imports_skin_by_url_and_mojang_username() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::instances::tests::launcher;
+
+        let (_tmp, launcher) = launcher();
+        let server = MockServer::start().await;
+
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        let img = RgbaImage::from_pixel(64, 64, Rgba([10, 200, 220, 255]));
+        img.write_to(&mut png_bytes, image::ImageFormat::Png).expect("encode");
+        let png = png_bytes.into_inner();
+
+        Mock::given(method("GET"))
+            .and(path("/skins/alex.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(png.clone()))
+            .mount(&server)
+            .await;
+
+        let direct_url = format!("{}/skins/alex.png", server.uri());
+        let from_url = launcher.import_skin_from_input(&direct_url).await.expect("url import");
+        assert_eq!(from_url.name, "alex");
+
+        let textures_json = json!({
+            "textures": {
+                "SKIN": {
+                    "url": direct_url,
+                    "metadata": { "model": "slim" }
+                }
+            }
+        });
+        let textures_b64 =
+            base64::engine::general_purpose::STANDARD.encode(textures_json.to_string());
+        Mock::given(method("GET"))
+            .and(path("/users/profiles/minecraft/Notch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({ "id": "069a79f444e94726a5befca90e38aaf5", "name": "Notch" }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/session/minecraft/profile/069a79f444e94726a5befca90e38aaf5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "properties": [{ "name": "textures", "value": textures_b64 }]
+            })))
+            .mount(&server)
+            .await;
+
+        let from_user = launcher
+            .import_skin_from_username_with_bases("Notch", &server.uri(), &server.uri())
+            .await
+            .expect("username import");
+        assert_eq!(from_user.name, "Notch");
+        assert!(from_user.slim);
+        assert!(launcher.import_skin_from_url("", "http://example.com/skin.png").await.is_err());
     }
 }

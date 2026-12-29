@@ -126,36 +126,64 @@ pub(crate) fn draw(
     picture
 }
 
+/// Rotate a set of box faces around the X axis at `pivot` (used for arm/leg walking swing).
+fn rotate_x_around(faces: &mut [Face], pivot: Vec3, angle: f32) {
+    if angle.abs() < 1e-4 {
+        return;
+    }
+    let (s, c) = angle.sin_cos();
+    let rot_vec = |[x, y, z]: Vec3| [x, y * c - z * s, y * s + z * c];
+    for face in faces {
+        let rel =
+            [face.shape[0][0] - pivot[0], face.shape[0][1] - pivot[1], face.shape[0][2] - pivot[2]];
+        let moved = rot_vec(rel);
+        face.shape[0] = [moved[0] + pivot[0], moved[1] + pivot[1], moved[2] + pivot[2]];
+        face.shape[1] = rot_vec(face.shape[1]);
+        face.shape[2] = rot_vec(face.shape[2]);
+    }
+}
+
 /// The whole player. The origin is between the feet, `z` points to the front.
-fn player(slim: bool, legacy: bool) -> Vec<Face> {
+fn player(slim: bool, legacy: bool, walk_phase: f32) -> Vec<Face> {
     let arm = if slim { 3.0 } else { 4.0 };
     let (body, limb, head, arm_size) = ([8., 12., 4.], [4., 12., 4.], [8., 8., 8.], [arm, 12., 4.]);
-    let mut parts = vec![
-        unfold([-4., 24., -4.], head, [0., 0.], 0.),
-        unfold([-4., 24., -4.], head, [32., 0.], 0.5),
-        unfold([-4., 12., -2.], body, [16., 16.], 0.),
-        unfold([-4. - arm, 12., -2.], arm_size, [40., 16.], 0.),
-        unfold([-4., 0., -2.], limb, [0., 16.], 0.),
-    ];
+    let swing = walk_phase.sin() * 0.55;
+    let shoulder: Vec3 = [0.0, 22.0, 0.0];
+    let hip: Vec3 = [0.0, 12.0, 0.0];
+
+    let mut head_faces = unfold([-4., 24., -4.], head, [0., 0.], 0.);
+    head_faces.extend(unfold([-4., 24., -4.], head, [32., 0.], 0.5));
+    let mut body_faces = unfold([-4., 12., -2.], body, [16., 16.], 0.);
+    let mut right_arm = unfold([-4. - arm, 12., -2.], arm_size, [40., 16.], 0.);
+    let mut right_leg = unfold([-4., 0., -2.], limb, [0., 16.], 0.);
+    let mut left_arm;
+    let mut left_leg;
+
     if legacy {
         // Old skins have one arm and one leg. The other side shows them mirrored.
-        for part in [3, 4] {
-            let mut mirrored = parts[part].clone();
-            mirrored.iter_mut().flat_map(|face| &mut face.shape).for_each(|[x, ..]| *x = -*x);
-            parts.push(mirrored);
-        }
+        left_arm = right_arm.clone();
+        left_arm.iter_mut().flat_map(|face| &mut face.shape).for_each(|[x, ..]| *x = -*x);
+        left_leg = right_leg.clone();
+        left_leg.iter_mut().flat_map(|face| &mut face.shape).for_each(|[x, ..]| *x = -*x);
     } else {
-        parts.extend([
-            unfold([4., 12., -2.], arm_size, [32., 48.], 0.),
-            unfold([0., 0., -2.], limb, [16., 48.], 0.),
-            unfold([-4., 12., -2.], body, [16., 32.], 0.25),
-            unfold([-4. - arm, 12., -2.], arm_size, [40., 32.], 0.25),
-            unfold([4., 12., -2.], arm_size, [48., 48.], 0.25),
-            unfold([-4., 0., -2.], limb, [0., 32.], 0.25),
-            unfold([0., 0., -2.], limb, [0., 48.], 0.25),
-        ]);
+        body_faces.extend(unfold([-4., 12., -2.], body, [16., 32.], 0.25));
+        right_arm.extend(unfold([-4. - arm, 12., -2.], arm_size, [40., 32.], 0.25));
+        right_leg.extend(unfold([-4., 0., -2.], limb, [0., 32.], 0.25));
+        left_arm = unfold([4., 12., -2.], arm_size, [32., 48.], 0.);
+        left_arm.extend(unfold([4., 12., -2.], arm_size, [48., 48.], 0.25));
+        left_leg = unfold([0., 0., -2.], limb, [16., 48.], 0.);
+        left_leg.extend(unfold([0., 0., -2.], limb, [0., 48.], 0.25));
     }
-    parts.into_iter().flatten().collect()
+
+    rotate_x_around(&mut right_arm, shoulder, swing);
+    rotate_x_around(&mut left_arm, shoulder, -swing);
+    rotate_x_around(&mut right_leg, hip, -swing);
+    rotate_x_around(&mut left_leg, hip, swing);
+
+    [head_faces, body_faces, right_arm, left_arm, right_leg, left_leg]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Draw a player. `yaw` turns the player in radians: 0 looks at the viewer.
@@ -164,16 +192,29 @@ pub fn render_player(
     cape: Option<&RgbaImage>,
     slim: bool,
     yaw: f32,
+    size: (u32, u32),
+) -> RgbaImage {
+    render_player_posed(skin, cape, slim, yaw, 0.0, size)
+}
+
+/// Draw a player with an optional walk-cycle phase (`0.0` = standing still).
+pub fn render_player_posed(
+    skin: &RgbaImage,
+    cape: Option<&RgbaImage>,
+    slim: bool,
+    yaw: f32,
+    walk_phase: f32,
     (width, height): (u32, u32),
 ) -> RgbaImage {
     let legacy = skin.height() < 64;
-    let mut faces = player(slim && !legacy, legacy);
+    let mut faces = player(slim && !legacy, legacy, walk_phase);
     let mut images = vec![skin];
     if let Some(cape) = cape {
-        // The cape hangs from the shoulders, a bit away from the legs.
+        // The cape hangs from the shoulders, gently fluttering while walking.
         images.push(cape);
+        let sway = walk_phase.sin().abs() * 2.2;
         faces.push(Face {
-            shape: [[5., 24., -2.6], [-10., 0., 0.], [0., -15.6, -3.2]],
+            shape: [[5., 24., -2.6], [-10., 0., 0.], [0., -15.6, -3.2 - sway]],
             texture: [[1., 1.], [10., 0.], [0., 16.]].map(|point| point.map(|length| length / 64.)),
             image: 1,
             light: [1.0; 3],

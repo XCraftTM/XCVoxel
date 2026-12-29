@@ -153,6 +153,7 @@ fn crumbs(state: &LauncherState) -> Vec<(SharedString, Page)> {
     match page {
         Page::Library => vec![named("nav.library")],
         Page::Skins => vec![named("nav.skins")],
+        Page::Screenshots => vec![named("nav.screenshots")],
         Page::Playtime => {
             vec![(state.t("nav.library"), Page::Library), named("nav.playtime")]
         }
@@ -361,6 +362,14 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
         .child(rail_item(shell, "library", IconName::LayoutGrid, on_library, Page::Library, cx))
         .child(rail_item(shell, "discover", IconName::Compass, on_discover, discover, cx))
         .child(rail_item(shell, "skins", IconName::Shirt, *page == Page::Skins, Page::Skins, cx))
+        .child(rail_item(
+            shell,
+            "screenshots",
+            IconName::Camera,
+            *page == Page::Screenshots,
+            Page::Screenshots,
+            cx,
+        ))
         .when(!pinned.is_empty(), |rail| {
             rail.child(div().flex_none().w(u(28.0)).h(px(1.0)).my(u(4.0)).bg(p.border_default))
                 .child(
@@ -399,6 +408,7 @@ fn rail_item(
         Page::Library | Page::Instance(..) => "nav.library",
         Page::Discover(_) | Page::Project(..) => "nav.discover",
         Page::Skins => "nav.skins",
+        Page::Screenshots => "nav.screenshots",
         Page::Playtime => "nav.playtime",
         Page::Settings(_) => "nav.settings",
     });

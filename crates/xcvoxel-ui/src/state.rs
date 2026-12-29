@@ -40,6 +40,7 @@ pub enum Page {
     /// Project of a store, as `(store id, project id)`.
     Project(Browse, (String, String)),
     Skins,
+    Screenshots,
     Playtime,
     Settings(SettingsSection),
 }
@@ -359,6 +360,7 @@ pub struct LauncherState {
     pub auth_error: Option<String>,
     pub proxy_has_password: bool,
     pub proxy_testing: bool,
+    pub upload_has_secret: bool,
     /// Where the setup is, while it [is needed](Self::needs_setup).
     pub setup: SetupStep,
 
@@ -459,6 +461,7 @@ impl LauncherState {
             auth_error: None,
             proxy_has_password: launcher.has_proxy_password(),
             proxy_testing: false,
+            upload_has_secret: launcher.has_screenshot_upload_secret(),
             setup,
             update: None,
             update_check: UpdateCheck::NotYet,

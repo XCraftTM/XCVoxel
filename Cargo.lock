@@ -9740,12 +9740,14 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 name = "xcvoxel-app"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "directories",
  "futures-util",
  "image",
  "jsonc-parser",
  "junction",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sys-locale",
@@ -9759,6 +9761,7 @@ dependencies = [
  "uuid",
  "windows-registry 0.101.0",
  "winsafe",
+ "wiremock",
  "xcvoxel-auth",
  "xcvoxel-core",
  "xcvoxel-db",

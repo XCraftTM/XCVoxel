@@ -132,6 +132,49 @@ pub struct ScreenshotsConfig {
     pub reversed: bool,
 }
 
+/// Optional screenshot upload service configured by the user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotUploadKind {
+    #[default]
+    None,
+    /// User-supplied ShareX / generic HTTP multipart POST endpoint.
+    CustomHttp,
+    /// ImgBB API using the user's own API key (stored in the OS keyring).
+    ImgBb,
+    /// Imgur API using the user's own Client-ID or token (stored in the OS keyring).
+    Imgur,
+}
+
+/// Settings for direct screenshot uploads.
+///
+/// API keys and authorization tokens are NEVER written here — they live in the OS keyring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenshotUploadConfig {
+    pub kind: ScreenshotUploadKind,
+    /// Target URL when `kind == CustomHttp` (HTTPS required, except localhost).
+    pub endpoint_url: String,
+    /// Multipart form field name for the uploaded image (default `"file"`).
+    pub field_name: String,
+    /// Optional dot-separated JSON path to extract the uploaded URL (for example `"url"` or `"data.url"`).
+    pub response_json_path: String,
+    /// Optional HTTP header name for the keyring secret (default `"Authorization"`).
+    pub auth_header_name: String,
+}
+
+impl Default for ScreenshotUploadConfig {
+    fn default() -> Self {
+        Self {
+            kind: ScreenshotUploadKind::None,
+            endpoint_url: String::new(),
+            field_name: "file".to_string(),
+            response_json_path: String::new(),
+            auth_header_name: "Authorization".to_string(),
+        }
+    }
+}
+
 /// Cards next to a project, by name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -293,6 +336,7 @@ pub struct LauncherConfig {
     pub discover: DiscoverConfig,
     pub project_cards: CardsConfig,
     pub screenshots: ScreenshotsConfig,
+    pub screenshot_upload: ScreenshotUploadConfig,
     /// Break long lines of logs instead of scrolling sideways.
     pub wrap_logs: bool,
     pub default_graphics_backend: GraphicsBackend,
@@ -335,6 +379,7 @@ impl Default for LauncherConfig {
             discover: DiscoverConfig::default(),
             project_cards: CardsConfig::default(),
             screenshots: ScreenshotsConfig::default(),
+            screenshot_upload: ScreenshotUploadConfig::default(),
             wrap_logs: false,
             default_graphics_backend: GraphicsBackend::Auto,
             game: GameOptions::default(),
