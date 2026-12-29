@@ -10,6 +10,7 @@ use tokio::task::spawn_blocking;
 use xcvoxel_core::ZipReader;
 use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash, NetClient, verify_file};
 
+use crate::process;
 use crate::release::{PackageKind, Release};
 use crate::{UpdateError, UpdateResult};
 
@@ -233,6 +234,8 @@ fn replace_files(folder: &Path, package: &Path) -> UpdateResult<()> {
     if !names.contains(&program_name()) {
         return Err(program_missing());
     }
+    process::stop_in_folder(folder);
+    remove_old_programs(folder);
     let mut swaps = Swaps::default();
     for name in &names {
         let target = folder.join(name);
@@ -326,6 +329,7 @@ fn replace_program(target: &Path, package: &Path) -> io::Result<()> {
     io::copy(&mut fs::File::open(package)?, &mut fresh)?;
     fresh.as_file().sync_all()?;
     make_executable(fresh.path())?;
+    process::stop_app_image(target);
     fresh.persist(target).map(drop).map_err(|err| err.error)
 }
 
@@ -343,6 +347,7 @@ fn replace_bundle(bundle: &Path, package: &Path) -> UpdateResult<()> {
     if !new.join("Contents/MacOS").join(program_name()).is_file() {
         return Err(program_missing());
     }
+    process::stop_in_folder(&bundle.join("Contents/MacOS"));
     fs::rename(bundle, &old).map_err(failed)?;
     fs::rename(&new, bundle).map_err(|source| {
         let _ = fs::rename(&old, bundle);
@@ -476,5 +481,79 @@ mod tests {
             let inside = app.join("Contents/MacOS/xcvoxel");
             assert_eq!(Installation::of(&inside, None), Installation::MacApp(app));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_update_terminates_running_cli_in_target_folder() {
+        use std::process::{Child, Command, Stdio};
+
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let tmp = TempDir::new().expect("temp dir");
+        let folder = tmp.path().join("XCVoxel");
+        fs::create_dir_all(&folder).expect("dirs");
+
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+        let cli_path = folder.join("xcvoxel-cli.exe");
+        fs::copy(&cmd_exe, &cli_path).expect("copy dummy cli executable");
+        fs::write(folder.join(program_name()), "old").expect("write launcher");
+
+        // A game runtime inside the portable data folder and a CLI in another folder must survive.
+        let java_dir = folder.join("data").join("java");
+        let other_dir = tmp.path().join("Other");
+        fs::create_dir_all(&java_dir).expect("java dir");
+        fs::create_dir_all(&other_dir).expect("other dir");
+        let fake_java = java_dir.join("javaw.exe");
+        let other_cli = other_dir.join("xcvoxel-cli.exe");
+        fs::copy(&cmd_exe, &fake_java).expect("copy dummy java");
+        fs::copy(&cmd_exe, &other_cli).expect("copy other cli");
+
+        let spawn_idle = |exe: &Path| {
+            KillOnDrop(
+                Command::new(exe)
+                    .args(["/C", "set /p _="])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn dummy executable"),
+            )
+        };
+
+        // Keep stdin open so each dummy executable stays alive and locks its binary.
+        let mut target_cli = spawn_idle(&cli_path);
+        let mut game_proc = spawn_idle(&fake_java);
+        let mut other_proc = spawn_idle(&other_cli);
+
+        assert!(fs::remove_file(&cli_path).is_err(), "running cli binary should be locked");
+
+        let package = tmp.path().join("update.zip");
+        let program = program_name();
+        zip(&package, &[(&program, "new-launcher"), ("xcvoxel-cli.exe", "new-cli")]);
+
+        Installation::Portable(folder.clone()).replace_with(&package).expect("update succeeds");
+
+        assert!(
+            target_cli.0.try_wait().expect("poll target cli").is_some(),
+            "running cli process in target folder should have been terminated"
+        );
+        assert!(
+            game_proc.0.try_wait().expect("poll game").is_none(),
+            "processes in subfolders (such as Java/Minecraft) must stay running"
+        );
+        assert!(
+            other_proc.0.try_wait().expect("poll other cli").is_none(),
+            "processes in other folders must stay running"
+        );
+        assert_eq!(fs::read_to_string(&cli_path).expect("read new cli"), "new-cli");
+        assert_eq!(names(&folder), ["data/java/javaw.exe", "xcvoxel-cli.exe", &program]);
     }
 }

@@ -4,6 +4,7 @@
 //! nobody can mix versions, addresses and checksums, not even with access to the server.
 
 mod installation;
+mod process;
 mod release;
 
 use std::path::PathBuf;

@@ -19,6 +19,9 @@ url.workspace = true
 xcvoxel-core.workspace = true
 xcvoxel-net.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+winsafe = { workspace = true, features = ["kernel"] }
+
 [dev-dependencies]
 base64.workspace = true
 ed25519-dalek.workspace = true

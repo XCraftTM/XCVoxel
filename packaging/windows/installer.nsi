@@ -122,6 +122,20 @@ Function CreateDesktopEntry
   ApplicationID::Set "${DESKTOP_ENTRY}" "{{identifier}}"
 FunctionEnd
 
+; Terminate every running instance of an executable image name.
+!macro KILL_PROCESS IMAGE_NAME
+  ${For} $2 1 10
+    nsis_tauri_utils::FindProcess "${IMAGE_NAME}"
+    Pop $0
+    ${If} $0 <> 0
+      ${ExitFor}
+    ${EndIf}
+    nsis_tauri_utils::KillProcess "${IMAGE_NAME}"
+    Pop $0
+    Sleep 250
+  ${Next}
+!macroend
+
 ; The programs cannot be replaced or removed while they run.
 !macro CLOSE_LAUNCHER
   nsis_tauri_utils::FindProcess "${PROGRAM}"
@@ -131,9 +145,7 @@ FunctionEnd
       MessageBox MB_OKCANCEL|MB_ICONINFORMATION "$(isRunning)" /SD IDOK IDOK +2
       Abort
     ${EndIf}
-    nsis_tauri_utils::KillProcess "${PROGRAM}"
-    Pop $0
-    Sleep 500
+    !insertmacro KILL_PROCESS "${PROGRAM}"
     nsis_tauri_utils::FindProcess "${PROGRAM}"
     Pop $0
     ${If} $0 = 0
@@ -141,6 +153,21 @@ FunctionEnd
       Abort "$(cannotClose)"
     ${EndIf}
   ${EndIf}
+!macroend
+
+; Stop running command-line / MCP server processes and remove leftover .oldN binaries.
+!macro CLOSE_COMMAND_LINE
+  !insertmacro KILL_PROCESS "${COMMAND_LINE}"
+  ${For} $1 0 9
+    ${If} ${FileExists} "$INSTDIR\${PROGRAM}.old$1"
+      !insertmacro KILL_PROCESS "${PROGRAM}.old$1"
+      Delete "$INSTDIR\${PROGRAM}.old$1"
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\${COMMAND_LINE}.old$1"
+      !insertmacro KILL_PROCESS "${COMMAND_LINE}.old$1"
+      Delete "$INSTDIR\${COMMAND_LINE}.old$1"
+    ${EndIf}
+  ${Next}
 !macroend
 
 ; Another program that opens such files already keeps them. XCVoxel then only shows up under
@@ -250,12 +277,23 @@ Section Install
     ${Next}
   ${EndIf}
   !insertmacro CLOSE_LAUNCHER
+  !insertmacro CLOSE_COMMAND_LINE
 
-  ; The command line may be in use, for example as an MCP server. It can be renamed then, and the
-  ; launcher removes the old file on its next start.
-  Delete "$INSTDIR\${COMMAND_LINE}.old0"
-  Rename "$INSTDIR\${COMMAND_LINE}" "$INSTDIR\${COMMAND_LINE}.old0"
-  Delete "$INSTDIR\${COMMAND_LINE}.old0"
+  ; If the command line was respawned immediately (e.g. by an MCP host), move it aside so the
+  ; new binary can still be written and the launcher removes the old file on its next start.
+  ClearErrors
+  Delete "$INSTDIR\${COMMAND_LINE}"
+  ${If} ${FileExists} "$INSTDIR\${COMMAND_LINE}"
+    ${For} $1 0 9
+      Delete "$INSTDIR\${COMMAND_LINE}.old$1"
+      ClearErrors
+      Rename "$INSTDIR\${COMMAND_LINE}" "$INSTDIR\${COMMAND_LINE}.old$1"
+      ${IfNot} ${Errors}
+        Delete "$INSTDIR\${COMMAND_LINE}.old$1"
+        ${ExitFor}
+      ${EndIf}
+    ${Next}
+  ${EndIf}
 
   ; All files are in one folder.
   SetOutPath $INSTDIR
@@ -334,16 +372,17 @@ Section Uninstall
   nsExec::Exec '"$INSTDIR\${COMMAND_LINE}" disconnect'
   Pop $0
 
-  Delete "$INSTDIR\${PROGRAM}"
+  !insertmacro CLOSE_COMMAND_LINE
+
+  Delete /REBOOTOK "$INSTDIR\${PROGRAM}"
   {{#each binaries}}
-  Delete "$INSTDIR\\{{this}}"
+  Delete /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
-  Delete "$INSTDIR\${COMMAND_LINE}.old0"
   {{#each resources}}
-  Delete "$INSTDIR\\{{this}}"
+  Delete /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
   Delete "$INSTDIR\uninstall.exe"
-  RMDir "$INSTDIR"
+  RMDir /REBOOTOK "$INSTDIR"
   Delete "${START_MENU_ENTRY}"
   Delete "${DESKTOP_ENTRY}"
   ; Shortcuts to instances, which the launcher puts here.
