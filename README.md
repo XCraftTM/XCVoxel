@@ -8,20 +8,19 @@ An open-source launcher for Minecraft: Java Edition, written in Rust. Easy to us
 
 ## What it does
 
-- **Instances** with their own mods, worlds and settings, sorted into categories by drag and drop. All common mod loaders: Fabric, Quilt, NeoForge, Forge, LiteLoader, Cleanroom, Legacy Fabric, Babric and Ornithe.
-- **Old and new versions** of Minecraft, up to 26.x. The right Java is installed automatically, and the graphics API (Vulkan or OpenGL) can be chosen for each instance.
-- **Every option you need,** for all games or a single instance: Java, memory, arguments, window, commands, environment. The parts of an instance can be changed freely, down to OptiFine or a JAR inside Minecraft's own.
-- **Mods, modpacks, resource packs, shaders and data packs** from Modrinth, CurseForge, FTB, ATLauncher, Technic and GitHub, searched at the same time. Pick several at once, see what comes along, and install them with one click. Conflicts are reported, and updates work the same way.
-- **Your own stores:** paste an address, and mods of your server or community show up next to those of the big stores. A single file on a web server is enough ([xcstore-v1](docs/specs/xcstore-v1.md)). Stores with another API are added with [plugins](docs/specs/plugin-api.md) that run in a sandbox.
-- **Moving over:** imports instances from Prism Launcher, MultiMC, the Modrinth App, the CurseForge App and Mojang's launcher, and modpacks as `.mrpack`, CurseForge ZIP, Prism ZIP, packwiz and `.xcvpack`. All of these but CurseForge ZIP can be exported, too.
-- **Worlds, servers, screenshots:** back up and copy worlds, see who is online, and join either of them directly, even from a shortcut on the desktop. Screenshots are sorted into groups by day, month or year.
-- **When something breaks:** every log and crash report gets a diagnosis with the cause, the fix, and the mods behind it. If nothing points to a mod, XCVoxel finds it by switching off a part of them at a time. An update that went wrong is taken back with one click. Logs are cleaned of names and tokens before they are shared.
-- **Skins and capes** with a 3D preview.
-- **AI assistants** such as Claude, Codex and Copilot can look after your instances, and a command line does it for scripts.
-- **Works offline:** what was loaded before starts without the internet.
-- No ads, no telemetry.
+- **Instances** with their own mods, worlds and settings, sorted into categories by drag and drop. All common mod loaders: Fabric, Quilt, NeoForge, Forge, LiteLoader, Cleanroom, Legacy Fabric, Babric and Ornithe — with per-instance accounts, selective duplication, storage breakdown, repair and modpack unlinking.
+- **Old and new versions** of Minecraft, up to 26.x. Automatic Java installation, per-instance graphics API (Vulkan or OpenGL), editable Prism-format components (including OptiFine and Java agents), and extra compatible Minecraft versions for mods and updates.
+- **Mods, modpacks, resource packs, shaders, data packs and worlds** from Modrinth, CurseForge, FTB, ATLauncher, Technic and GitHub, searched together or individually. Rich filters ("Depends on", "Hide installed" with page backfilling, unlockable version/loader overrides, optional infinite scroll), multi-select installs with dependency review, conflict checks, update channels and one-click rollback.
+- **Your own stores & plugins:** paste an address for [`xcstore-v1`](docs/specs/xcstore-v1.md) or Modrinth-compatible servers, or add custom stores, themes, locales and hooks via sandboxed [plugins](docs/specs/plugin-api.md).
+- **Sync everywhere:** local sync profiles share options, keybinds, servers and client mod configs across instances, and an optional cross-device sync vault (Sync Folder or WebDAV, with optional Argon2id + XChaCha20-Poly1305 end-to-end encryption and rollback backups) keeps setups in sync across machines.
+- **Moving over:** imports instances from Prism Launcher, MultiMC, the Modrinth App, the CurseForge App and Mojang's launcher, and imports/exports `.mrpack`, CurseForge ZIP, Prism ZIP, packwiz and `.xcvpack` (plus drag-and-drop for mods, packs, worlds, modpacks and plugins).
+- **Worlds, servers & screenshots:** copy worlds between instances, reset dimensions, manage and restore backups in one click, check live server status, and browse a global screenshot gallery with optional direct image upload.
+- **Crash diagnosis & culprit search:** automatic root-cause analysis of logs and crash reports, regex log search, sanitized sharing to mclo.gs, and a binary-search culprit finder to isolate crashing mods.
+- **Skins, capes & system tray:** animated 3D skin preview with file, player-name and URL import, custom accent & background theme colors, HTTP/SOCKS5 proxy support, and a configurable system tray icon for quick-launching pinned instances.
+- **AI assistants & CLI:** built-in `xcvoxel-cli` and Model Context Protocol (MCP) server for Claude, Claude Code, Codex, Copilot, Cursor, Antigravity and Windsurf.
+- **Offline-ready, portable, private:** works offline with cached files, no ads, no telemetry.
 
-The interface is available in English and German, with three themes and three sizes.
+The interface is available in English and German, with bundled themes, custom theme colors and three UI sizes.
 
 ![Search for mods with filters](docs/images/discover.png)
 
@@ -29,7 +28,7 @@ The interface is available in English and German, with three themes and three si
 
 ## Your account
 
-To play, sign in with a Microsoft account that owns Minecraft: Java Edition. XCVoxel asks Mojang's services for that before a game can start. There are no offline or guest accounts.
+To play, sign in with a Microsoft account that owns Minecraft: Java Edition (via direct browser login, device code or QR code). XCVoxel verifies ownership with Mojang's services before a game can start. There are no offline or guest accounts.
 
 - You enter your password on Microsoft's own page. XCVoxel never sees it.
 - The sign-in goes straight to Microsoft, Xbox Live and Mojang, without a server in between. The developer gets no data about you.
@@ -39,17 +38,21 @@ To play, sign in with a Microsoft account that owns Minecraft: Java Edition. XCV
 
 ## Install
 
-Packages for Windows, Linux and macOS will be on the [releases page](https://github.com/XCraftTM/XCVoxel/releases) once the first version is out. Until then, build it yourself with [Rust](https://rustup.rs) 1.100 or newer:
+Download prebuilt packages for Windows, Linux and macOS (x64 & ARM64) from the [releases page](https://github.com/XCraftTM/XCVoxel/releases).
+
+> **First run on Windows / macOS:** Packages are not signed with a paid certificate yet, so Windows SmartScreen or macOS Gatekeeper may show a warning on the first launch.
+
+An empty file called `portable.txt` next to the program keeps all data in a folder beside it.
+
+### Build from source
+
+Requires [Rust](https://rustup.rs) 1.100 or newer (on Linux, also install the development packages listed in [`ci.yml`](.github/workflows/ci.yml)):
 
 ```bash
 git clone https://github.com/XCraftTM/XCVoxel
 cd XCVoxel
 cargo run --release -p xcvoxel-ui
 ```
-
-Linux also needs the development packages listed in [`ci.yml`](.github/workflows/ci.yml).
-
-An empty file called `portable.txt` next to the program keeps all data in a folder beside it.
 
 ### CurseForge
 
@@ -101,5 +104,5 @@ Forge and NeoForge are installed with their own installers. If you use Forge, pl
 
 XCVoxel is developed and published by [XCraftTM](https://github.com/XCraftTM), who is responsible for it. Mojang and Microsoft are not, so please do not ask them for help with it.
 
-- Problems and ideas: [issues](https://github.com/XCraftTM/XCVoxel/issues)
-- Everything else, also reports about security: [erikselesnev31@gmail.com](mailto:erikselesnev31@gmail.com)
+- Bugs and feature requests: [GitHub Issues](https://github.com/XCraftTM/XCVoxel/issues)
+- Security vulnerabilities: see [SECURITY.md](SECURITY.md)

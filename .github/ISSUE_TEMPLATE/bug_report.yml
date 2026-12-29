@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a crash, visual glitch, or unexpected behavior in XCVoxel.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please check existing issues first and never paste access tokens or passwords.
+
+  - type: input
+    id: version
+    attributes:
+      label: XCVoxel version
+      description: Shown under Settings → About (for example `0.1.0` or a nightly build ID).
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system & package
+      options:
+        - Windows (Installer)
+        - Windows (Portable ZIP)
+        - Linux (AppImage)
+        - Linux (Flatpak)
+        - Linux (.deb / .rpm)
+        - macOS (DMG)
+        - Built from source
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste an mclo.gs link, relevant log lines, or drag and drop screenshots here.

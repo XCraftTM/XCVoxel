@@ -19,7 +19,7 @@ use crate::state::{LauncherState, UpdateCheck};
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// Whoever publishes the launcher. Mojang wants that to be easy to find.
-const CONTACT: &str = "erikselesnev31@gmail.com";
+const CONTACT: &str = "https://github.com/XCraftTM";
 
 const CHANNELS: [(UpdateChannel, &str); 2] = [
     (UpdateChannel::Stable, "about.channel_stable"),
@@ -38,8 +38,7 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
     );
 
     let link = |id: &'static str, key: &str, address: String| {
-        let shown =
-            address.trim_start_matches("https://").trim_start_matches("mailto:").to_string();
+        let shown = address.trim_start_matches("https://").to_string();
         let open = button(id)
             .label(state.t("action.open"))
             .on_click(move |_, _, cx| cx.open_url(&address));
@@ -58,7 +57,7 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
             card(p)
                 .child(link("source", "about.source", REPOSITORY.to_string()))
                 .child(link("issues", "about.issues", format!("{REPOSITORY}/issues")))
-                .child(link("contact", "about.contact", format!("mailto:{CONTACT}")))
+                .child(link("contact", "about.contact", CONTACT.to_string()))
                 .child(setting_row(
                     state.t("about.licenses"),
                     Some(state.t("about.licenses_hint")),

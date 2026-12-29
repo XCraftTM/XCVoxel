@@ -4,59 +4,53 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 ## Unreleased
 
-The first version.
+The first public release of XCVoxel (`0.1.0`).
 
-### Play
-- Instances in categories, sorted by drag and drop, with icons and backgrounds from Minecraft or your own pictures, notes and playtime.
-- Shortcuts on the desktop, in the Start menu or anywhere else start a game directly, also right into a world or onto a server.
-- Fabric, Quilt, NeoForge, Forge, LiteLoader, Cleanroom, Legacy Fabric, Babric and Ornithe, from the oldest Minecraft versions to 26.x.
-- The right Java version is installed automatically, or you choose one for each range of Minecraft versions. Memory, arguments, window, log, commands, environment and more can be set for all games, and for single instances.
-- The parts of an instance can be changed freely: Minecraft, LWJGL and the mod loader, OptiFine, LiteLoader next to Forge, JARs inside Minecraft's own, Java agents, and components in Prism's format.
-- Skins, sounds and servers work again in versions before 1.7.6, with LegacyFix.
-- What was loaded before also starts without the internet, and everything that needs it says so.
-- Vulkan or OpenGL for each instance with Minecraft 26.x.
-- Sync groups share options and server lists between instances.
-- Closing the launcher does not end the game, and its playtime still counts. Running games show how long they have been running.
-- A diagnosis for every log and crash report: what went wrong and how to fix it, which mods are behind it and why, what changed since the last game without a crash, and all warnings and errors in groups.
-- Logs that can be searched and filtered, with long lines broken if you like, and shared on mclo.gs without private details.
-- A search for the mod behind a problem, which switches a part of the mods off for each start of the game until it is found.
-- When you played in the last 7 days, 30 days or 12 months, for all instances and for single ones.
+> [!NOTE]
+> The Windows and macOS packages are not signed with a paid certificate yet. Windows SmartScreen and macOS Gatekeeper may show a warning on the first run; you can confirm and launch normally.
 
-### Content
-- Mods, modpacks, resource packs, shaders, data packs and worlds from Modrinth, CurseForge, FTB, ATLauncher, Technic and GitHub, in one search or one by one.
-- Filters for versions, loaders, categories, licenses and more, which can also leave things out.
-- Several projects or updates at once, with a look at everything that comes along before it is installed. A click anywhere on an entry marks it, and so do Space and Enter after the arrow keys led there.
-- Pages of projects with their facts: compatibility, links, creators, dependencies, activity on GitHub or Codeberg, and the security check of Modgrade.
-- After an update, the version from before is one click away. It is not offered as an update again.
-- Dependencies are installed along, conflicts and missing mods are reported, and versions can be pinned.
-- Files added by hand are recognized and updated like all others, and so are those that came from another launcher.
-- Resource packs and data packs show which Minecraft versions they are made for, and warn if that is not yours.
-- Files that CurseForge only hands out in the browser are picked up from the download folder.
-- Import from Prism Launcher, MultiMC, the Modrinth App, the CurseForge App, Mojang's launcher and from `.mrpack`, CurseForge, Prism, packwiz and `.xcvpack` files. Export to all of them but CurseForge.
-- Worlds with backups, copies and data packs, and servers with their status.
-- Screenshots in groups by day, month or year, with a search, filters and sorting. A wider window shows more of them.
+### Play & Instances
+- Instances in drag-and-drop categories with sorting, loader filters, icons and backgrounds from Minecraft or your own pictures, notes and playtime tracking.
+- Per-instance account override, selective duplication (pick groups or individual files/folders), storage breakdown bar per instance, repair and modpack unlinking.
+- Desktop and Start menu shortcuts that launch directly into an instance, a world or a server.
+- Fabric, Quilt, NeoForge, Forge, LiteLoader, Cleanroom, Legacy Fabric, Babric and Ornithe, from classic Minecraft versions up to 26.x, with a searchable loader version picker.
+- Extra compatible Minecraft versions per instance (for example accepting `26.4` mods and updates on a `26.4.1` instance).
+- Automatic Java installation (Mojang or Adoptium) or custom Java per Minecraft version range, plus full JVM, memory, window, log, command, environment and graphics API (Vulkan/OpenGL) options.
+- Editable instance components: Minecraft, LWJGL, mod loader, OptiFine, LiteLoader alongside Forge, JAR patches, Java agents and Prism-format JSON components.
+- LegacyFix repairs skins, sounds and servers on versions before 1.7.6.
+- Offline play for anything already downloaded, with clear indicators for online-only actions.
+- Closing the launcher keeps running games alive and keeps tracking playtime, with an optional system tray icon for quick-launching pinned instances and controlling running games.
+- Log and crash diagnosis: root-cause explanations, suspicious mods, changes since the last clean run and grouped warnings/errors, plus regex search, auto-scroll toggle, configurable line limit and sanitized sharing to mclo.gs.
+- Automatic binary-search culprit finder to isolate crashing mods.
+- Playtime history over 7 days, 30 days or 12 months globally and per instance.
 
-### Stores and plugins
-- Stores of your own with the open format [`xcstore-v1`](docs/specs/xcstore-v1.md), from a single file on a web server to a whole service, optionally signed. Servers with the API of Modrinth work, too.
-- [Plugins](docs/specs/plugin-api.md) in a sandbox for stores with another API, for reactions to games, and for themes and translations.
-- Links on the websites of Modrinth and CurseForge can open in XCVoxel.
+### Content & Stores
+- Search Modrinth, CurseForge, FTB, ATLauncher, Technic and GitHub together or individually for mods, modpacks, resource packs, shaders, data packs and worlds.
+- Rich filters including version, loader, release type, categories, licenses, exclusions, "Depends on" (Required / Optional / Any), "Hide installed items" with automatic page backfilling and accurate counts, plus a Lock/Unlock toggle to override version and loader filters inside an instance.
+- Optional infinite scroll in Discover (under *Settings → Appearance*) with exact scroll position restoration when returning from a project page.
+- Multi-select install and updates with dependency review, conflict detection, release-channel selection (Release / Beta / Alpha), version pinning and one-click rollback.
+- Automatic recognition and updating of manually added or imported files, MC-version compatibility warnings, mod list export (Markdown, HTML, CSV, plain text) and browser download pickup for CurseForge opt-out files.
+- Full drag-and-drop import for mods, packs, worlds (including unzipped folders), modpacks and plugins.
+- Import from Prism Launcher, MultiMC, Modrinth App, CurseForge App and Mojang's launcher, and import/export for `.mrpack`, CurseForge ZIP, Prism ZIP, packwiz and `.xcvpack`.
+- Worlds with copy-to-instance, dimension/world reset, managed backup list with 1-click restore and data packs, plus server list with live status.
+- Global and per-instance screenshot galleries grouped by day, month or year, with search, sorting and optional direct upload (custom HTTP, ImgBB, Imgur).
 
-### Accounts
-- A short setup for language, theme and sign-in at the first start.
-- Sign-in with Microsoft, also on the phone with a QR code, and several accounts. A game only starts with an account that owns Minecraft: Java Edition.
-- Skins with a 3D preview and a collection, and capes.
+### Sync, Stores & Plugins
+- Local cross-instance sync profiles sharing options, keybinds, servers and selected client mod configs across instances.
+- Cross-device sync vault via Sync Folder or WebDAV with optional Argon2id + XChaCha20-Poly1305 end-to-end encryption, custom file/folder selection, 3-way merge and rollback backups.
+- Custom stores via [`xcstore-v1`](docs/specs/xcstore-v1.md) or Modrinth-compatible servers, plus sandboxed QuickJS [plugins](docs/specs/plugin-api.md) for custom APIs, hooks, themes and locales.
+- Deep links from Modrinth and CurseForge open directly in XCVoxel.
+
+### Accounts & Skins
+- First-run setup for language, theme and Microsoft sign-in.
+- Direct browser OAuth login (PKCE via `localhost`), device-code and QR-code sign-in for phones, and fast switching across multiple accounts. Games only launch with an account that owns Minecraft: Java Edition.
+- Skin library with animated 3D preview, cape selection and import from files, player names or URLs.
 
 ### Launcher
-- Back and Forward like in a browser, also with the side buttons of the mouse.
-- A right click anywhere on an entry opens the same menu as its three dots, and the middle mouse button scrolls every list like in a browser. The mouse wheel scrolls smoothly.
-- Several instances can be selected at once to move, pin or delete them.
-- Pages, tabs, tiles and pictures move gently to their place. The settings reduce that to fading, or turn it off.
-- What a store said the last time is there at once and gets updated in the background, and pages of projects load while the mouse rests on them. Where nothing is known yet, an outline shows what is about to appear. Downloads show their progress as a ring in the side bar, and the list of them opens from there.
-- Three themes, three sizes, English and German. Everything can be reached with the keyboard, `Ctrl+K` finds anything, and the shortcuts can be changed.
-- AI assistants can look after your instances over the Model Context Protocol. The settings connect Claude, Claude Code, Codex, GitHub Copilot, Cursor, Antigravity and Windsurf with a switch, and the window shows at once what they change.
-- Command line `xcvoxel-cli` for terminals and scripts.
-- Updates itself after asking. Every release is signed.
-- Files that several instances use take up space only once, and downloads nobody needs any more are deleted. The cache of the stores can be cleared in the settings.
-- Deleted worlds, mods, screenshots and folders of instances go to the recycle bin. Where there is none, as on many USB sticks, XCVoxel asks before they are gone for good.
-- For Windows, macOS and Linux, on Intel, AMD and ARM: installer, portable ZIP, DMG, AppImage, Flatpak, `.deb` and `.rpm`.
+- Custom accent and background theme colors with saving as reusable user themes, plus three bundled themes, three UI sizes and English/German translations.
+- Browser-like Back/Forward navigation with mouse side buttons, right-click menus, middle-click scrolling, smooth mouse-wheel scrolling, configurable animations and skeleton loading states.
+- Background auto-updates with signed Stable and Nightly release channels.
+- HTTP and SOCKS5 proxy settings, deduplicated downloads, clearable store cache and recycle-bin deletion with safety prompts where no recycle bin exists.
+- Built-in CLI (`xcvoxel-cli`) and Model Context Protocol (MCP) server with one-click setup for Claude, Claude Code, Codex, GitHub Copilot, Cursor, Antigravity and Windsurf.
+- Packages for Windows, macOS and Linux (x64 & ARM64): installer, portable ZIP, DMG, AppImage, Flatpak, `.deb` and `.rpm`.
 - Portable mode, no ads, no telemetry.
