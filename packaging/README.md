@@ -67,8 +67,9 @@ Three workflows can be started by hand under *Actions*, for all systems or a lis
 
 ## Publish a version
 
-1. Raise `version` in `Cargo.toml`, run `cargo check`, and give the notes under `Unreleased` in
-   `CHANGELOG.md` a heading like `## [1.2.0] - 2027-01-31`.
+1. Raise `version` in `Cargo.toml`, run `cargo check`, update the quick-download links in
+   `README.md`, and give the notes under `Unreleased` in `CHANGELOG.md` a heading like
+   `## [1.2.0] - 2027-01-31`.
 2. Commit, then tag and push: `git tag v1.2.0 && git push origin main v1.2.0`
 3. The workflow [`release.yml`](../.github/workflows/release.yml) builds the packages and creates a
    draft release. Look through it and publish it. From then on, launchers offer the update.
