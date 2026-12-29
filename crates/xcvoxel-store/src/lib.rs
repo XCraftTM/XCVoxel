@@ -17,10 +17,10 @@ pub use install::{
 };
 pub use manual::{ManualDownload, find_downloaded, import_downloaded};
 pub use model::{
-    Category, Creator, DependencyKind, FileSource, FilterGroup, FilterKind, FormattedText,
-    GalleryImage, LinkKind, LocalFile, ManualReason, PackArchive, PackFile, PackPlan, PackSource,
-    ProjectDetails, ProjectSummary, ReleaseChannel, SearchPage, SearchQuery, Side, SortBy, Target,
-    Version, VersionDependency, VersionFile,
+    Category, Creator, DependencyFilter, DependencyFilterKind, DependencyKind, FileSource,
+    FilterGroup, FilterKind, FormattedText, GalleryImage, LinkKind, LocalFile, ManualReason,
+    PackArchive, PackFile, PackPlan, PackSource, ProjectDetails, ProjectSummary, ReleaseChannel,
+    SearchPage, SearchQuery, Side, SortBy, Target, Version, VersionDependency, VersionFile,
 };
 pub use provider::{StoreCapabilities, StoreInfo, StoreProvider};
 pub use registry::{SearchHit, StoreRegistry, StoreSearchResult, UnifiedSearch};

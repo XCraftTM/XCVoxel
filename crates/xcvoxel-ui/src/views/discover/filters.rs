@@ -8,9 +8,11 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, ScrollStrategy, SharedString, div};
+use gpui_kit::{AnyElement, Context, FontWeight, ScrollStrategy, SharedString, div, px};
 use xcvoxel_core::{ContentType, LoaderKind};
-use xcvoxel_store::{FilterKind, ProjectSummary, ReleaseChannel, SearchQuery, SortBy};
+use xcvoxel_store::{
+    DependencyFilterKind, FilterKind, ProjectSummary, ReleaseChannel, SearchQuery, SortBy,
+};
 
 use super::{DiscoverPage, TYPING_PAUSE, releases};
 use crate::assets::instance_icon;
@@ -45,6 +47,13 @@ const LOADERS: [LoaderKind; 9] = [
     LoaderKind::Cleanroom,
 ];
 
+/// One selected project in the "Depends on" / "Contains" filter, with its dependency kind.
+#[derive(Clone)]
+pub(super) struct SelectedNeed {
+    pub project: ProjectSummary,
+    pub kind: DependencyFilterKind,
+}
+
 /// What the user narrowed the search down to.
 #[derive(Default)]
 pub(super) struct Filters {
@@ -58,7 +67,7 @@ pub(super) struct Filters {
     pub options: Vec<String>,
     pub without: Vec<String>,
     pub release_types: Vec<ReleaseChannel>,
-    pub needs: Vec<ProjectSummary>,
+    pub needs: Vec<SelectedNeed>,
     pub sort: SortBy,
     pub reversed: bool,
 }
@@ -214,6 +223,8 @@ impl DiscoverPage {
         self.filters.all_stores = store.is_none();
         self.filters.store = store;
         self.filters.forget_options();
+        self.needs_task = None;
+        self.needs_found.clear();
         self.load_groups(cx);
         self.load(Duration::ZERO, cx);
     }
@@ -473,40 +484,118 @@ impl DiscoverPage {
             return None;
         }
         let p = state.palette;
-        let chosen = self.filters.needs.iter().enumerate().map(|(ix, project)| {
-            h_flex()
-                .h(u(28.0))
-                .pl(u(9.0))
-                .gap(u(2.0))
-                .max_w_full()
-                .rounded(p.radius_sm)
-                .bg(p.accent_aqua_soft)
-                .text_color(p.accent_aqua)
-                .text_size(u(13.0))
-                .child(div().min_w_0().truncate().child(project.title.clone()))
+        let show_kind = self.shown.content != ContentType::Modpack;
+        let kinds = [
+            (DependencyFilterKind::Required, "filter.dep_required"),
+            (DependencyFilterKind::Optional, "filter.dep_optional"),
+            (DependencyFilterKind::Any, "filter.dep_any"),
+        ];
+        let chosen = self.filters.needs.iter().enumerate().map(|(ix, need)| {
+            let project = &need.project;
+            let current = need.kind;
+            let header = h_flex()
+                .w_full()
+                .items_center()
+                .gap(u(8.0))
+                .child(remote_icon(project.icon_url.as_deref(), &project.title, 22.0, p))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(u(13.0))
+                        .text_color(p.text_primary)
+                        .child(project.title.clone()),
+                )
                 .child(
                     icon_button(("needs-not", ix), state.t("action.remove"), IconName::X, p)
-                        .size(u(26.0))
+                        .size(u(24.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.filters.needs.remove(ix);
                             this.load(Duration::ZERO, cx);
                         })),
-                )
+                );
+            let mode_bar = show_kind.then(|| {
+                h_flex()
+                    .w_full()
+                    .h(u(24.0))
+                    .p(px(2.0))
+                    .gap(px(2.0))
+                    .rounded(p.radius_sm)
+                    .bg(p.bg_base)
+                    .children(kinds.into_iter().enumerate().map(|(k_ix, (kind, key))| {
+                        let active = current == kind;
+                        let label = state.t(key);
+                        pressable(
+                            SharedString::from(format!("needs-kind-{ix}-{k_ix}")),
+                            label.clone(),
+                            p,
+                        )
+                        .aria_selected(active)
+                        .flex()
+                        .flex_1()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .px(u(4.0))
+                        .rounded(p.radius_sm - px(2.0))
+                        .text_size(u(12.0))
+                        .when(active, |el| {
+                            el.bg(p.accent_aqua_soft)
+                                .text_color(p.accent_aqua)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!active, |el| {
+                            el.text_color(p.text_muted).hover(move |s| s.text_color(p.text_primary))
+                        })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(entry) = this.filters.needs.get_mut(ix)
+                                && entry.kind != kind
+                            {
+                                entry.kind = kind;
+                                this.load(Duration::ZERO, cx);
+                            }
+                        }))
+                    }))
+            });
+            v_flex()
+                .w_full()
+                .p(u(6.0))
+                .gap(u(6.0))
+                .rounded(p.radius_sm)
+                .bg(p.bg_input)
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(header)
+                .children(mode_bar)
         });
-        let found = self.needs_found.iter().enumerate().map(|(ix, project)| {
-            let project = project.clone();
-            list_item(("needs", ix), project.title.clone(), p)
-                .h(u(34.0))
-                .px(u(6.0))
-                .gap(u(8.0))
-                .child(remote_icon(project.icon_url.as_deref(), &project.title, 22.0, p))
-                .child(div().min_w_0().truncate().child(project.title.clone()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    put(&mut this.filters.needs, project.clone(), true);
-                    this.needs_search.update(cx, |search, cx| search.set_value("", window, cx));
-                    this.load(Duration::ZERO, cx);
-                }))
-        });
+        let found = self
+            .needs_found
+            .iter()
+            .filter(|project| !self.filters.needs.iter().any(|n| n.project.id == project.id))
+            .enumerate()
+            .map(|(ix, project)| {
+                let project = project.clone();
+                list_item(("needs", ix), project.title.clone(), p)
+                    .h(u(34.0))
+                    .px(u(6.0))
+                    .gap(u(8.0))
+                    .child(remote_icon(project.icon_url.as_deref(), &project.title, 22.0, p))
+                    .child(div().min_w_0().truncate().child(project.title.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.filters.needs.iter().any(|n| n.project.id == project.id) {
+                            this.filters.needs.push(SelectedNeed {
+                                project: project.clone(),
+                                kind: DependencyFilterKind::Required,
+                            });
+                        }
+                        this.needs_task = None;
+                        this.needs_found.clear();
+                        this.needs_search.update(cx, |search, cx| search.set_value("", window, cx));
+                        this.load(Duration::ZERO, cx);
+                    }))
+            });
         let title = match self.shown.content {
             ContentType::Modpack => "filter.contains",
             _ => "filter.needs",
@@ -516,7 +605,7 @@ impl DiscoverPage {
                 .gap(u(8.0))
                 .child(group_label(state.t(title)))
                 .when(!self.filters.needs.is_empty(), |el| {
-                    el.child(h_flex().flex_wrap().gap(u(6.0)).children(chosen))
+                    el.child(v_flex().w_full().gap(u(6.0)).children(chosen))
                 })
                 .child(
                     Input::new(&self.needs_search)
@@ -656,7 +745,7 @@ impl DiscoverPage {
                 .small()
                 .icon(small_icon(IconName::RotateCcw))
                 .label(state.tn("filter.reset", count))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     let old = std::mem::take(&mut this.filters);
                     this.filters = Filters {
                         store: old.store,
@@ -665,6 +754,9 @@ impl DiscoverPage {
                         reversed: old.reversed,
                         ..Filters::default()
                     };
+                    this.needs_task = None;
+                    this.needs_found.clear();
+                    this.needs_search.update(cx, |search, cx| search.set_value("", window, cx));
                     this.load(Duration::ZERO, cx);
                 }))
         });

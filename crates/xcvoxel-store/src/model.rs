@@ -30,6 +30,39 @@ impl SortBy {
     }
 }
 
+/// How a searched project relates to an entry in [`SearchQuery::depends_on`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DependencyFilterKind {
+    /// Required dependency (`required_dependency_project_ids`).
+    #[default]
+    Required,
+    /// Optional dependency (`optional_dependency_project_ids`).
+    Optional,
+    /// Required or optional dependency (for modpacks: included/compatible project).
+    Any,
+}
+
+/// One project filter inside [`SearchQuery::depends_on`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DependencyFilter {
+    pub project_id: String,
+    pub kind: DependencyFilterKind,
+}
+
+impl DependencyFilter {
+    pub fn required(project_id: impl Into<String>) -> Self {
+        Self { project_id: project_id.into(), kind: DependencyFilterKind::Required }
+    }
+
+    pub fn optional(project_id: impl Into<String>) -> Self {
+        Self { project_id: project_id.into(), kind: DependencyFilterKind::Optional }
+    }
+
+    pub fn any(project_id: impl Into<String>) -> Self {
+        Self { project_id: project_id.into(), kind: DependencyFilterKind::Any }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
     pub text: String,
@@ -43,8 +76,8 @@ pub struct SearchQuery {
     pub filters: Vec<String>,
     /// Ids of filters that must not match.
     pub without: Vec<String>,
-    /// Ids of projects it needs or, as a modpack, contains.
-    pub depends_on: Vec<String>,
+    /// Projects it needs (required/optional/any) or, as a modpack, contains.
+    pub depends_on: Vec<DependencyFilter>,
     /// Release channels to match (empty accepts all).
     pub release_types: Vec<ReleaseChannel>,
     pub sort: SortBy,

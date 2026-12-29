@@ -130,7 +130,7 @@ impl Launcher {
             return Ok(Vec::new());
         }
         let query = SearchQuery {
-            depends_on: vec![project.id.clone()],
+            depends_on: vec![xcvoxel_store::DependencyFilter::any(project.id.clone())],
             sort: SortBy::Downloads,
             limit: MODPACKS,
             ..SearchQuery::new(ContentType::Modpack)

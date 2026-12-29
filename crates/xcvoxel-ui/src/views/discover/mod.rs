@@ -14,7 +14,7 @@ use gpui_kit::{
     Window,
 };
 use xcvoxel_core::{ContentType, InstanceRecord, LoaderKind};
-use xcvoxel_store::{FilterGroup, ProjectSummary, SearchQuery, UnifiedSearch};
+use xcvoxel_store::{DependencyFilter, FilterGroup, ProjectSummary, SearchQuery, UnifiedSearch};
 
 use self::filters::Filters;
 pub use self::results::{install_button, pick_button};
@@ -158,6 +158,9 @@ impl DiscoverPage {
             self.shown = wanted;
             if other_content {
                 self.filters.forget_options();
+                self.needs_task = None;
+                self.needs_found.clear();
+                self.needs_search.update(cx, |search, cx| search.set_value("", window, cx));
                 self.load_groups(cx);
             }
             self.results = None;
@@ -240,7 +243,14 @@ impl DiscoverPage {
             text: self.search.read(cx).value().trim().to_string(),
             filters: filters.options.clone(),
             without: [filters.without.as_slice(), &config.without].concat(),
-            depends_on: filters.needs.iter().map(|project| project.id.clone()).collect(),
+            depends_on: filters
+                .needs
+                .iter()
+                .map(|need| DependencyFilter {
+                    project_id: need.project.id.clone(),
+                    kind: need.kind,
+                })
+                .collect(),
             release_types: filters.release_types.clone(),
             sort: filters.sort,
             reversed: filters.reversed,

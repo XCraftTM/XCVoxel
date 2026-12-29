@@ -473,11 +473,23 @@ fn facets(query: &SearchQuery) -> String {
     facets.push(any.into_iter().flat_map(|id| values(id)).collect());
     facets.extend(all.into_iter().map(|id| values(id)));
     facets.extend(without.into_iter().map(|id| vec![id.replacen(':', "!=", 1)]));
-    let needs = match query.content_type {
-        ContentType::Modpack => "compatible_dependency_project_ids",
-        _ => "required_dependency_project_ids",
-    };
-    facets.extend(query.depends_on.iter().map(|id| vec![format!("{needs}:{id}")]));
+    for dep in &query.depends_on {
+        let id = &dep.project_id;
+        let clause = match (query.content_type, dep.kind) {
+            (ContentType::Modpack, _) => vec![format!("compatible_dependency_project_ids:{id}")],
+            (_, xcvoxel_store::DependencyFilterKind::Required) => {
+                vec![format!("required_dependency_project_ids:{id}")]
+            }
+            (_, xcvoxel_store::DependencyFilterKind::Optional) => {
+                vec![format!("optional_dependency_project_ids:{id}")]
+            }
+            (_, xcvoxel_store::DependencyFilterKind::Any) => vec![
+                format!("required_dependency_project_ids:{id}"),
+                format!("optional_dependency_project_ids:{id}"),
+            ],
+        };
+        facets.push(clause);
+    }
     facets.retain(|any| !any.is_empty());
     json!(facets).to_string()
 }
@@ -759,12 +771,16 @@ mod tests {
             without_loaders: vec![LoaderKind::Forge],
             filters: strings(&["categories:magic", "categories:mobs", "open_source:true"]),
             without: strings(&["disclosure_types:telemetry"]),
-            depends_on: strings(&["P7dR8mSH"]),
+            depends_on: vec![
+                xcvoxel_store::DependencyFilter::required("P7dR8mSH"),
+                xcvoxel_store::DependencyFilter::optional("mOgUt4GM"),
+                xcvoxel_store::DependencyFilter::any("AANobbMI"),
+            ],
             ..SearchQuery::new(ContentType::Mod)
         };
         assert_eq!(
             facets(&query),
-            r#"[["project_type:mod"],["versions:1.21.1","versions:26.4"],["categories:quilt","categories:fabric"],["categories:magic"],["categories:mobs"],["open_source:true"],["disclosure_types!=telemetry"],["categories!=forge"],["required_dependency_project_ids:P7dR8mSH"]]"#
+            r#"[["project_type:mod"],["versions:1.21.1","versions:26.4"],["categories:quilt","categories:fabric"],["categories:magic"],["categories:mobs"],["open_source:true"],["disclosure_types!=telemetry"],["categories!=forge"],["required_dependency_project_ids:P7dR8mSH"],["optional_dependency_project_ids:mOgUt4GM"],["required_dependency_project_ids:AANobbMI","optional_dependency_project_ids:AANobbMI"]]"#
         );
         // Loaders of mods do not matter for packs, and any of the resolutions is fine.
         let pack = SearchQuery {
