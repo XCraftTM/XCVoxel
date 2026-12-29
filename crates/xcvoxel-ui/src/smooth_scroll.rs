@@ -22,6 +22,7 @@ const LAST: f32 = 0.03;
 #[derive(Default)]
 struct Wheel {
     left: Point<f32>,
+    position: Point<Pixels>,
     modifiers: Modifiers,
     /// Set while something moves.
     last_frame: Option<Instant>,
@@ -65,6 +66,7 @@ pub fn smooth_wheel() -> impl IntoElement {
                 return;
             }
             wheel.turn(lines);
+            wheel.position = event.position;
             wheel.modifiers = event.modifiers;
             if wheel.last_frame.is_none() {
                 wheel.last_frame = Some(Instant::now());
@@ -81,13 +83,12 @@ fn follow(window: &mut Window) {
         let wheel = cx.default_global::<Wheel>();
         let now = Instant::now();
         let time = wheel.last_frame.map_or(Duration::ZERO, |last| now - last);
-        let (step, modifiers) = (wheel.step(time.min(Duration::from_millis(50))), wheel.modifiers);
-        let is_taken = scroll(window.mouse_position(), step, modifiers, window, cx);
+        let step = wheel.step(time.min(Duration::from_millis(50)));
+        let (position, modifiers) = (wheel.position, wheel.modifiers);
+        // Plain `overflow_y_scroll()` containers (such as `PopupMenu`) apply the delta without
+        // calling `stop_propagation()`, so do not abort the remaining wheel distance on propagate.
+        let _ = scroll(position, step, modifiers, window, cx);
         let wheel = cx.default_global::<Wheel>();
-        if !is_taken {
-            // Nothing there scrolls, or it is at its end.
-            wheel.left = Point::default();
-        }
         wheel.last_frame = (wheel.left != Point::default()).then_some(now);
         if wheel.last_frame.is_some() {
             follow(window);

@@ -165,10 +165,10 @@ pub fn switch_over<E: IntoElement + 'static>(
 
 // ---- Highlights -----------------------------------------------------------------------------
 
-/// The way of a highlight from one entry to the next.
+/// The way of a highlight from one entry to the next, stored relative to its group's origin so
+/// scrolling or slight font-weight width changes do not cancel the glide.
 struct Glide {
-    /// Place of all entries. When it changes, they moved and not the highlight.
-    group: Bounds<Pixels>,
+    group_height: Pixels,
     page: usize,
     from: Bounds<Pixels>,
     to: Bounds<Pixels>,
@@ -192,6 +192,22 @@ impl Glide {
             ),
         };
         (place, true)
+    }
+
+    fn update(
+        &mut self,
+        group_height: Pixels,
+        page: usize,
+        local_to: Bounds<Pixels>,
+        glides: bool,
+        now: Instant,
+    ) {
+        if !glides || self.page != page || (self.group_height - group_height).abs() > px(4.0) {
+            *self = Self { group_height, page, from: local_to, to: local_to, since: now - GLIDE };
+        } else if self.to != local_to {
+            let from = self.at(now).0;
+            *self = Self { group_height, page, from, to: local_to, since: now };
+        }
     }
 }
 
@@ -287,16 +303,15 @@ fn next_glide(
         moving.glides.remove(group);
         return None;
     };
+    let local_to = Bounds { origin: to.origin - bounds.origin, size: to.size };
     let since = now - GLIDE;
-    let there = Glide { group: bounds, page, from: to, to, since };
+    let there =
+        Glide { group_height: bounds.size.height, page, from: local_to, to: local_to, since };
     let glide = moving.glides.entry(group.clone()).or_insert(there);
-    if !glides || glide.group != bounds || glide.page != page {
-        *glide = Glide { group: bounds, page, from: to, to, since };
-    } else if glide.to != to {
-        let from = glide.at(now).0;
-        *glide = Glide { from, to, since: now, ..*glide };
-    }
-    Some(glide.at(now))
+    glide.update(bounds.size.height, page, local_to, glides, now);
+    let (local, is_moving) = glide.at(now);
+    let place = Bounds { origin: bounds.origin + local.origin, size: local.size };
+    Some((place, is_moving))
 }
 
 // ---- Under the mouse ------------------------------------------------------------------------
@@ -489,13 +504,15 @@ mod tests {
             Bounds::new(point(px(left), px(0.0)), size(px(width), px(28.0)))
         };
         let since = Instant::now();
-        let glide = Glide {
-            group: place(0.0, 300.0),
+        let mut glide = Glide {
+            group_height: px(38.0),
             page: 1,
             from: place(0.0, 60.0),
-            to: place(100.0, 90.0),
-            since,
+            to: place(0.0, 60.0),
+            since: since - GLIDE,
         };
+        // Switching to a wider tab starts gliding even if the outer container width shifts.
+        glide.update(px(38.0), 1, place(100.0, 90.0), true, since);
         assert_eq!(glide.at(since), (place(0.0, 60.0), true));
         let (between, is_moving) = glide.at(since + GLIDE / 2);
         assert!(is_moving && between.origin.x > px(50.0) && between.origin.x < px(100.0));

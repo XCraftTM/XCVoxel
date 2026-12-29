@@ -35,6 +35,7 @@ use crate::dialogs::install::install_items;
 use crate::dialogs::{confirm, export_mods, pick_files, review};
 use crate::format::version_range;
 use crate::list_keys::{ListKey, ListKeys};
+use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::skeleton;
 use crate::state::{Browse, FocusTarget, InstanceTab, LauncherState, NoticeKind, Page};
@@ -1633,6 +1634,14 @@ impl Render for ContentTab {
         let browser = self.browser_queue(state, cx);
         let nothing = self.nothing(state, inst);
         let list = self.list(nothing, cx);
+        let body = v_flex()
+            .size_full()
+            .gap(u(12.0))
+            .children(tools)
+            .children(missing_tracked)
+            .children(browser)
+            .children(problems)
+            .child(div().flex_1().min_h_0().child(list));
         v_flex()
             .id("content-tab")
             .size_full()
@@ -1642,11 +1651,12 @@ impl Render for ContentTab {
             .gap(u(12.0))
             .on_key_down(cx.listener(Self::on_key))
             .child(top)
-            .children(tools)
-            .children(missing_tracked)
-            .children(browser)
-            .children(problems)
-            .child(div().flex_1().min_h_0().child(list))
+            .child(div().flex_1().min_h_0().child(motion::enter_later(
+                body,
+                ("content-kind-body", self.kind as usize),
+                (0.0, 8.0),
+                cx,
+            )))
             .into_any_element()
     }
 }

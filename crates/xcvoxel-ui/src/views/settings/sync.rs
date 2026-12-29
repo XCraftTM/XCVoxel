@@ -20,8 +20,8 @@ use xcvoxel_core::{
 
 use crate::components::{
     Disableable as _, MenuItem, badge, button, card, card_row, checkbox, choice, hint, icon_button,
-    more_button, nav_tabs, notice_box, section_title, segmented, setting_row, small_icon, switch,
-    u,
+    menu_width, more_button, nav_tabs, notice_box, section_title, segmented, setting_row,
+    small_icon, switch, u,
 };
 use crate::dialogs::prompt::{self, Prompt};
 use crate::dialogs::{self, form_body, pick_files, pick_folder};
@@ -1028,8 +1028,11 @@ fn mod_configs_card(
     let choose_mod = button("sync-choose-mod")
         .label(state.t("sync.choose_mod"))
         .dropdown_caret(true)
-        .dropdown_menu(move |mut menu, _, _| {
-            menu = menu.scrollable(true).max_h(px(360.0));
+        .dropdown_menu(move |mut menu, window, _| {
+            menu = menu
+                .min_w(menu_width(200.0, window))
+                .scrollable(true)
+                .max_h(menu_width(360.0, window));
             for known in KNOWN_CLIENT_CONFIGS {
                 let is_on = known
                     .paths

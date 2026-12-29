@@ -29,6 +29,7 @@ use crate::components::{
 };
 use crate::dialogs::prompt::{self, Prompt};
 use crate::dialogs::{self, confirm, pick_files};
+use crate::motion;
 use crate::reorder::Reorder;
 use crate::shell::XcVoxelShell;
 use crate::skeleton;
@@ -802,7 +803,12 @@ impl Render for WorldsTab {
                 .pb(u(32.0))
                 .gap(u(14.0))
                 .child(h_flex().justify_between().child(switch).child(actions))
-                .child(div().flex_1().child(list)),
+                .child(div().flex_1().child(motion::enter_later(
+                    div().size_full().child(list),
+                    ("worlds-list", usize::from(self.show_servers)),
+                    (0.0, 8.0),
+                    cx,
+                ))),
         )
     }
 }
