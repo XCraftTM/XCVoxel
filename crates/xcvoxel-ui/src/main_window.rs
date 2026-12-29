@@ -8,7 +8,7 @@ use gpui_kit::{
 use tracing::error;
 use xcvoxel_app::single::Incoming;
 use xcvoxel_app::{Restart, StartRequest, project_of_page};
-use xcvoxel_core::TrayMode;
+use xcvoxel_core::{TrayMode, WindowConfig};
 
 use crate::backend;
 use crate::chrome::MAC_BUTTONS;
@@ -109,12 +109,35 @@ fn close(cx: &mut App) {
 
 /// `state` is `None` to go on with the state of the window that was closed.
 fn open(state: Option<LauncherState>, cx: &mut App) {
+    let window_cfg = state
+        .as_ref()
+        .map(|s| s.config.window)
+        .or_else(|| {
+            cx.global::<MainWindow>().shell.as_ref().map(|s| s.read(cx).state.config.window)
+        })
+        .unwrap_or_default();
     let main = cx.global_mut::<MainWindow>();
     (main.opening, main.quits) = (true, false);
-    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    let max_bounds = cx.primary_display().map(|display| {
+        let visible = display.visible_bounds().size;
+        (
+            visible.width.as_f32().floor().max(1.0) as u32,
+            visible.height.as_f32().floor().max(1.0) as u32,
+        )
+    });
+    let (width, height) = window_cfg.restore_size(max_bounds);
+    let bounds = Bounds::centered(None, size(px(width as f32), px(height as f32)), cx);
+    let window_bounds = if window_cfg.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(960.0), px(620.0))),
+        window_bounds: Some(window_bounds),
+        window_min_size: Some(size(
+            px(WindowConfig::MIN_WIDTH as f32),
+            px(WindowConfig::MIN_HEIGHT as f32),
+        )),
         // Name of the desktop entry on Linux.
         app_id: Some("xcvoxel".into()),
         titlebar: Some(TitlebarOptions {
@@ -203,9 +226,19 @@ pub fn quit_from_tray(cx: &mut App) {
 
 /// Close the window while a game runs.
 pub fn hide(cx: &mut App) {
-    if let Some(window) = cx.global::<MainWindow>().window {
-        let _ = window.update(cx, |_, window, _| window.remove_window());
-    }
+    let main = cx.global::<MainWindow>();
+    let (Some(window), shell) = (main.window, main.shell.clone()) else {
+        return;
+    };
+    let _ = window.update(cx, |_, window, cx| {
+        if let Some(shell) = shell {
+            shell.update(cx, |shell, cx| {
+                shell.remember_window_bounds(window, cx);
+                shell.flush_pending_config();
+            });
+        }
+        window.remove_window();
+    });
 }
 
 /// End the launcher, unless there is another game or somebody just called for it.
@@ -287,7 +320,23 @@ pub fn restart(successor: Restart, cx: &mut App) {
 }
 
 fn end(cx: &mut App) {
-    cx.global_mut::<MainWindow>().is_ending = true;
+    let (window, shell) = {
+        let main = cx.global_mut::<MainWindow>();
+        main.is_ending = true;
+        (main.window, main.shell.clone())
+    };
+    if let Some(shell) = shell {
+        if let Some(window) = window {
+            let _ = window.update(cx, |_, window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.remember_window_bounds(window, cx);
+                    shell.flush_pending_config();
+                });
+            });
+        } else {
+            shell.update(cx, |shell, _| shell.flush_pending_config());
+        }
+    }
     cx.quit();
 }
 

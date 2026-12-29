@@ -19,7 +19,7 @@ pub use config::{
     CardsConfig, ContentSort, DiscoverConfig, LauncherConfig, LibraryLayout, LibrarySort,
     ModUpdateChannel, Motion, PlaytimeConfig, ProxyConfig, ProxyKind, ScreenshotGroups,
     ScreenshotOrder, ScreenshotUploadConfig, ScreenshotUploadKind, ScreenshotsConfig, SurfaceStyle,
-    ThemeOverrides, TrayMode, UiDensity, UpdateChannel,
+    ThemeOverrides, TrayMode, UiDensity, UpdateChannel, WindowConfig,
 };
 pub use error::{CoreError, CoreResult};
 pub use instance_dir::{

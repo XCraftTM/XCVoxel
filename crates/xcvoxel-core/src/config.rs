@@ -341,6 +341,80 @@ pub enum TrayMode {
     Disabled,
 }
 
+/// Remembered main window state (`config.toml`).
+///
+/// The windowed `width` and `height` are only recorded and restored while the window is not
+/// maximized, so maximizing never overwrites the normal window size or interferes with restore.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    /// Whether the main window was maximized when last shown.
+    pub maximized: bool,
+    /// Last non-maximized width in logical pixels.
+    pub width: Option<u32>,
+    /// Last non-maximized height in logical pixels.
+    pub height: Option<u32>,
+}
+
+impl WindowConfig {
+    pub const DEFAULT_WIDTH: u32 = 1280;
+    pub const DEFAULT_HEIGHT: u32 = 820;
+    pub const MIN_WIDTH: u32 = 960;
+    pub const MIN_HEIGHT: u32 = 620;
+
+    /// Update the remembered state from the live window, returning `true` if anything changed.
+    ///
+    /// When `maximized` is `true`, the previously saved `width` and `height` are left untouched.
+    pub fn record(&mut self, maximized: bool, width: u32, height: u32) -> bool {
+        let before = *self;
+        if maximized {
+            self.maximized = true;
+            return *self != before;
+        }
+        self.maximized = false;
+        if width >= Self::MIN_WIDTH && height >= Self::MIN_HEIGHT {
+            let untouched_default = self.width.is_none()
+                && self.height.is_none()
+                && width == Self::DEFAULT_WIDTH
+                && height == Self::DEFAULT_HEIGHT;
+            if !untouched_default {
+                self.width = Some(width);
+                self.height = Some(height);
+            }
+        }
+        *self != before
+    }
+
+    /// Logical window dimensions to open with, clamped to the minimum size and optional display
+    /// visible bounds.
+    ///
+    /// When `maximized` is `true`, custom saved dimensions are ignored and the clean default size
+    /// is used as the base bounds for the maximized window.
+    pub fn restore_size(&self, max_bounds: Option<(u32, u32)>) -> (u32, u32) {
+        let (raw_w, raw_h) = if self.maximized {
+            (Self::DEFAULT_WIDTH, Self::DEFAULT_HEIGHT)
+        } else {
+            (self.width.unwrap_or(Self::DEFAULT_WIDTH), self.height.unwrap_or(Self::DEFAULT_HEIGHT))
+        };
+        let (max_w, max_h) = match max_bounds {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
+        (
+            clamp_dimension(raw_w, Self::MIN_WIDTH, max_w),
+            clamp_dimension(raw_h, Self::MIN_HEIGHT, max_h),
+        )
+    }
+}
+
+fn clamp_dimension(value: u32, min: u32, max: Option<u32>) -> u32 {
+    match max {
+        Some(max) if max >= min => value.clamp(min, max),
+        Some(max) => max.max(1),
+        None => value.max(min),
+    }
+}
+
 /// Global persisted launcher preferences (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -351,6 +425,7 @@ pub struct LauncherConfig {
     pub density: UiDensity,
     pub motion: Motion,
     pub tray_mode: TrayMode,
+    pub window: WindowConfig,
     pub library_layout: LibraryLayout,
     pub library_sort: LibrarySort,
     pub library_sort_reversed: bool,
@@ -395,6 +470,7 @@ impl Default for LauncherConfig {
             density: UiDensity::Default,
             motion: Motion::Full,
             tray_mode: TrayMode::Default,
+            window: WindowConfig::default(),
             library_layout: LibraryLayout::Grid,
             library_sort: LibrarySort::Manual,
             library_sort_reversed: false,
@@ -509,5 +585,39 @@ mod tests {
 
         let empty = ProxyConfig { kind: ProxyKind::Http, host: " ".into(), port: 8080, ..http };
         assert_eq!(empty.endpoint_url(), None);
+    }
+
+    #[test]
+    fn window_config_records_and_restores_size_only_when_not_maximized() {
+        let mut cfg = WindowConfig::default();
+
+        // Untouched default windowed size does not mark config dirty.
+        assert!(!cfg.record(false, WindowConfig::DEFAULT_WIDTH, WindowConfig::DEFAULT_HEIGHT));
+        assert_eq!(cfg.restore_size(Some((1920, 1040))), (1280, 820));
+
+        // Resizing while not maximized saves and restores the new dimensions.
+        assert!(cfg.record(false, 1440, 900));
+        assert_eq!(cfg, WindowConfig { maximized: false, width: Some(1440), height: Some(900) });
+        assert_eq!(cfg.restore_size(Some((1920, 1040))), (1440, 900));
+
+        // Clamps oversized saved dimensions to a smaller monitor while keeping minimum floor.
+        assert_eq!(cfg.restore_size(Some((1366, 728))), (1366, 728));
+
+        // Maximizing records `maximized = true` WITHOUT overwriting the saved windowed size.
+        assert!(cfg.record(true, 1920, 1040));
+        assert_eq!(cfg, WindowConfig { maximized: true, width: Some(1440), height: Some(900) });
+        assert!(!cfg.record(true, 2560, 1400));
+        assert_eq!(cfg.width, Some(1440));
+        assert_eq!(cfg.height, Some(900));
+
+        // When maximized, restore_size uses clean defaults instead of custom windowed dimensions.
+        assert_eq!(cfg.restore_size(Some((1920, 1040))), (1280, 820));
+
+        // Unmaximizing restores tracking of windowed sizes and ignores bogus tiny rects.
+        assert!(cfg.record(false, 160, 28));
+        assert_eq!(cfg, WindowConfig { maximized: false, width: Some(1440), height: Some(900) });
+        assert!(cfg.record(false, 1180, 740));
+        assert_eq!(cfg, WindowConfig { maximized: false, width: Some(1180), height: Some(740) });
+        assert_eq!(cfg.restore_size(Some((1920, 1040))), (1180, 740));
     }
 }

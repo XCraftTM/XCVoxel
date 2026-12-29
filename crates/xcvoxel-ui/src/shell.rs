@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -11,7 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     App, AsyncApp, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, NavigationDirection, PlatformInput, ScrollEvent,
-    SharedString, Subscription, Task, WeakEntity, Window, div,
+    SharedString, Subscription, Task, WeakEntity, Window, WindowVisibility, div,
 };
 use tokio::sync::mpsc;
 use tokio::sync::watch;
@@ -61,8 +61,10 @@ const CLOCK: Duration = Duration::from_secs(20);
 const OTHER_PROGRAMS: Duration = Duration::from_secs(2);
 /// A bit longer than dialogs take to fade out.
 const DIALOG_FADES: Duration = Duration::from_millis(300);
-/// Pause before writing slider-driven theme color edits to disk.
+/// Pause before writing slider-driven theme color edits or window resizes to disk.
 const SAVE_COLOR_DELAY: Duration = Duration::from_millis(250);
+/// Grace period while the OS completes an asynchronous initial maximize on window open.
+const INITIAL_MAXIMIZE_GRACE: Duration = Duration::from_millis(500);
 /// How often to look for launcher updates while the window stays open.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
@@ -125,6 +127,7 @@ pub struct XcVoxelShell {
     next_job: u64,
     login: Option<Task<()>>,
     save_config_soon: Option<Task<()>>,
+    awaiting_initial_maximize: Option<Instant>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -238,12 +241,17 @@ impl XcVoxelShell {
                     this.refresh(cx);
                 }
             }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.remember_window_bounds(window, cx);
+            }),
         ];
         let entity = cx.entity();
         let this = entity.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             this.update(cx, |shell, cx| shell.may_close(window, cx)).unwrap_or(true)
         });
+        let awaiting_initial_maximize =
+            (state.config.window.maximized && !window.is_maximized()).then(Instant::now);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut this = Self {
@@ -279,6 +287,7 @@ impl XcVoxelShell {
             next_job: 0,
             login: None,
             save_config_soon: None,
+            awaiting_initial_maximize,
             focus,
             _subscriptions: subscriptions,
         };
@@ -318,18 +327,55 @@ impl XcVoxelShell {
 
     /// Hand the state to the shell of a new window.
     pub fn take_state(&mut self, cx: &App) -> LauncherState {
-        if self.save_config_soon.take().is_some() {
-            self.state.save_config();
-        }
+        self.flush_pending_config();
         let empty = LauncherState::empty(backend::launcher(cx));
         std::mem::replace(&mut self.state, empty)
     }
 
-    /// Whether the window may close now. Unfinished work would be lost, so ask first.
-    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Record whether the window is maximized and (only when not maximized) its current size.
+    pub fn remember_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if window.visibility() == WindowVisibility::Hidden || window.is_fullscreen() {
+            return;
+        }
+        let maximized = window.is_maximized();
+        if let Some(started) = self.awaiting_initial_maximize {
+            if maximized {
+                self.awaiting_initial_maximize = None;
+            } else if started.elapsed() < INITIAL_MAXIMIZE_GRACE {
+                return;
+            } else {
+                self.awaiting_initial_maximize = None;
+            }
+        }
+        let size = window.viewport_size();
+        let width = size.width.as_f32().round().max(0.0) as u32;
+        let height = size.height.as_f32().round().max(0.0) as u32;
+        if self.state.config.window.record(maximized, width, height) {
+            self.schedule_config_save(cx);
+        }
+    }
+
+    /// Immediately write any debounced configuration changes to disk.
+    pub fn flush_pending_config(&mut self) {
         if self.save_config_soon.take().is_some() {
             self.state.save_config();
         }
+    }
+
+    fn schedule_config_save(&mut self, cx: &mut Context<Self>) {
+        self.save_config_soon = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_COLOR_DELAY).await;
+            let _ = this.update(cx, |shell, _| {
+                shell.save_config_soon = None;
+                shell.state.save_config();
+            });
+        }));
+    }
+
+    /// Whether the window may close now. Unfinished work would be lost, so ask first.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.remember_window_bounds(window, cx);
+        self.flush_pending_config();
         if self.state.config.tray_mode == TrayMode::AlwaysMinimize && !main_window::is_quitting(cx)
         {
             return true;
@@ -2168,13 +2214,7 @@ impl XcVoxelShell {
     fn preview_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let manifest = self.state.active_theme();
         self.state.palette = apply_theme(&manifest, self.state.config.density, cx);
-        self.save_config_soon = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_COLOR_DELAY).await;
-            let _ = this.update(cx, |shell, _| {
-                shell.save_config_soon = None;
-                shell.state.save_config();
-            });
-        }));
+        self.schedule_config_save(cx);
         window.refresh();
         cx.notify();
     }
