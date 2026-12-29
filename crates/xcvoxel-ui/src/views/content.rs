@@ -54,20 +54,25 @@ enum Filter {
     Outdated,
     /// The version before the last update is still there.
     Updated,
+    /// Mod or pack does not fit the instance's Minecraft version or loader.
+    Incompatible,
 }
 
-const FILTERS: [(Filter, &str); 5] = [
+const FILTERS: [(Filter, &str); 6] = [
     (Filter::All, "content.filter_all"),
     (Filter::Enabled, "content.filter_enabled"),
     (Filter::Disabled, "content.filter_disabled"),
     (Filter::Outdated, "content.filter_outdated"),
     (Filter::Updated, "content.filter_updated"),
+    (Filter::Incompatible, "content.filter_incompatible"),
 ];
 
 struct Folder {
     items: HashMap<ContentKind, Vec<ContentItem>>,
     /// Versions that were there before the current ones.
     previous: HashMap<ContentKind, Vec<TrackedFile>>,
+    /// Tracked entries from `.index` whose files are currently missing on disk.
+    missing_tracked: HashMap<ContentKind, Vec<TrackedFile>>,
     problems: Vec<ContentProblem>,
     manual: Vec<ManualDownload>,
 }
@@ -273,9 +278,18 @@ impl ContentTab {
                     .into_iter()
                     .map(|kind| (kind, launcher.previous_versions(&inst, kind)))
                     .collect();
+                let missing_tracked = ContentKind::ALL
+                    .into_iter()
+                    .map(|kind| (kind, launcher.missing_tracked(&inst, kind)))
+                    .collect();
                 Folder {
                     previous,
-                    problems: find_problems(&items[&ContentKind::Mod], inst.loader),
+                    missing_tracked,
+                    problems: find_problems(
+                        &items[&ContentKind::Mod],
+                        inst.loader,
+                        &inst.mc_version,
+                    ),
                     manual: launcher.manual_downloads(&inst),
                     items,
                 }
@@ -617,7 +631,11 @@ impl ContentTab {
     // ---- Interface --------------------------------------------------------------------------
 
     fn kinds(&self, inst: &InstanceRecord) -> Vec<ContentKind> {
-        let count = |kind| self.folder.as_ref().map_or(0, |folder| folder.items[&kind].len());
+        let count = |kind| {
+            self.folder
+                .as_ref()
+                .map_or(0, |folder| folder.items[&kind].len() + folder.missing_tracked[&kind].len())
+        };
         ContentKind::ALL
             .into_iter()
             .filter(|kind| {
@@ -903,12 +921,20 @@ impl ContentTab {
         }
 
         let mut missing: Vec<(String, String)> = Vec::new();
+        let mut incompatible: Vec<(String, String)> = Vec::new();
         let mut rows = Vec::new();
         for problem in &folder.problems {
             let text = match problem {
                 ContentProblem::MissingDependency { id, needed_by, .. } => {
                     if missing.iter().all(|(known, _)| known != id) {
                         missing.push((id.clone(), needed_by.clone()));
+                    }
+                    continue;
+                }
+                ContentProblem::WrongLoader { name, file }
+                | ContentProblem::WrongMinecraft { name, file, .. } => {
+                    if incompatible.iter().all(|(_, known)| known != file) {
+                        incompatible.push((name.clone(), file.clone()));
                     }
                     continue;
                 }
@@ -928,13 +954,47 @@ impl ContentTab {
                     let files = files.join(", ");
                     state.tf("content.duplicate", &[("name", name), ("files", &files)])
                 }
-                ContentProblem::WrongLoader { name, .. } => {
-                    let loader = inst.loader.display_name();
-                    state.tf("content.wrong_loader", &[("name", name), ("loader", loader)])
-                }
             };
             rows.push(
                 notice_box(IconName::TriangleAlert, p.status_warn, text, None, p)
+                    .into_any_element(),
+            );
+        }
+        if !incompatible.is_empty() {
+            let target = match inst.loader {
+                LoaderKind::Vanilla => format!("Minecraft {}", inst.mc_version),
+                loader => format!("{} {}", loader.display_name(), inst.mc_version),
+            };
+            let title = match incompatible.as_slice() {
+                [(name, _)] => {
+                    state.tf("content.incompatible_one", &[("name", name), ("target", &target)])
+                }
+                list => state.tf(
+                    "content.incompatible_many",
+                    &[("n", &list.len().to_string()), ("target", &target)],
+                ),
+            };
+            let names: Vec<_> = incompatible.iter().map(|(name, _)| name.as_str()).collect();
+            let text = v_flex().child(title).child(hint(names.join(", "), p).line_clamp(2));
+            let files: HashSet<String> = incompatible.into_iter().map(|(_, file)| file).collect();
+            let disable = button("disable-incompatible")
+                .label(state.t("content.disable_incompatible"))
+                .disabled(self.is_locked(state) || state.is_changing(&self.id))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let to_disable: Vec<_> = this
+                        .items()
+                        .iter()
+                        .filter(|item| item.enabled && files.contains(&item.file_name))
+                        .cloned()
+                        .collect();
+                    if !to_disable.is_empty() {
+                        this.switch(to_disable, false, cx);
+                    }
+                }))
+                .into_any_element();
+            rows.insert(
+                0,
+                notice_box(IconName::TriangleAlert, p.status_warn, text, Some(disable), p)
                     .into_any_element(),
             );
         }
@@ -958,6 +1018,93 @@ impl ContentTab {
             rows.push(hint(text, p).px(u(16.0)).into_any_element());
         }
         rows
+    }
+
+    /// Files known from `.index` that are missing on disk (for example after cross-device sync).
+    fn missing_tracked_bar(&self, state: &LauncherState, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = state.palette;
+        let files = self.folder.as_ref()?.missing_tracked.get(&self.kind)?;
+        if files.is_empty() {
+            return None;
+        }
+        let blocked = self.is_locked(state) || state.is_changing(&self.id);
+        let names: Vec<&str> = files
+            .iter()
+            .map(|f| if f.name.is_empty() { f.file_name.as_str() } else { f.name.as_str() })
+            .collect();
+        let text = v_flex()
+            .child(state.tn("content.missing_local", files.len()))
+            .child(hint(names.join(", "), p).line_clamp(2));
+        let actions = h_flex()
+            .flex_none()
+            .gap(u(8.0))
+            .child(
+                button("forget-missing-tracked")
+                    .ghost()
+                    .label(state.t("content.missing_local_forget"))
+                    .disabled(blocked)
+                    .on_click(cx.listener(|this, _, _, cx| this.forget_missing_tracked(cx))),
+            )
+            .child(
+                button("restore-missing-tracked")
+                    .primary()
+                    .icon(small_icon(IconName::Download))
+                    .label(state.t("action.download"))
+                    .needs_internet(state)
+                    .disabled(blocked)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.restore_missing_tracked(window, cx);
+                    })),
+            )
+            .into_any_element();
+        Some(
+            notice_box(IconName::Download, p.accent_aqua, text, Some(actions), p)
+                .into_any_element(),
+        )
+    }
+
+    fn restore_missing_tracked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(files) =
+            self.folder.as_ref().and_then(|f| f.missing_tracked.get(&self.kind)).cloned()
+        else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let kind = self.kind;
+        let plan = move |launcher: Launcher, inst| async move {
+            launcher.plan_restore_tracked(&inst, kind, files).await
+        };
+        review::open(
+            &self.shell,
+            &self.id,
+            "install.restore_review",
+            review::Pictures::new(),
+            window,
+            cx,
+            plan,
+        );
+    }
+
+    fn forget_missing_tracked(&mut self, cx: &mut Context<Self>) {
+        let Some(inst) = self.instance(&self.shell.read(cx).state).cloned() else {
+            return;
+        };
+        let Some(files) =
+            self.folder.as_ref().and_then(|f| f.missing_tracked.get(&self.kind)).cloned()
+        else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+        let kind = self.kind;
+        let result = backend::launcher(cx).forget_missing_tracked(&inst, kind, &files);
+        self.shell.update(cx, |shell, cx| {
+            shell.state.check(result);
+            shell.files_changed(cx);
+        });
     }
 
     /// Files whose authors want them to be downloaded on their page.
@@ -1207,18 +1354,32 @@ pub fn made_for(pack: &ContentItem) -> Option<String> {
     Some(format!("Minecraft {}", version_range((&oldest, &newest))))
 }
 
-/// Shows that a pack is made for another Minecraft than the one of an instance.
+/// Shows that a mod or pack does not fit the instance's Minecraft version or mod loader.
 pub fn misfit(
     row: usize,
-    pack: &ContentItem,
+    item: &ContentItem,
     inst: &InstanceRecord,
     state: &LauncherState,
 ) -> Option<AnyElement> {
-    let version = &inst.mc_version;
-    let text = state.tf("content.other_version", &[("version", version)]);
     let color = state.palette.status_warn;
-    (pack.fits(version) == Some(false))
-        .then(|| sign(("misfit", row), IconName::TriangleAlert, text, color))
+    if item.fits_loader(inst.loader) == Some(false) {
+        let text = state.tf(
+            "content.wrong_loader",
+            &[("name", item.title()), ("loader", inst.loader.display_name())],
+        );
+        return Some(sign(("misfit", row), IconName::TriangleAlert, text, color));
+    }
+    if item.fits(&inst.mc_version) == Some(false) {
+        let text = match item.mc_requirement() {
+            Some(required) => state.tf(
+                "content.other_version_needs",
+                &[("version", &inst.mc_version), ("required", &required)],
+            ),
+            None => state.tf("content.other_version", &[("version", &inst.mc_version)]),
+        };
+        return Some(sign(("misfit", row), IconName::TriangleAlert, text, color));
+    }
+    None
 }
 
 /// Icon that says more under the mouse.
@@ -1321,6 +1482,9 @@ impl Render for ContentTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(window, cx);
         let query = self.search.read(cx).value().trim().to_lowercase();
+        let target = self
+            .instance(&self.shell.read(cx).state)
+            .map(|inst| (inst.mc_version.clone(), inst.loader));
         let visible = self.items().iter().enumerate().filter(|(_, item)| {
             let shown = match self.filter {
                 Filter::All => true,
@@ -1328,6 +1492,9 @@ impl Render for ContentTab {
                 Filter::Disabled => !item.enabled,
                 Filter::Outdated => self.update_of(item).is_some(),
                 Filter::Updated => self.previous_of(item).is_some(),
+                Filter::Incompatible => {
+                    target.as_ref().is_some_and(|(mc, loader)| item.is_incompatible(mc, *loader))
+                }
             };
             shown && matches(item, &query)
         });
@@ -1345,6 +1512,7 @@ impl Render for ContentTab {
             false => self.selection_row(state, cx),
         });
         let problems = self.problems(state, inst, cx);
+        let missing_tracked = self.missing_tracked_bar(state, cx);
         let browser = self.browser_queue(state, cx);
         let nothing = self.nothing(state, inst);
         let list = self.list(nothing, cx);
@@ -1362,6 +1530,7 @@ impl Render for ContentTab {
             }))
             .child(top)
             .children(tools)
+            .children(missing_tracked)
             .children(browser)
             .children(problems)
             .child(div().flex_1().min_h_0().child(list))

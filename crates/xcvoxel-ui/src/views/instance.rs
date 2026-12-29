@@ -256,6 +256,8 @@ struct OverviewTab {
     folder: Option<(InstanceOverview, Vec<WorldInfo>)>,
     /// Files that have to be downloaded in the browser.
     missing_files: usize,
+    /// Tracked store files missing locally (e.g. after cross-device sync), plus first kind.
+    missing_tracked: (usize, Option<ContentKind>),
     pack: Option<LinkedPack>,
     pack_update: Option<Version>,
     scan: Option<Task<()>>,
@@ -282,6 +284,7 @@ impl OverviewTab {
             seen: None,
             folder: None,
             missing_files: 0,
+            missing_tracked: (0, None),
             pack: None,
             pack_update: None,
             scan: None,
@@ -304,10 +307,16 @@ impl OverviewTab {
                 let game_dir = launcher.game_dir(&inst);
                 let pack = launcher.settings(&inst).ok().and_then(|settings| settings.pack);
                 let folder = (InstanceOverview::scan(&game_dir), worlds::list_worlds(&game_dir));
-                (folder, launcher.manual_downloads(&inst).len(), pack)
+                let missing_tracked =
+                    ContentKind::ALL.into_iter().fold((0usize, None), |(total, first), kind| {
+                        let n = launcher.missing_tracked(&inst, kind).len();
+                        (total + n, first.or_else(|| (n > 0).then_some(kind)))
+                    });
+                (folder, launcher.manual_downloads(&inst).len(), missing_tracked, pack)
             },
-            |this, (folder, missing_files, pack), _| {
-                (this.folder, this.missing_files) = (Some(folder), missing_files);
+            |this, (folder, missing_files, missing_tracked, pack), _| {
+                (this.folder, this.missing_files, this.missing_tracked) =
+                    (Some(folder), missing_files, missing_tracked);
                 if this.pack != pack {
                     this.pack_update = this
                         .pack_update
@@ -339,6 +348,29 @@ impl OverviewTab {
                 )
                 .child(
                     button("missing-files")
+                        .primary()
+                        .label(state.t("action.show"))
+                        .on_click(move |_, _, cx| show(cx)),
+                ),
+        )
+    }
+
+    /// Reminds of tracked files missing locally (for example after cross-device sync).
+    fn missing_tracked_card(&self, state: &LauncherState) -> impl IntoElement + use<> {
+        let p = state.palette;
+        let kind = self.missing_tracked.1.unwrap_or(ContentKind::Mod);
+        let show = self.open_tab(InstanceTab::Content(kind));
+        card(p).child(
+            card_row(p)
+                .child(small_icon(IconName::Download).text_color(p.accent_aqua))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(state.tn("content.missing_local", self.missing_tracked.0)),
+                )
+                .child(
+                    button("missing-tracked")
                         .primary()
                         .label(state.t("action.show"))
                         .on_click(move |_, _, cx| show(cx)),
@@ -523,6 +555,9 @@ impl Render for OverviewTab {
                     .pt(u(8.0))
                     .pb(u(32.0))
                     .gap(u(28.0))
+                    .when(self.missing_tracked.0 > 0, |page| {
+                        page.child(self.missing_tracked_card(state))
+                    })
                     .when(self.missing_files > 0, |page| page.child(self.missing_files_card(state)))
                     .children(self.pack.as_ref().map(|pack| self.pack_card(state, pack)))
                     .child(div().flex().items_start().gap(u(24.0)).child(worlds).child(folders))

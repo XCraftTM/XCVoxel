@@ -119,9 +119,71 @@ impl ContentItem {
         pack_format::releases_for(self.kind, self.pack_formats()?)
     }
 
-    /// Whether the game takes a pack without a warning. `None` where that is not known.
+    /// The Minecraft version ranges a mod declares it needs, if any.
+    pub fn mc_requirement(&self) -> Option<String> {
+        if self.kind != ContentKind::Mod {
+            return None;
+        }
+        let ranges: Vec<&str> = self
+            .meta
+            .as_ref()?
+            .dependencies
+            .iter()
+            .filter(|dep| dep.id == "minecraft" && dep.kind == DependencyKind::Required)
+            .flat_map(|dep| dep.versions.iter().map(String::as_str))
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && *r != "*" && !r.contains("${"))
+            .collect();
+        (!ranges.is_empty()).then(|| ranges.join(", "))
+    }
+
+    /// Whether the game takes a mod or pack without a version mismatch. `None` where not known.
     pub fn fits(&self, mc_version: &str) -> Option<bool> {
+        if self.kind == ContentKind::Mod {
+            let meta = self.meta.as_ref()?;
+            let is_real = |r: &String| {
+                let r = r.trim();
+                !r.is_empty() && r != "*" && !r.contains("${")
+            };
+            let mut has_required = false;
+            let mut required_ok = true;
+            for dep in meta.dependencies.iter().filter(|dep| dep.id == "minecraft") {
+                if !dep.versions.iter().any(is_real) {
+                    continue;
+                }
+                match dep.kind {
+                    DependencyKind::Conflict if dep.accepts(mc_version) => return Some(false),
+                    DependencyKind::Required => {
+                        has_required = true;
+                        required_ok &= dep.accepts(mc_version);
+                    }
+                    _ => {}
+                }
+            }
+            return has_required.then_some(required_ok);
+        }
         pack_format::fits(self.kind, self.pack_formats()?, mc_version)
+    }
+
+    /// Whether a mod targets the instance's mod loader. `None` where not applicable or unknown.
+    pub fn fits_loader(&self, loader: LoaderKind) -> Option<bool> {
+        if self.kind != ContentKind::Mod {
+            return None;
+        }
+        let accepted = loader.compatible_mod_loaders();
+        if accepted.is_empty() {
+            return None;
+        }
+        let meta = self.meta.as_ref()?;
+        if meta.loaders.is_empty() {
+            return None;
+        }
+        Some(meta.loaders.iter().any(|l| accepted.contains(l)))
+    }
+
+    /// Whether a mod or pack is known not to fit the instance's Minecraft version or loader.
+    pub fn is_incompatible(&self, mc_version: &str, loader: LoaderKind) -> bool {
+        self.fits(mc_version) == Some(false) || self.fits_loader(loader) == Some(false)
     }
 }
 
@@ -348,6 +410,12 @@ pub enum ContentProblem {
         name: String,
         file: String,
     },
+    /// The mod declares a Minecraft version range that does not include the instance's version.
+    WrongMinecraft {
+        name: String,
+        file: String,
+        required: String,
+    },
 }
 
 /// Ids that are not files in the `mods` folder.
@@ -366,8 +434,13 @@ const BUILTIN_IDS: [&str; 12] = [
     "javafml",
 ];
 
-/// Check enabled mods for missing dependencies, conflicts, duplicates and wrong loaders.
-pub fn find_problems(items: &[ContentItem], loader: LoaderKind) -> Vec<ContentProblem> {
+/// Check enabled mods for missing dependencies, conflicts, duplicates, wrong loaders and
+/// incompatible Minecraft versions.
+pub fn find_problems(
+    items: &[ContentItem],
+    loader: LoaderKind,
+    mc_version: &str,
+) -> Vec<ContentProblem> {
     let enabled: Vec<(&ContentItem, &ModMetadata)> = items
         .iter()
         .filter(|item| item.enabled && item.kind == ContentKind::Mod)
@@ -400,10 +473,21 @@ pub fn find_problems(items: &[ContentItem], loader: LoaderKind) -> Vec<ContentPr
     let accepted = loader.compatible_mod_loaders();
     let mut reported = HashSet::new();
     for (item, meta) in &enabled {
-        if !accepted.is_empty() && !meta.loaders.iter().any(|loader| accepted.contains(loader)) {
+        if !accepted.is_empty()
+            && !meta.loaders.is_empty()
+            && !meta.loaders.iter().any(|loader| accepted.contains(loader))
+        {
             problems.push(ContentProblem::WrongLoader {
                 name: meta.name.clone(),
                 file: item.file_name.clone(),
+            });
+            continue;
+        }
+        if item.fits(mc_version) == Some(false) {
+            problems.push(ContentProblem::WrongMinecraft {
+                name: meta.name.clone(),
+                file: item.file_name.clone(),
+                required: item.mc_requirement().unwrap_or_default(),
             });
             continue;
         }
@@ -533,7 +617,7 @@ mod tests {
         add_mod(&game, "bad-copy.jar", r#"{"id": "bad", "name": "Bad", "version": "2"}"#);
         add_mod(&game, "off.jar.disabled", r#"{"id": "off", "depends": {"missing": "*"}}"#);
 
-        let problems = find_problems(&scan(&tmp), LoaderKind::Fabric);
+        let problems = find_problems(&scan(&tmp), LoaderKind::Fabric, "1.21.4");
         let has = |check: fn(&ContentProblem) -> bool| problems.iter().any(check);
         assert_eq!(problems.len(), 4, "{problems:?}");
         assert!(has(|p| matches!(p, ContentProblem::Duplicate { files, .. } if files.len() == 2)));
@@ -541,8 +625,65 @@ mod tests {
         assert!(has(|p| matches!(p, ContentProblem::WrongVersion { id, .. } if id == "lib")));
         assert!(has(|p| matches!(p, ContentProblem::Conflict { second, .. } if second == "bad")));
 
-        let on_forge = find_problems(&scan(&tmp), LoaderKind::Forge);
+        let on_forge = find_problems(&scan(&tmp), LoaderKind::Forge, "1.21.4");
         assert!(on_forge.iter().any(|p| matches!(p, ContentProblem::WrongLoader { .. })));
+    }
+
+    #[test]
+    fn flags_mods_made_for_another_minecraft_version() {
+        let tmp = TempDir::new().expect("temp dir");
+        let game = tmp.path().join("minecraft");
+        add_mod(
+            &game,
+            "old.jar",
+            r#"{"id": "old", "name": "Old Mod", "version": "1.0",
+                "depends": {"minecraft": "~1.20.1", "missing_old_dep": "*"}}"#,
+        );
+        add_mod(
+            &game,
+            "ok.jar",
+            r#"{"id": "ok", "name": "OK Mod", "version": "2.0",
+                "depends": {"minecraft": ">=1.21 <1.21.5"}}"#,
+        );
+        add_mod(
+            &game,
+            "any.jar",
+            r#"{"id": "any", "name": "Any Mod", "version": "1.0", "depends": {"minecraft": "*"}}"#,
+        );
+        add_mod(
+            &game,
+            "disabled-old.jar.disabled",
+            r#"{"id": "dis", "name": "Disabled Old", "version": "1.0",
+                "depends": {"minecraft": "1.19.4"}}"#,
+        );
+
+        let items = scan(&tmp);
+        let old = items.iter().find(|i| i.title() == "Old Mod").expect("old");
+        let ok = items.iter().find(|i| i.title() == "OK Mod").expect("ok");
+        let any = items.iter().find(|i| i.title() == "Any Mod").expect("any");
+        let dis = items.iter().find(|i| i.title() == "Disabled Old").expect("dis");
+
+        assert_eq!(old.fits("1.21.4"), Some(false));
+        assert_eq!(old.fits("1.20.1"), Some(true));
+        assert_eq!(old.mc_requirement().as_deref(), Some("~1.20.1"));
+        assert!(old.is_incompatible("1.21.4", LoaderKind::Fabric));
+        assert!(!old.is_incompatible("1.20.1", LoaderKind::Fabric));
+        assert_eq!(ok.fits("1.21.4"), Some(true));
+        assert_eq!(any.fits("1.21.4"), None);
+        assert_eq!(any.mc_requirement(), None);
+        assert!(dis.is_incompatible("1.21.4", LoaderKind::Fabric));
+
+        // Disabled incompatible mods are marked on their row via `is_incompatible`,
+        // while `find_problems` only reports enabled mods and skips deps of wrong-MC mods.
+        let problems = find_problems(&items, LoaderKind::Fabric, "1.21.4");
+        assert_eq!(
+            problems,
+            vec![ContentProblem::WrongMinecraft {
+                name: "Old Mod".into(),
+                file: "old.jar".into(),
+                required: "~1.20.1".into(),
+            }]
+        );
     }
 
     #[test]

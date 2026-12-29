@@ -74,6 +74,96 @@ impl Launcher {
         ContentKind::ALL.into_iter().flat_map(files).collect()
     }
 
+    /// Tracked entries from `.index` whose files are not on disk (for example after cross-device
+    /// sync before store files have been downloaded on this machine).
+    pub fn missing_tracked(&self, inst: &InstanceRecord, kind: ContentKind) -> Vec<TrackedFile> {
+        let index = ContentIndex::new(&self.instance_dir(inst));
+        let folder = self.game_dir(inst).join(kind.dir_name());
+        index
+            .list(kind)
+            .into_iter()
+            .filter(|file| {
+                let name = enabled_name(&file.file_name);
+                let disabled = format!("{name}{DISABLED_SUFFIX}");
+                !folder.join(name).exists() && !folder.join(disabled).exists()
+            })
+            .collect()
+    }
+
+    /// Number of tracked files missing locally across mods, resource packs, shaders and data packs.
+    pub fn missing_tracked_count(&self, inst: &InstanceRecord) -> usize {
+        ContentKind::ALL.into_iter().map(|kind| self.missing_tracked(inst, kind).len()).sum()
+    }
+
+    /// Remove `.index` entries for files the user does not want to re-download.
+    pub fn forget_missing_tracked(
+        &self,
+        inst: &InstanceRecord,
+        kind: ContentKind,
+        files: &[TrackedFile],
+    ) -> AppResult<()> {
+        let index = ContentIndex::new(&self.instance_dir(inst));
+        for file in files {
+            index.remove(kind, &file.file_name)?;
+            index.forget_previous(kind, file, None)?;
+        }
+        Ok(())
+    }
+
+    /// Plan downloading missing tracked files from their stores. Uses the exact recorded version
+    /// when still compatible with the instance, otherwise falls back to the newest compatible one.
+    pub async fn plan_restore_tracked(
+        &self,
+        inst: &InstanceRecord,
+        kind: ContentKind,
+        files: Vec<TrackedFile>,
+    ) -> AppResult<InstallPlan> {
+        let target = target_of(inst);
+        let content_type = kind.content_type();
+        let registry = self.registry();
+        let resolve = |file: TrackedFile| {
+            let (registry, target) = (registry.clone(), target.clone());
+            async move {
+                let label =
+                    if file.name.is_empty() { file.file_name.clone() } else { file.name.clone() };
+                let Ok(store) = registry.get(&file.store_id) else {
+                    return Ok(Err(label));
+                };
+                let summary = match store.project(&file.project_id).await {
+                    Ok(details) => details.summary,
+                    Err(_) => {
+                        ProjectSummary::new(&file.store_id, &file.project_id, &label, content_type)
+                    }
+                };
+                if let Ok(version) = store.version(&file.project_id, &file.version_id).await
+                    && target.accepts(&version, content_type)
+                {
+                    return Ok(Ok((summary, version)));
+                }
+                match store.versions(&file.project_id, content_type, &target).await {
+                    Ok(versions) => match xcvoxel_store::resolve::pick(versions) {
+                        Some(version) => Ok(Ok((summary, version))),
+                        None => Ok(Err(summary.title)),
+                    },
+                    Err(xcvoxel_store::StoreError::NotFound(_)) => Ok(Err(summary.title)),
+                    Err(err) => Err(AppError::from(err)),
+                }
+            }
+        };
+        let mut results = stream::iter(files).map(resolve).buffered(VERSION_REQUESTS);
+        let (mut wanted, mut unresolved) = (Vec::new(), Vec::new());
+        while let Some(res) = results.next().await {
+            match res? {
+                Ok(pair) => wanted.push(pair),
+                Err(name) => unresolved.push(Unresolved { name, needed_by: String::new() }),
+            }
+        }
+        let installed = self.tracked_files(inst);
+        let mut plan = plan_install(&registry, wanted, &target, &installed).await?;
+        plan.unresolved.append(&mut unresolved);
+        Ok(plan)
+    }
+
     /// The newest version of a project, for an instance if there is one.
     pub async fn newest_version(
         &self,
@@ -419,6 +509,25 @@ mod tests {
         launcher.remove_content(&inst, mods, Deletion::Final).await.expect("remove");
         assert_eq!(names(), ["on.jar"]);
         assert_eq!(index.get(ContentKind::Mod, "off.jar"), None);
+
+        // `gone.jar` stayed in `.index` without a file on disk: detected as missing and forgettable.
+        let missing = launcher.missing_tracked(&inst, ContentKind::Mod);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].file_name, "gone.jar");
+        assert_eq!(launcher.missing_tracked_count(&inst), 1);
+
+        // Restoring an entry whose store is unavailable reports it cleanly as unresolved.
+        let plan = launcher
+            .plan_restore_tracked(&inst, ContentKind::Mod, missing.clone())
+            .await
+            .expect("plan");
+        assert!(plan.items.is_empty());
+        assert_eq!(plan.unresolved.len(), 1);
+        assert_eq!(plan.unresolved[0].name, "gone.jar");
+
+        launcher.forget_missing_tracked(&inst, ContentKind::Mod, &missing).expect("forget");
+        assert!(launcher.missing_tracked(&inst, ContentKind::Mod).is_empty());
+        assert_eq!(launcher.missing_tracked_count(&inst), 0);
     }
 
     #[tokio::test]

@@ -709,10 +709,29 @@ impl XcVoxelShell {
         build: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let result = backend::launcher(cx).change_version(id, mc_version, loader, build);
-        self.state.check(result);
+        let before = self.state.instance(id).map(|inst| (inst.mc_version.clone(), inst.loader));
+        let launcher = backend::launcher(cx);
+        let result = launcher.change_version(id, mc_version, loader, build);
+        let updated = self.state.check(result);
         self.state.refresh_instances();
         self.files_changed(cx);
+        if let (Some((old_mc, old_loader)), Some(inst)) = (before, updated)
+            && (old_mc != inst.mc_version || old_loader != inst.loader)
+            && inst.loader != LoaderKind::Vanilla
+        {
+            let mods_dir =
+                launcher.game_dir(&inst).join(xcvoxel_instance::ContentKind::Mod.dir_name());
+            let has_mods = std::fs::read_dir(&mods_dir).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            });
+            if has_mods {
+                self.open_instance(
+                    &inst.id,
+                    InstanceTab::Content(xcvoxel_instance::ContentKind::Mod),
+                    cx,
+                );
+            }
+        }
     }
 
     pub fn delete_files(

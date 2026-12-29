@@ -113,6 +113,13 @@ fn problem_text(problem: &ContentProblem) -> String {
         ContentProblem::WrongLoader { name, file } => {
             format!("{name} ({file}) is made for another mod loader")
         }
+        ContentProblem::WrongMinecraft { name, file, required } => {
+            if required.is_empty() {
+                format!("{name} ({file}) is made for another Minecraft version")
+            } else {
+                format!("{name} ({file}) requires Minecraft {required}")
+            }
+        }
     }
 }
 
@@ -142,10 +149,12 @@ pub async fn show_instance(launcher: &Launcher, name: &str) -> AppResult<Value> 
             })
             .collect();
         let mods = launcher.scan_content(&scanned, ContentKind::Mod);
-        let problems = find_problems(&mods, scanned.loader);
+        let problems = find_problems(&mods, scanned.loader, &scanned.mc_version);
         let manual = launcher.manual_downloads(&scanned);
+        let missing_local = launcher.missing_tracked_count(&scanned);
         Ok(json!({
             "content": counts,
+            "missingLocalFiles": missing_local,
             "problems": problems.iter().map(problem_text).collect::<Vec<_>>(),
             "browserDownloads": manual
                 .iter()

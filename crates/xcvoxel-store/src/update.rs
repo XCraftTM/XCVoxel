@@ -163,6 +163,18 @@ pub async fn find_updates(
     updates.sort_by_key(|update| update.tracked.name.to_lowercase());
 
     let updated: HashSet<String> = updates.iter().map(|update| update.file_name.clone()).collect();
+    // An enabled mod that does not even fit the target Minecraft version or loader (for example
+    // right after changing an instance's MC version) must not hold back updates for other mods.
+    let compatible_for_target = |other: &&ContentItem| {
+        let mc_ok = target.mc_version.as_deref().is_none_or(|mc| other.fits(mc) != Some(false));
+        let loader_ok = target.loaders.is_empty()
+            || other.meta.as_ref().is_none_or(|meta| {
+                meta.loaders.is_empty() || meta.loaders.iter().any(|l| target.loaders.contains(l))
+            });
+        mc_ok && loader_ok
+    };
+    let compatible_items: Vec<ContentItem> =
+        items.iter().filter(compatible_for_target).cloned().collect();
     let mut found = ContentUpdates { errors, ..ContentUpdates::default() };
     for mut update in updates {
         let Some(item) = items.iter().find(|item| item.file_name == update.file_name) else {
@@ -170,12 +182,14 @@ pub async fn find_updates(
         };
         // A mod that gets an update itself is expected to follow.
         let blocked_by = match new_version(item, &update.version) {
-            Some(version) => broken_by_update(items, item, &version)
+            Some(version) => broken_by_update(&compatible_items, item, &version)
                 .filter(|other| !updated.contains(&other.file_name)),
             None => None,
         };
         if let Some(other) = blocked_by {
-            match older_update(registry, items, item, &update, content_type, target).await {
+            match older_update(registry, &compatible_items, item, &update, content_type, target)
+                .await
+            {
                 Some(version) => update.version = version,
                 None => {
                     found.held_back.insert(update.file_name, other.title().to_string());
@@ -449,6 +463,35 @@ mod tests {
 
         let found = look(&["lib0.9.0", "lib0.8.2", "lib0.8.1"]).await;
         assert_eq!(found.updates[0].version.id, "lib0.8.2");
+        assert!(found.held_back.is_empty());
+
+        // After upgrading the instance to a newer Minecraft version, a mod stuck on an old MC
+        // version must not hold back updates of other mods.
+        let old_mc_mod = ModMetadata {
+            dependencies: vec![
+                ModDependency {
+                    id: "minecraft".into(),
+                    versions: vec!["~1.20.1".into()],
+                    kind: xcvoxel_instance::DependencyKind::Required,
+                },
+                ModDependency {
+                    id: "lib".into(),
+                    versions: vec!["0.8.x".into()],
+                    kind: xcvoxel_instance::DependencyKind::Required,
+                },
+            ],
+            ..meta("stuck", "1")
+        };
+        let upgraded_items = [
+            with_meta(item(&tmp, "lib", "lib0.8.1", false), meta("lib", "0.8.1")),
+            with_meta(item(&tmp, "stuck", "stuck1", false), old_mc_mod),
+        ];
+        let mut store = FakeStore::new("one");
+        store.versions = vec![named("lib0.9.0"), named("lib0.8.1")];
+        let registry = StoreRegistry::new(vec![Arc::new(store)]);
+        let found = find_updates(&registry, &upgraded_items, ContentType::Mod, &target).await;
+        assert_eq!(found.updates.len(), 1);
+        assert_eq!(found.updates[0].version.id, "lib0.9.0");
         assert!(found.held_back.is_empty());
     }
 }
