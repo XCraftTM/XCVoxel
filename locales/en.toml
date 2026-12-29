@@ -1007,8 +1007,6 @@ name = "English"
 "setup.theme_hint" = "You can change this in the settings at any time."
 "setup.account" = "Who is playing?"
 "setup.account_hint" = "XCVoxel needs the Microsoft account that owns Minecraft: Java Edition."
-"setup.look_around" = "Look around without an account"
-"setup.look_around_hint" = "Games only start after the approval."
 
 "accounts.code_title" = "Scan it with your phone, or open the page here"
 "accounts.code_hint" = "Enter this code on {page}."

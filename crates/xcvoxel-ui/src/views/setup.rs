@@ -41,7 +41,7 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
                 )
                 .into_any_element(),
         ),
-        Account => ("setup.account", "setup.account_hint", account(state, cx)),
+        Account => ("setup.account", "setup.account_hint", sign_in(state, cx).into_any_element()),
     };
 
     let go = |id: &'static str, label: &str, to: SetupStep, cx: &mut Context<XcVoxelShell>| {
@@ -146,18 +146,4 @@ fn languages(state: &LauncherState, cx: &mut Context<XcVoxelShell>) -> AnyElemen
             .on_click(cx.listener(move |this, _, window, cx| this.set_locale(&code, window, cx)))
     });
     v_flex().gap(u(10.0)).children(entries).into_any_element()
-}
-
-fn account(state: &LauncherState, cx: &mut Context<XcVoxelShell>) -> AnyElement {
-    let look_around = state.not_approved.then(|| {
-        h_flex()
-            .gap(u(14.0))
-            .child(
-                button("look-around")
-                    .label(state.t("setup.look_around"))
-                    .on_click(cx.listener(|this, _, _, cx| this.look_around(cx))),
-            )
-            .child(hint(state.t("setup.look_around_hint"), state.palette))
-    });
-    v_flex().gap(u(20.0)).child(sign_in(state, cx)).children(look_around).into_any_element()
 }

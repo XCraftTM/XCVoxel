@@ -290,9 +290,9 @@ sequenceDiagram
 ```
 
 > [!IMPORTANT]
-> **Mojang has to approve the app** ([`aka.ms/mce-reviewappid`](https://aka.ms/mce-reviewappid))
-> XCVoxel has its own registration at Microsoft Entra, and its client id is part of the source code, as it is not a secret. Until Mojang has approved it, the last step (`login_with_xbox`) is answered with *Invalid app registration*, and the launcher explains that.
-> - Forks have to register their own app and set `XCVOXEL_MSA_CLIENT_ID` at compile time.
+> **Mojang approval** ([`aka.ms/mce-reviewappid`](https://aka.ms/mce-reviewappid))
+> XCVoxel has its own registration at Microsoft Entra, approved by Mojang, and its client id is part of the source code, as it is not a secret.
+> - Forks have to register their own app, have it approved by Mojang, and set `XCVOXEL_MSA_CLIENT_ID` at compile time.
 > - Client ids of other launchers are never used.
 > - The rules of that review: the game has to be owned and the player signed in before anything starts, whatever the server allows. Therefore there are no offline accounts, and none will be added. Without the internet, the last sign-in counts.
 
@@ -492,7 +492,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Diagnosis of logs and crash reports, also those of Java itself: cause, suspicious mods with reasons, changes since the last good game, messages in groups.
 
 ### Open
-- [ ] Approval of the client id by Mojang. The Microsoft sign-in can only be tested to its end after that. Until then, the setup lets people look around without an account after Mojang's refusal. This has to go with the approval: `waits_for_approval` in the configuration and everything that uses it.
+- [x] Approval of the client id by Mojang. Microsoft sign-in works end-to-end and the temporary `waits_for_approval` setup bypass has been removed.
 - [ ] Games on a real Mac. The launcher was used on macOS, and games start there up to their window, but GitHub's computers have no graphics card for more.
 
 ### Measured

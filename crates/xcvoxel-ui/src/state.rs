@@ -293,8 +293,6 @@ pub struct LauncherState {
     pub device_code_prompt: Option<DeviceCodePrompt>,
     pub auth_in_progress: bool,
     pub auth_error: Option<String>,
-    /// The sign-in only failed because Mojang has not approved the launcher yet.
-    pub not_approved: bool,
     /// Where the setup is, while it [is needed](Self::needs_setup).
     pub setup: SetupStep,
 
@@ -369,7 +367,6 @@ impl LauncherState {
             device_code_prompt: None,
             auth_in_progress: false,
             auth_error: None,
-            not_approved: false,
             setup,
             update: None,
             update_check: UpdateCheck::NotYet,
@@ -983,7 +980,7 @@ impl LauncherState {
 
     /// Nobody uses the launcher without an account.
     pub fn needs_setup(&self) -> bool {
-        self.accounts.is_empty() && !self.config.waits_for_approval
+        self.accounts.is_empty()
     }
 
     pub fn active_account(&self) -> Option<&AccountRecord> {
