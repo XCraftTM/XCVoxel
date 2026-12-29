@@ -1,6 +1,6 @@
 //! Share an instance as a pack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -24,21 +24,30 @@ const MRPACK_HOSTS: [&str; 4] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Mrpack,
+    CurseForge,
     Prism,
     Packwiz,
     XcvPack,
 }
 
 impl ExportFormat {
-    pub const ALL: [Self; 4] = [Self::Mrpack, Self::XcvPack, Self::Prism, Self::Packwiz];
+    pub const ALL: [Self; 5] =
+        [Self::Mrpack, Self::CurseForge, Self::XcvPack, Self::Prism, Self::Packwiz];
 
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mrpack => "mrpack",
             Self::XcvPack => "xcvpack",
-            Self::Prism | Self::Packwiz => "zip",
+            Self::CurseForge | Self::Prism | Self::Packwiz => "zip",
         }
     }
+}
+
+/// Counts of linked vs. embedded files written into an exported modpack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportSummary {
+    pub linked: usize,
+    pub embedded: usize,
 }
 
 /// The instance to export.
@@ -52,6 +61,9 @@ pub struct ExportSource {
     pub icon: Option<PathBuf>,
     /// `(id, name, address)` of the stores the user has set up.
     pub stores: Vec<(String, String, Option<String>)>,
+    /// Optional CurseForge `(project_id, file_id)` matches keyed by enabled relative path
+    /// (for example `"mods/sodium.jar"`), used by [`ExportFormat::CurseForge`].
+    pub cf_matches: HashMap<String, (u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,17 +158,19 @@ pub fn export_instance(
     source: &ExportSource,
     options: &ExportOptions,
     target: &Path,
-) -> PackResult<()> {
+) -> PackResult<ExportSummary> {
     let files = select_files(source, options)?;
     let settings = InstanceSettings::load(&source.instance_dir)?;
     let mut zip = ZipBuilder::create(target)?;
-    match options.format {
-        ExportFormat::Mrpack => write_mrpack(&mut zip, source, options, &files),
-        ExportFormat::XcvPack => write_xcvpack(&mut zip, source, options, &files, &settings),
-        ExportFormat::Prism => write_prism(&mut zip, source, options, &files, &settings),
-        ExportFormat::Packwiz => write_packwiz(&mut zip, source, options, &files),
-    }?;
-    Ok(zip.finish()?)
+    let summary = match options.format {
+        ExportFormat::Mrpack => write_mrpack(&mut zip, source, options, &files)?,
+        ExportFormat::CurseForge => write_curseforge(&mut zip, source, options, &files, &settings)?,
+        ExportFormat::XcvPack => write_xcvpack(&mut zip, source, options, &files, &settings)?,
+        ExportFormat::Prism => write_prism(&mut zip, source, options, &files, &settings)?,
+        ExportFormat::Packwiz => write_packwiz(&mut zip, source, options, &files)?,
+    };
+    zip.finish()?;
+    Ok(summary)
 }
 
 fn select_files(source: &ExportSource, options: &ExportOptions) -> PackResult<Vec<Selected>> {
@@ -216,7 +230,7 @@ fn write_mrpack(
     source: &ExportSource,
     options: &ExportOptions,
     files: &[Selected],
-) -> PackResult<()> {
+) -> PackResult<ExportSummary> {
     let mut dependencies = BTreeMap::from([("minecraft", source.mc_version.clone())]);
     if let Some(id) = loader_id(source.loader)? {
         let id = match id {
@@ -230,23 +244,30 @@ fn write_mrpack(
         dependencies.insert(id, source.loader_version.clone().unwrap_or_default());
     }
     let mut entries = Vec::new();
+    let mut summary = ExportSummary::default();
     for file in files {
         let url = file.url().filter(|url| MRPACK_HOSTS.iter().any(|host| url.starts_with(host)));
         match url {
-            Some(url) if file.is_original() => entries.push(json!({
-                "path": file.enabled_path(),
-                "hashes": {
-                    "sha1": hash_file(&file.path, HashAlgorithm::Sha1)?,
-                    "sha512": hash_file(&file.path, HashAlgorithm::Sha512)?,
-                },
-                "env": {
-                    "client": if file.is_disabled() { "optional" } else { "required" },
-                    "server": "optional",
-                },
-                "downloads": [url],
-                "fileSize": file.size(),
-            })),
-            _ => zip.add_file(&format!("overrides/{}", file.relative), &file.path)?,
+            Some(url) if file.is_original() => {
+                summary.linked += 1;
+                entries.push(json!({
+                    "path": file.enabled_path(),
+                    "hashes": {
+                        "sha1": hash_file(&file.path, HashAlgorithm::Sha1)?,
+                        "sha512": hash_file(&file.path, HashAlgorithm::Sha512)?,
+                    },
+                    "env": {
+                        "client": if file.is_disabled() { "optional" } else { "required" },
+                        "server": "optional",
+                    },
+                    "downloads": [url],
+                    "fileSize": file.size(),
+                }));
+            }
+            _ => {
+                summary.embedded += 1;
+                zip.add_file(&format!("overrides/{}", file.relative), &file.path)?;
+            }
         }
     }
     let index = json!({
@@ -259,7 +280,71 @@ fn write_mrpack(
         "dependencies": dependencies,
     });
     zip.add_bytes("modrinth.index.json", &json_bytes(&index)?)?;
-    add_icon(zip, source, "icon.png")
+    add_icon(zip, source, "icon.png")?;
+    Ok(summary)
+}
+
+fn write_curseforge(
+    zip: &mut ZipBuilder,
+    source: &ExportSource,
+    options: &ExportOptions,
+    files: &[Selected],
+    settings: &InstanceSettings,
+) -> PackResult<ExportSummary> {
+    let mut mod_loaders = Vec::new();
+    if let Some(id) = loader_id(source.loader)? {
+        if id == "liteloader" {
+            return Err(PackError::Invalid("this format does not know LiteLoader".into()));
+        }
+        let ver = source.loader_version.as_deref().unwrap_or("recommended");
+        mod_loaders.push(json!({
+            "id": format!("{id}-{ver}"),
+            "primary": true,
+        }));
+    }
+    let mut manifest_files = Vec::new();
+    let mut summary = ExportSummary::default();
+    for file in files {
+        let tracked_cf = file
+            .tracked
+            .as_ref()
+            .filter(|t| t.store_id == "curseforge" && file.is_original())
+            .and_then(|t| {
+                Some((t.project_id.parse::<u32>().ok()?, t.version_id.parse::<u32>().ok()?))
+            });
+        let cf_id = tracked_cf.or_else(|| source.cf_matches.get(file.enabled_path()).copied());
+        if let Some((project_id, file_id)) = cf_id {
+            summary.linked += 1;
+            manifest_files.push(json!({
+                "projectID": project_id,
+                "fileID": file_id,
+                "required": !file.is_disabled(),
+            }));
+        } else {
+            summary.embedded += 1;
+            zip.add_file(&format!("overrides/{}", file.relative), &file.path)?;
+        }
+    }
+    let mut minecraft = serde_json::Map::new();
+    minecraft.insert("version".into(), json!(source.mc_version));
+    minecraft.insert("modLoaders".into(), json!(mod_loaders));
+    if let Some(memory) = &settings.game.memory
+        && memory.max_mb > 0
+    {
+        minecraft.insert("recommendedRam".into(), json!(memory.max_mb));
+    }
+    let manifest = json!({
+        "minecraft": minecraft,
+        "manifestType": "minecraftModpack",
+        "manifestVersion": 1,
+        "name": options.name,
+        "version": options.version,
+        "author": "",
+        "files": manifest_files,
+        "overrides": "overrides",
+    });
+    zip.add_bytes("manifest.json", &json_bytes(&manifest)?)?;
+    Ok(summary)
 }
 
 fn write_xcvpack(
@@ -268,14 +353,17 @@ fn write_xcvpack(
     options: &ExportOptions,
     files: &[Selected],
     settings: &InstanceSettings,
-) -> PackResult<()> {
+) -> PackResult<ExportSummary> {
     let mut entries = Vec::new();
     let mut stores: Vec<StoreRef> = Vec::new();
+    let mut summary = ExportSummary::default();
     for file in files {
         let Some(tracked) = file.tracked.as_ref().filter(|_| file.is_original()) else {
+            summary.embedded += 1;
             zip.add_file(&format!("overrides/{}", file.relative), &file.path)?;
             continue;
         };
+        summary.linked += 1;
         let store = StoreRef { id: tracked.store_id.clone(), name: String::new(), url: None };
         let known = source.stores.iter().find(|(id, ..)| *id == store.id);
         if stores.iter().all(|other| other.id != store.id) {
@@ -325,7 +413,8 @@ fn write_xcvpack(
             zip.add_dir(&format!("instance/{folder}/"), &path)?;
         }
     }
-    add_icon(zip, source, "icon.png")
+    add_icon(zip, source, "icon.png")?;
+    Ok(summary)
 }
 
 fn write_prism(
@@ -334,7 +423,7 @@ fn write_prism(
     options: &ExportOptions,
     files: &[Selected],
     settings: &InstanceSettings,
-) -> PackResult<()> {
+) -> PackResult<ExportSummary> {
     let mut components = Vec::new();
     if let Some(version) = &settings.lwjgl_version {
         let uid = if version.starts_with('2') { "org.lwjgl" } else { "org.lwjgl3" };
@@ -400,7 +489,8 @@ fn write_prism(
             zip.add_dir(&format!("{folder}/"), &path)?;
         }
     }
-    add_icon(zip, source, "xcvoxel_icon.png")
+    add_icon(zip, source, "xcvoxel_icon.png")?;
+    Ok(ExportSummary { linked: 0, embedded: files.len() })
 }
 
 fn write_packwiz(
@@ -408,13 +498,15 @@ fn write_packwiz(
     source: &ExportSource,
     options: &ExportOptions,
     files: &[Selected],
-) -> PackResult<()> {
+) -> PackResult<ExportSummary> {
     let sha256 = |bytes: &[u8]| xcvoxel_net::hash_bytes(bytes, HashAlgorithm::Sha256);
     let mut index = Vec::new();
+    let mut summary = ExportSummary::default();
     for file in files {
         let tracked = file.tracked.as_ref().filter(|_| file.is_original());
         let link = tracked.zip(file.url());
         let Some((tracked, url)) = link else {
+            summary.embedded += 1;
             zip.add_file(&file.relative, &file.path)?;
             index.push(toml::toml! {
                 file = (file.relative.clone())
@@ -422,6 +514,7 @@ fn write_packwiz(
             });
             continue;
         };
+        summary.linked += 1;
         let mut meta = toml::Table::new();
         meta.insert("name".into(), tracked.name.clone().into());
         meta.insert("filename".into(), tracked.file_name.clone().into());
@@ -491,7 +584,8 @@ fn write_packwiz(
     );
     pack.insert("versions".into(), toml::Value::Table(versions));
     let pack = toml::to_string(&pack).map_err(|err| PackError::Invalid(err.to_string()))?;
-    Ok(zip.add_bytes("pack.toml", pack.as_bytes())?)
+    zip.add_bytes("pack.toml", pack.as_bytes())?;
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -549,6 +643,7 @@ mod tests {
             loader_version: Some("21.1.51".into()),
             icon: None,
             stores: vec![("modrinth".into(), "Modrinth".into(), None)],
+            cf_matches: HashMap::from([("mods/known.jar".into(), (238222, 500001))]),
         };
         let suggested = suggested_files(&game);
         assert_eq!(suggested, [("config".to_string(), true), ("mods".to_string(), true)]);
@@ -562,14 +657,30 @@ mod tests {
                 selected: vec!["mods".into(), "config".into()],
             };
             let target = tmp.path().join(format!("{format:?}.{}", format.extension()));
-            export_instance(&source, &options, &target).expect("export");
+            let summary = export_instance(&source, &options, &target).expect("export");
             let expected = match format {
                 ExportFormat::Mrpack => PackFormat::Modrinth,
+                ExportFormat::CurseForge => PackFormat::CurseForge,
                 ExportFormat::Prism => PackFormat::Prism,
                 ExportFormat::Packwiz => PackFormat::Packwiz,
                 ExportFormat::XcvPack => PackFormat::XcvPack,
             };
             assert_eq!(detect_format(&target), Some(expected));
+            if format == ExportFormat::CurseForge {
+                assert_eq!(summary.linked, 1);
+                assert_eq!(summary.embedded, 4);
+                let mut zip = xcvoxel_core::ZipReader::open(&target).expect("zip");
+                let raw = zip.read("manifest.json").expect("manifest");
+                let manifest: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+                assert_eq!(manifest["minecraft"]["version"], "1.21.1");
+                assert_eq!(manifest["minecraft"]["modLoaders"][0]["id"], "neoforge-21.1.51");
+                assert_eq!(manifest["files"][0]["projectID"], 238222);
+                assert_eq!(manifest["files"][0]["fileID"], 500001);
+                assert!(zip.contains("overrides/mods/local.jar"));
+                assert!(zip.contains("overrides/config/a.toml"));
+                assert!(!zip.contains("overrides/mods/known.jar"));
+                continue;
+            }
             let pack = read_pack(&target, &StoreRegistry::default()).await.expect("read");
             assert_eq!(pack.plan.name, "My \"Pack\"");
             assert_eq!(pack.plan.loader, LoaderKind::NeoForge);

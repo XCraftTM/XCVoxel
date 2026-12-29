@@ -71,6 +71,7 @@ pub fn open(shell: &Entity<XcVoxelShell>, id: &str, window: &mut Window, cx: &mu
 fn format_name(format: ExportFormat) -> &'static str {
     match format {
         ExportFormat::Mrpack => "Modrinth",
+        ExportFormat::CurseForge => "CurseForge",
         ExportFormat::XcvPack => "XCVoxel",
         ExportFormat::Prism => "Prism",
         ExportFormat::Packwiz => "packwiz",
@@ -80,6 +81,7 @@ fn format_name(format: ExportFormat) -> &'static str {
 fn format_hint(format: ExportFormat) -> &'static str {
     match format {
         ExportFormat::Mrpack => "export.about_mrpack",
+        ExportFormat::CurseForge => "export.about_curseforge",
         ExportFormat::XcvPack => "export.about_xcvpack",
         ExportFormat::Prism => "export.about_prism",
         ExportFormat::Packwiz => "export.about_packwiz",
@@ -105,7 +107,8 @@ impl ExportForm {
             summary: self.summary.read(cx).value().trim().to_string(),
             selected: files.selected(),
         };
-        let suggestion = file_name(&options.name, &options.version, options.format);
+        let format = options.format;
+        let suggestion = file_name(&options.name, &options.version, format);
         let folder = backend::launcher(cx).download_folder().unwrap_or_default();
         let (shell, inst) = (self.shell.clone(), self.inst.clone());
         pick_target(&folder, &suggestion, window, cx, move |target, window, cx| {
@@ -119,9 +122,19 @@ impl ExportForm {
                     |launcher, _| async move {
                         launcher.export_instance(&inst, options, target).await
                     },
-                    move |shell, (), _, cx| {
+                    move |shell, summary, _, cx| {
                         let title = shell.state.t("export.done");
-                        let detail = shown.display().to_string();
+                        let detail = if format == ExportFormat::CurseForge {
+                            let linked = summary.linked.to_string();
+                            let embedded = summary.embedded.to_string();
+                            let counts = shell.state.tf(
+                                "export.cf_summary",
+                                &[("linked", &linked), ("embedded", &embedded)],
+                            );
+                            format!("{counts} · {}", shown.display())
+                        } else {
+                            shown.display().to_string()
+                        };
                         shell.state.notify(NoticeKind::Success, title, Some(detail));
                         cx.reveal_path(&shown);
                     },
@@ -215,13 +228,16 @@ impl Render for ExportForm {
             Some(files) => self.file_rows(files, cx).into_any_element(),
             None => div().h(u(230.0)).child(skeleton::rows(5, 44.0, 0.0, p)).into_any_element(),
         };
+        let cf_no_key = self.format == ExportFormat::CurseForge
+            && !backend::launcher(cx).has_curseforge_store();
         form_body()
             .child(
                 v_flex()
                     .items_start()
                     .gap(u(8.0))
                     .child(segmented("format", formats, selected, p, pick_format))
-                    .child(hint(state.t(format_hint(self.format)), p)),
+                    .child(hint(state.t(format_hint(self.format)), p))
+                    .when(cf_no_key, |el| el.child(hint(state.t("export.cf_no_key_hint"), p))),
             )
             .child(
                 h_flex()

@@ -1,6 +1,6 @@
 //! Worlds and servers of an instance.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity, ExternalPaths, FontWeight,
-    HighlightStyle, Image, ImageFormat, SharedString, StyledText, Task, Window, div, rgb,
+    Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, HighlightStyle,
+    Image, ImageFormat, SharedString, StyledText, Task, Window, div, rgb,
 };
 use xcvoxel_app::AppError;
 use xcvoxel_core::{InstanceRecord, McVersion};
@@ -750,10 +750,6 @@ fn delete_world(
     confirm(title, body, ok, cancel, on_confirm, window, cx);
 }
 
-fn is_archive(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-}
-
 impl Render for WorldsTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
@@ -811,25 +807,15 @@ impl Render for WorldsTab {
             )
         };
 
-        v_flex()
-            .id("worlds")
-            .size_full()
-            .overflow_y_scrollbar()
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.accent_aqua_soft))
-            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                for file in dropped.paths().iter().filter(|path| is_archive(path)) {
-                    this.import(file.clone(), window, cx);
-                }
-            }))
-            .child(
-                v_flex()
-                    .min_h_full()
-                    .px(u(28.0))
-                    .pt(u(8.0))
-                    .pb(u(32.0))
-                    .gap(u(14.0))
-                    .child(h_flex().justify_between().child(switch).child(actions))
-                    .child(div().flex_1().child(list)),
-            )
+        v_flex().id("worlds").size_full().overflow_y_scrollbar().child(
+            v_flex()
+                .min_h_full()
+                .px(u(28.0))
+                .pt(u(8.0))
+                .pb(u(32.0))
+                .gap(u(14.0))
+                .child(h_flex().justify_between().child(switch).child(actions))
+                .child(div().flex_1().child(list)),
+        )
     }
 }

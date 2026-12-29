@@ -233,8 +233,42 @@ pub fn backup_world(world: &Path, target: &Path) -> InstanceResult<()> {
     Ok(zip.finish()?)
 }
 
-/// Unpack a world from a backup or a download into `saves/`. Returns its folder.
+/// Whether `path` points to a Minecraft world directory or a ZIP archive containing `level.dat`.
+pub fn is_world_path(path: &Path) -> bool {
+    if path.is_dir() {
+        return path.join("level.dat").is_file();
+    }
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+        return false;
+    }
+    let Ok(zip) = ZipReader::open(path) else {
+        return false;
+    };
+    zip.files().any(|name| name == "level.dat" || name.ends_with("/level.dat"))
+}
+
+/// Copy an unzipped world folder containing `level.dat` into `saves/`. Returns its folder.
+pub fn import_world_folder(folder: &Path, game_dir: &Path) -> InstanceResult<PathBuf> {
+    if !folder.is_dir() || !folder.join("level.dat").is_file() {
+        return Err(InstanceError::Nbt {
+            path: folder.to_path_buf(),
+            message: "the folder contains no world".to_string(),
+        });
+    }
+    let wanted = folder_name(folder);
+    let saves = game_dir.join("saves");
+    let target = saves.join(free_folder(&saves, &wanted));
+    let copied = copy_game_dir(folder, &target).map_err(InstanceError::from).map(|()| {
+        let _ = fs::remove_file(target.join("session.lock"));
+    });
+    all_or_nothing(target, copied)
+}
+
+/// Unpack or copy a world from a ZIP backup or an unzipped folder into `saves/`. Returns its folder.
 pub fn import_world(archive: &Path, game_dir: &Path) -> InstanceResult<PathBuf> {
+    if archive.is_dir() {
+        return import_world_folder(archive, game_dir);
+    }
     let mut zip = ZipReader::open(archive)?;
     let level = zip
         .files()
@@ -386,7 +420,24 @@ mod tests {
         let mut builder = ZipBuilder::create(&zip).expect("create");
         builder.add_bytes("readme.txt", b"x").expect("add");
         builder.finish().expect("finish");
+        assert!(!is_world_path(&zip));
         assert!(import_world(&zip, tmp.path()).is_err());
         assert!(!tmp.path().join("saves").exists());
+    }
+
+    #[test]
+    fn unzipped_world_folders_are_detected_and_imported() {
+        let tmp = TempDir::new().expect("temp dir");
+        let src = tmp.path().join("DroppedWorld");
+        nbt::write_file(&src.join("level.dat"), &nbt!({"Data": {"LevelName": "Dropped"}}), true)
+            .expect("level");
+        fs::write(src.join("session.lock"), b"lock").expect("lock");
+        assert!(is_world_path(&src));
+
+        let game = tmp.path().join("game");
+        let imported = import_world(&src, &game).expect("import folder");
+        assert_eq!(folder_name(&imported), "DroppedWorld");
+        assert_eq!(read_world(&imported).expect("read").name, "Dropped");
+        assert!(!imported.join("session.lock").exists());
     }
 }

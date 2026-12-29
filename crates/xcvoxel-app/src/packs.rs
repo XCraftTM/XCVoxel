@@ -1,15 +1,19 @@
 //! Modpacks: installing, updating and sharing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use xcvoxel_core::{ContentType, InstanceRecord, StoreKind};
-use xcvoxel_net::DownloadProgress;
+use tracing::warn;
+use xcvoxel_core::{ContentType, InstanceRecord, StoreKind, in_parallel, list_files};
+use xcvoxel_instance::content::DISABLED_SUFFIX;
+use xcvoxel_instance::{ContentIndex, ContentKind};
+use xcvoxel_net::{DownloadProgress, verify_file};
 use xcvoxel_pack::{
-    DownloadedPack, ExportOptions, ExportSource, InstallRequest, InstalledPack, PreparedPack,
-    download_pack, export_instance, prepare_store_pack, read_pack, read_pack_url,
+    DownloadedPack, ExportFormat, ExportOptions, ExportSource, ExportSummary, InstallRequest,
+    InstalledPack, PreparedPack, download_pack, export_instance, prepare_store_pack, read_pack,
+    read_pack_url,
 };
-use xcvoxel_store::{InstanceDirs, ReleaseChannel, Target, Version};
+use xcvoxel_store::{InstanceDirs, LocalFile, ReleaseChannel, Target, Version};
 
 use crate::error::{AppError, AppResult, blocking, blocking_while_wanted};
 use crate::instances::{ICON_SIZE, NewInstance};
@@ -179,23 +183,132 @@ impl Launcher {
         self.save_settings(&inst, &settings)
     }
 
+    /// Whether an enabled CurseForge store with an API key is available.
+    pub fn has_curseforge_store(&self) -> bool {
+        self.registry().all().iter().any(|store| store.info().kind == StoreKind::BuiltinCurseForge)
+    }
+
     /// Write an instance to a pack file.
     pub async fn export_instance(
         &self,
         inst: &InstanceRecord,
         options: ExportOptions,
         target: PathBuf,
-    ) -> AppResult<()> {
+    ) -> AppResult<ExportSummary> {
+        let instance_dir = self.instance_dir(inst);
+        let game_dir = self.game_dir(inst);
+        let cf_matches = if options.format == ExportFormat::CurseForge {
+            self.resolve_curseforge_matches(&instance_dir, &game_dir, &options.selected).await
+        } else {
+            HashMap::new()
+        };
         let source = ExportSource {
-            instance_dir: self.instance_dir(inst),
-            game_dir: self.game_dir(inst),
+            instance_dir,
+            game_dir,
             mc_version: inst.mc_version.clone(),
             loader: inst.loader,
             loader_version: self.exact_loader_version(inst).await?,
             icon: self.icon_file(&inst.icon_key),
             stores: self.store_names()?,
+            cf_matches,
         };
         blocking(move || Ok(export_instance(&source, &options, &target)?)).await
+    }
+
+    /// Resolve CurseForge `(project_id, file_id)` pairs for selected content files via tracked
+    /// origin metadata and (when a CurseForge API key is active) batch Murmur2 fingerprint lookup.
+    async fn resolve_curseforge_matches(
+        &self,
+        instance_dir: &Path,
+        game_dir: &Path,
+        selected: &[String],
+    ) -> HashMap<String, (u32, u32)> {
+        let mut matches = HashMap::new();
+        let cf_store = self
+            .registry()
+            .all()
+            .iter()
+            .find(|store| store.info().kind == StoreKind::BuiltinCurseForge)
+            .cloned();
+        let cf_store_id = cf_store.as_ref().map(|store| store.info().id.clone());
+
+        let (instance_dir_owned, game_dir_owned, selected_owned) =
+            (instance_dir.to_path_buf(), game_dir.to_path_buf(), selected.to_vec());
+        let (tracked_matches, to_identify) = blocking(move || {
+            let index = ContentIndex::new(&instance_dir_owned);
+            let mut tracked = HashMap::new();
+            for kind in ContentKind::ALL {
+                for file in index.list(kind) {
+                    tracked.insert(format!("{}/{}", kind.dir_name(), file.file_name), file);
+                }
+            }
+            let is_selected = |path: &str| {
+                selected_owned.iter().any(|entry| {
+                    path.strip_prefix(entry.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            };
+            let is_content = |path: &str| {
+                ContentKind::ALL
+                    .iter()
+                    .any(|kind| path.starts_with(&format!("{}/", kind.dir_name())))
+            };
+            let mut found = HashMap::new();
+            let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+            for (relative, path) in list_files(&game_dir_owned).unwrap_or_default() {
+                if !is_selected(&relative) || !is_content(&relative) || !path.is_file() {
+                    continue;
+                }
+                let enabled = relative.strip_suffix(DISABLED_SUFFIX).unwrap_or(&relative);
+                let is_cf_tracked = tracked.get(enabled).filter(|t| {
+                    let from_cf = t.store_id == "curseforge"
+                        || cf_store_id.as_deref() == Some(t.store_id.as_str());
+                    from_cf
+                        && t.hashes
+                            .best()
+                            .is_some_and(|hash| verify_file(&path, &hash).unwrap_or(false))
+                });
+                if let Some(t) = is_cf_tracked
+                    && let (Ok(project_id), Ok(file_id)) =
+                        (t.project_id.parse::<u32>(), t.version_id.parse::<u32>())
+                {
+                    found.insert(enabled.to_string(), (project_id, file_id));
+                } else {
+                    candidates.push((enabled.to_string(), path));
+                }
+            }
+            let locals: Vec<(String, LocalFile)> = in_parallel(&candidates, |part| {
+                part.iter()
+                    .filter_map(|(rel, path)| Some((rel.clone(), LocalFile::read(path).ok()?)))
+                    .collect()
+            });
+            Ok((found, locals))
+        })
+        .await
+        .unwrap_or_default();
+
+        matches.extend(tracked_matches);
+        let Some(store) = cf_store.filter(|_| !to_identify.is_empty()) else {
+            return matches;
+        };
+        let files: Vec<LocalFile> = to_identify.iter().map(|(_, file)| file.clone()).collect();
+        match store.identify(&files).await {
+            Ok(identified) => {
+                for (ix, version) in identified {
+                    if let (Some((rel, _)), Ok(project_id), Ok(file_id)) = (
+                        to_identify.get(ix),
+                        version.project_id.parse::<u32>(),
+                        version.id.parse::<u32>(),
+                    ) {
+                        matches.insert(rel.clone(), (project_id, file_id));
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "CurseForge fingerprint lookup failed during export; embedding unmatched files in overrides");
+            }
+        }
+        matches
     }
 
     /// The loader build an instance uses, also when it follows the recommended one.

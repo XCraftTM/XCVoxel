@@ -15,9 +15,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, ClickEvent, Context, ElementId, Entity, ExternalPaths, Hsla, KeyDownEvent,
-    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, div,
-    uniform_list,
+    Anchor, AnyElement, ClickEvent, Context, ElementId, Entity, Hsla, KeyDownEvent, ScrollStrategy,
+    SharedString, Subscription, Task, UniformListScrollHandle, Window, div, uniform_list,
 };
 use xcvoxel_app::Launcher;
 use xcvoxel_core::{ContentSort, ContentType, InstanceRecord, LoaderKind, ModUpdateChannel};
@@ -1552,6 +1551,12 @@ fn item_menu(
 
 impl Render for ContentTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(kind) =
+            self.shell.update(cx, |shell, _| shell.state.pending_content_kind.take())
+            && self.kind != kind
+        {
+            self.set_kind(kind, cx);
+        }
         self.refresh(window, cx);
         let query = self.search.read(cx).value().trim().to_lowercase();
         let target = self
@@ -1613,6 +1618,7 @@ impl Render for ContentTab {
 
         let state = &self.shell.read(cx).state;
         let p = state.palette;
+        let _ = p;
         let Some(inst) = self.instance(state) else {
             return div().into_any_element();
         };
@@ -1635,10 +1641,6 @@ impl Render for ContentTab {
             .pb(u(20.0))
             .gap(u(12.0))
             .on_key_down(cx.listener(Self::on_key))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.accent_aqua_soft))
-            .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
-                this.add_files(dropped.paths().to_vec(), cx);
-            }))
             .child(top)
             .children(tools)
             .children(missing_tracked)

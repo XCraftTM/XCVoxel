@@ -8,8 +8,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, AnyView, Context, Corners, Entity, FontWeight, Task, Window, div,
-    linear_color_stop, linear_gradient,
+    Anchor, AnyElement, AnyView, Context, Corners, Entity, ExternalPaths, FontWeight, Task, Window,
+    div, linear_color_stop, linear_gradient,
 };
 use xcvoxel_app::Launcher;
 use xcvoxel_core::InstanceRecord;
@@ -211,11 +211,21 @@ impl Render for InstancePage {
         let Some(inst) = state.instance(&self.id) else {
             return div().into_any_element();
         };
+        let p = state.palette;
         let pack_bar = matches!(tab, InstanceTab::Content(_))
             .then(|| self.pack.as_ref().map(|pack| self.pack_card(state, pack)))
             .flatten();
         v_flex()
+            .id("instance-page")
             .size_full()
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.accent_aqua_soft))
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                let id = this.id.clone();
+                let paths = dropped.paths().to_vec();
+                this.shell.update(cx, |shell, cx| {
+                    shell.handle_instance_drop(id, paths, window, cx);
+                });
+            }))
             .child(header(state, inst, tab, &self.shell))
             .children(
                 culprit_bar(state, inst, &self.shell)

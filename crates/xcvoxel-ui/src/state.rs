@@ -364,6 +364,8 @@ pub struct LauncherState {
     pub culprit_searches: HashMap<String, CulpritSearch>,
     /// Goes up whenever files of instances may have changed, so open pages read them again.
     pub files_revision: u64,
+    /// Content sub-tab requested by a cross-tab drop; consumed by `ContentTab`.
+    pub pending_content_kind: Option<ContentKind>,
     /// Where the keyboard should go on the open page, which takes this the next time it is drawn.
     pub focus_request: Option<FocusTarget>,
     /// The launcher was only opened to start a game, so it steps aside for it and ends with it.
@@ -454,6 +456,7 @@ impl LauncherState {
             runs: HashMap::new(),
             culprit_searches: HashMap::new(),
             files_revision: 0,
+            pending_content_kind: None,
             focus_request: None,
             only_for_game: false,
             history: vec![Page::Library],

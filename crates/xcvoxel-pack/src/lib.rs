@@ -7,7 +7,9 @@ mod model;
 mod read;
 mod technic;
 
-pub use export::{ExportFormat, ExportOptions, ExportSource, export_instance, suggested_files};
+pub use export::{
+    ExportFormat, ExportOptions, ExportSource, ExportSummary, export_instance, suggested_files,
+};
 pub use install::{DownloadedPack, InstallRequest, InstalledPack, download_pack};
 pub use migrate::{FoundInstance, SourceLauncher, copy_instance, find_instances, scan_folder};
 pub use model::{Notice, Overrides, PackError, PackFormat, PackResult, PreparedPack};

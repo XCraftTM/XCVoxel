@@ -638,6 +638,9 @@ name = "Deutsch"
 
 "export.title" = "{name} exportieren"
 "export.about_mrpack" = "Für Modrinth und die meisten Launcher."
+"export.about_curseforge" = "Für CurseForge und Launcher mit CurseForge-Support. Verknüpft CurseForge-Dateien per ID und packt den Rest in overrides."
+"export.cf_no_key_hint" = "Es ist kein CurseForge-API-Schlüssel eingerichtet, daher werden andere Mods nicht automatisch zugeordnet, sondern direkt in overrides gepackt."
+"export.cf_summary" = "{linked} verknüpft, {embedded} in overrides"
 "export.about_xcvpack" = "Behält alles, auch Speicher, Patches und Dateien aus anderen Stores."
 "export.about_prism" = "Für Prism Launcher und MultiMC."
 "export.about_packwiz" = "Ordner mit Textdateien für einen Webserver oder Git."
@@ -646,6 +649,11 @@ name = "Deutsch"
 "export.start" = "Exportieren"
 "export.job" = "{name} wird exportiert"
 "export.done" = "Export fertig"
+
+"drop.imported_one" = "1 Element hinzugefügt"
+"drop.imported" = "{n} Elemente hinzugefügt"
+"drop.open_instance_first" = "Öffne zuerst eine Instanz, um Mods, Packs oder Welten hineinzuziehen."
+"drop.unrecognized" = "Die abgelegte Datei oder der Ordner wurde nicht erkannt."
 
 # Launch stages and downloads
 "stage.resolving" = "Versionsdaten werden gelesen"

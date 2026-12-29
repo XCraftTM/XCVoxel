@@ -36,6 +36,7 @@ mod unfinished;
 pub use assistants::{Assistant, mcp_entry};
 pub use command_line::{command_line, in_terminals, set_in_terminals};
 pub use components::{Part, part_of};
+pub use content::{DropImportReport, DroppedItem, classify_drop};
 pub use culprit::{CulpritSearch, CulpritStep};
 pub use deletion::Deletion;
 pub use device_sync::DeviceSyncRun;

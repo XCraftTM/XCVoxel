@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use xcvoxel_core::{ContentType, InstanceRecord, ModUpdateChannel, StoreConfigRecord};
 use xcvoxel_instance::content::{DISABLED_SUFFIX, detect_kind, import_file};
 use xcvoxel_instance::index::enabled_name;
+use xcvoxel_instance::worlds::{import_world, is_world_path};
 use xcvoxel_instance::{
     ContentIndex, ContentItem, ContentKind, InstanceError, TrackedFile, pack_format,
 };
@@ -31,6 +32,39 @@ const VERSION_REQUESTS: usize = 6;
 
 #[derive(Serialize, Deserialize)]
 struct ManualList(Vec<ManualDownload>);
+
+/// What a file or folder dropped onto the launcher is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DroppedItem {
+    Pack(PathBuf),
+    Plugin(PathBuf),
+    World(PathBuf),
+    Content(ContentKind, PathBuf),
+}
+
+/// Summary of importing a batch of dropped files or folders into an instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DropImportReport {
+    pub content: Vec<ContentKind>,
+    pub worlds: usize,
+    pub packs: Vec<PathBuf>,
+    pub plugins: Vec<PathBuf>,
+    pub skipped: Vec<String>,
+}
+
+/// Inspect a dropped file or folder to decide how to handle it.
+pub fn classify_drop(path: &Path) -> Option<DroppedItem> {
+    if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xcvplugin")) {
+        return Some(DroppedItem::Plugin(path.to_path_buf()));
+    }
+    if xcvoxel_pack::detect_format(path).is_some() {
+        return Some(DroppedItem::Pack(path.to_path_buf()));
+    }
+    if is_world_path(path) {
+        return Some(DroppedItem::World(path.to_path_buf()));
+    }
+    detect_kind(path).map(|kind| DroppedItem::Content(kind, path.to_path_buf()))
+}
 
 /// What the instance needs from mods and packs.
 pub fn target_of(inst: &InstanceRecord) -> Target {
@@ -334,6 +368,45 @@ impl Launcher {
     ) -> AppResult<Vec<ContentItem>> {
         let (launcher, inst) = (self.clone(), inst.clone());
         blocking(move || Ok(launcher.scan_content(&inst, kind))).await
+    }
+
+    /// Copy files or folders dropped onto an instance into the matching folders, returning any
+    /// modpacks or plugins separately so the UI can open their review dialogs.
+    pub async fn import_dropped(
+        &self,
+        inst: &InstanceRecord,
+        paths: Vec<PathBuf>,
+    ) -> AppResult<DropImportReport> {
+        let game_dir = self.game_dir(inst);
+        blocking(move || {
+            let mut report = DropImportReport::default();
+            for path in paths {
+                match classify_drop(&path) {
+                    Some(DroppedItem::Plugin(p)) => report.plugins.push(p),
+                    Some(DroppedItem::Pack(p)) => report.packs.push(p),
+                    Some(DroppedItem::World(p)) => {
+                        import_world(&p, &game_dir)?;
+                        report.worlds += 1;
+                    }
+                    Some(DroppedItem::Content(kind, p)) => {
+                        match import_file(&game_dir, &p, kind) {
+                            Ok(_) | Err(InstanceError::AlreadyExists(_)) => {}
+                            Err(err) => return Err(err.into()),
+                        }
+                        report.content.push(kind);
+                    }
+                    None => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        report.skipped.push(name);
+                    }
+                }
+            }
+            Ok(report)
+        })
+        .await
     }
 
     /// Copy files the user picked or dropped into the matching folders. Returns the kinds.

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use xcvoxel_core::{ContentType, LoaderKind, ZipReader, in_parallel, safe_join};
+use xcvoxel_core::{ContentType, LoaderKind, ZipReader, copy_game_dir, in_parallel, safe_join};
 use xcvoxel_net::{HashAlgorithm, hash_bytes};
 
 use crate::error::{InstanceError, InstanceResult};
@@ -351,8 +351,22 @@ pub fn set_enabled(path: &Path, enabled: bool) -> InstanceResult<PathBuf> {
     Ok(target)
 }
 
-/// Guess what a dropped file is, by looking inside.
+/// Guess what a dropped file or folder is, by looking inside.
 pub fn detect_kind(path: &Path) -> Option<ContentKind> {
+    if path.is_dir() {
+        // Minecraft worlds contain `level.dat` and belong in `saves/`, not content folders.
+        if path.join("level.dat").is_file() {
+            return None;
+        }
+        if path.join("shaders").is_dir() {
+            return Some(ContentKind::Shader);
+        }
+        if path.join("pack.mcmeta").is_file() {
+            let data_only = path.join("data").is_dir() && !path.join("assets").is_dir();
+            return Some(if data_only { ContentKind::DataPack } else { ContentKind::ResourcePack });
+        }
+        return None;
+    }
     let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
     match extension.as_str() {
         "jar" | "litemod" => Some(ContentKind::Mod),
@@ -372,12 +386,25 @@ pub fn detect_kind(path: &Path) -> Option<ContentKind> {
     }
 }
 
-/// Copy a file from anywhere into the matching content folder.
+/// Copy a file or unzipped pack directory from anywhere into the matching content folder.
 pub fn import_file(game_dir: &Path, source: &Path, kind: ContentKind) -> InstanceResult<PathBuf> {
     let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let target = safe_join(&game_dir.join(kind.dir_name()), &name)?;
     if target.exists() {
         return Err(InstanceError::AlreadyExists(name));
+    }
+    if source.is_dir() {
+        if kind == ContentKind::Mod {
+            return Err(InstanceError::Io {
+                path: source.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{name} is a folder, not a mod archive"),
+                ),
+            });
+        }
+        copy_game_dir(source, &target)?;
+        return Ok(target);
     }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(InstanceError::io(parent))?;
@@ -737,5 +764,28 @@ mod tests {
             import_file(&game, &source, ContentKind::ResourcePack),
             Err(InstanceError::AlreadyExists(_))
         ));
+
+        // Unzipped pack directories are also recognized and imported cleanly.
+        let rp_dir = tmp.path().join("MyPack");
+        fs::create_dir_all(rp_dir.join("assets")).expect("dir");
+        fs::write(rp_dir.join("pack.mcmeta"), b"{}").expect("mcmeta");
+        assert_eq!(detect_kind(&rp_dir), Some(ContentKind::ResourcePack));
+        let imported = import_file(&game, &rp_dir, ContentKind::ResourcePack).expect("import dir");
+        assert!(imported.join("pack.mcmeta").is_file());
+
+        let dp_dir = tmp.path().join("MyData");
+        fs::create_dir_all(dp_dir.join("data")).expect("dir");
+        fs::write(dp_dir.join("pack.mcmeta"), b"{}").expect("mcmeta");
+        assert_eq!(detect_kind(&dp_dir), Some(ContentKind::DataPack));
+
+        let sh_dir = tmp.path().join("MyShader");
+        fs::create_dir_all(sh_dir.join("shaders")).expect("dir");
+        assert_eq!(detect_kind(&sh_dir), Some(ContentKind::Shader));
+
+        let world_dir = tmp.path().join("MyWorld");
+        fs::create_dir_all(&world_dir).expect("dir");
+        fs::write(world_dir.join("level.dat"), b"x").expect("level");
+        fs::write(world_dir.join("pack.mcmeta"), b"{}").expect("mcmeta");
+        assert_eq!(detect_kind(&world_dir), None);
     }
 }

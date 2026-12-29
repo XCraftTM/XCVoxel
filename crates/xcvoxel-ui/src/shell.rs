@@ -9,16 +9,16 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AsyncApp, ClickEvent, Context, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, NavigationDirection, PlatformInput, ScrollEvent, SharedString, Subscription,
-    Task, WeakEntity, Window, div,
+    App, AsyncApp, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, NavigationDirection, PlatformInput, ScrollEvent, SharedString,
+    Subscription, Task, WeakEntity, Window, div,
 };
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use xcvoxel_app::{
-    AppError, AppResult, Assistant, ConflictChoice, Deletion, DeviceSyncConfig, DuplicateOptions,
-    LaunchRequest, Launcher, OpenTarget, ShortcutPlace, StartRequest, StoreLinks, SyncConflict,
-    generate_passphrase, in_terminals,
+    AppError, AppResult, Assistant, ConflictChoice, Deletion, DeviceSyncConfig, DroppedItem,
+    DuplicateOptions, LaunchRequest, Launcher, OpenTarget, ShortcutPlace, StartRequest, StoreLinks,
+    SyncConflict, classify_drop, generate_passphrase, in_terminals,
 };
 use xcvoxel_auth::{AuthError, BrowserCallbackPage};
 use xcvoxel_core::{
@@ -2278,6 +2278,123 @@ impl XcVoxelShell {
         }
     }
 
+    /// Handle files or folders dropped outside an instance page (modpacks & plugins).
+    pub fn handle_global_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        backend::run_in(
+            window,
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut packs = Vec::new();
+                    let mut plugins = Vec::new();
+                    let mut needs_instance = false;
+                    for path in paths {
+                        match classify_drop(&path) {
+                            Some(DroppedItem::Pack(p)) => packs.push(p),
+                            Some(DroppedItem::Plugin(p)) => plugins.push(p),
+                            Some(DroppedItem::World(_) | DroppedItem::Content(..)) => {
+                                needs_instance = true;
+                            }
+                            None => {}
+                        }
+                    }
+                    (packs, plugins, needs_instance)
+                })
+                .await
+                .unwrap_or_default()
+            },
+            |shell, (packs, plugins, needs_instance), window, cx| {
+                let entity = cx.entity();
+                if let Some(pack) = packs.into_iter().next() {
+                    let path = pack.display().to_string();
+                    window.defer(cx, move |window, cx| {
+                        dialogs::modpack::open_file(&entity, path, window, cx);
+                    });
+                } else if let Some(plugin) = plugins.into_iter().next() {
+                    window.defer(cx, move |window, cx| {
+                        dialogs::plugin::open_file(&entity, &plugin, window, cx);
+                    });
+                } else {
+                    let key = if needs_instance {
+                        "drop.open_instance_first"
+                    } else {
+                        "drop.unrecognized"
+                    };
+                    let title = shell.state.t(key);
+                    shell.state.notify(NoticeKind::Info, title, None);
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Handle files or folders dropped anywhere inside an instance page: mods, packs, worlds,
+    /// unzipped folders, modpacks, and plugins.
+    pub fn handle_instance_drop(
+        &mut self,
+        id: String,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(inst) = self.state.instance(&id).cloned() else {
+            return;
+        };
+        let launcher = backend::launcher(cx);
+        backend::run_in(
+            window,
+            cx,
+            async move { launcher.import_dropped(&inst, paths).await },
+            move |shell, result, window, cx| {
+                let report = match result {
+                    Ok(report) => report,
+                    Err(err) => {
+                        shell.state.notify_error("content.add_failed", &err);
+                        return;
+                    }
+                };
+                let added_total = report.content.len() + report.worlds;
+                if added_total > 0 {
+                    shell.files_changed(cx);
+                    let title = shell.state.tn("drop.imported", added_total);
+                    shell.state.notify(NoticeKind::Success, title, None);
+                    if report.worlds > 0 && report.content.is_empty() {
+                        shell.open_instance(&id, InstanceTab::Worlds, cx);
+                    } else if let Some(&kind) = report.content.first() {
+                        shell.state.pending_content_kind = Some(kind);
+                        shell.open_instance(&id, InstanceTab::Content(kind), cx);
+                    }
+                }
+                let entity = cx.entity();
+                if let Some(pack) = report.packs.into_iter().next() {
+                    let path = pack.display().to_string();
+                    window.defer(cx, move |window, cx| {
+                        dialogs::modpack::open_file(&entity, path, window, cx);
+                    });
+                } else if let Some(plugin) = report.plugins.into_iter().next() {
+                    window.defer(cx, move |window, cx| {
+                        dialogs::plugin::open_file(&entity, &plugin, window, cx);
+                    });
+                } else if added_total == 0 && !report.skipped.is_empty() {
+                    let title = shell.state.t("drop.unrecognized");
+                    shell.state.notify(NoticeKind::Info, title, None);
+                }
+            },
+        )
+        .detach();
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use InstanceTab::{Content, Log, Screenshots};
         let has_search = matches!(
@@ -2360,6 +2477,28 @@ impl Render for XcVoxelShell {
         let [back, forward] =
             [NavigationDirection::Back, NavigationDirection::Forward].map(MouseButton::Navigate);
 
+        let global_drop = !matches!(self.state.page(), Page::Instance(..) | Page::Skins);
+        let page_container = div()
+            .id("page-drop-area")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(p.bg_base)
+            .border_t_1()
+            .border_l_1()
+            .border_color(p.border_subtle)
+            .rounded_tl(p.radius_lg)
+            .overflow_hidden()
+            .when(global_drop, |el| {
+                el.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.accent_aqua_soft)).on_drop(
+                    cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                        this.handle_global_drop(dropped.paths().to_vec(), window, cx);
+                    }),
+                )
+            })
+            .child(page);
+
         v_flex()
             .id("shell")
             .key_context(KEY_CONTEXT)
@@ -2410,20 +2549,7 @@ impl Render for XcVoxelShell {
             .child(self.middle_scroll.clone())
             .child(chrome::title_bar(self, window, cx))
             .child(
-                div().flex().flex_1().min_h_0().child(chrome::rail(self, cx)).child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .bg(p.bg_base)
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(p.border_subtle)
-                        .rounded_tl(p.radius_lg)
-                        .overflow_hidden()
-                        .child(page),
-                ),
+                div().flex().flex_1().min_h_0().child(chrome::rail(self, cx)).child(page_container),
             )
             .into_any_element()
     }
