@@ -155,13 +155,16 @@ impl Launcher {
         let sync_target = self.resolve_instance_sync(&settings)?;
         let mut started = false;
         let prepared = tokio::select! {
-            prepared = self.prepare(&inst, &request, &settings, sync_target.clone(), &on_event) => prepared?,
+            prepared = self.prepare(&inst, &request, &settings, sync_target.clone(), false, &on_event) => prepared?,
             _ = &mut cancelled => return Err(AppError::Cancelled),
         };
         let config = self.config();
         let http = self.net().raw_client();
-        let auth =
-            self.accounts().resolve_launch_auth(&http, request.account_id.as_deref()).await?;
+        let preferred_account = request.account_id.as_deref().or_else(|| {
+            let bound = settings.account_id.as_deref()?;
+            self.accounts().list_accounts().ok()?.iter().any(|acc| acc.id == bound).then_some(bound)
+        });
+        let auth = self.accounts().resolve_launch_auth(&http, preferred_account).await?;
         let (tx, mut events) = mpsc::unbounded_channel();
         let handle = tokio::select! {
             handle = start_prepared_instance(prepared, auth, tx) => handle?,
@@ -243,7 +246,25 @@ impl Launcher {
             }
         };
         let (request, settings) = (LaunchRequest::new(&inst.id), self.settings(inst)?);
-        self.prepare(inst, &request, &settings, None, &on_event).await.map(drop)
+        self.prepare(inst, &request, &settings, None, false, &on_event).await.map(drop)
+    }
+
+    /// Re-verify and re-download any missing or corrupted Minecraft, library, native, loader,
+    /// and asset files for `inst`.
+    pub async fn repair_instance<P>(&self, inst: &InstanceRecord, on_progress: P) -> AppResult<()>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
+    {
+        if self.is_active(&inst.id) {
+            return Err(AppError::AlreadyRunning);
+        }
+        let on_event = move |event| {
+            if let LaunchEvent::DownloadProgress(progress) = event {
+                on_progress(progress);
+            }
+        };
+        let (request, settings) = (LaunchRequest::new(&inst.id), self.settings(inst)?);
+        self.prepare(inst, &request, &settings, None, true, &on_event).await.map(drop)
     }
 
     async fn prepare<E>(
@@ -252,6 +273,7 @@ impl Launcher {
         request: &LaunchRequest,
         settings: &xcvoxel_instance::InstanceSettings,
         sync_target: Option<(PathBuf, xcvoxel_core::SyncProfile)>,
+        repair: bool,
         on_event: &E,
     ) -> AppResult<PreparedLaunch>
     where
@@ -292,6 +314,7 @@ impl Launcher {
             paths: self.paths().clone(),
             quick_play: request.quick_play.clone(),
             proxy_password,
+            repair,
         };
         let progress = on_event.clone();
         let prepared = prepare_instance(

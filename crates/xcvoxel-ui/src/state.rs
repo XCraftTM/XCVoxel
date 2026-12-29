@@ -5,8 +5,8 @@ use gpui_kit::SharedString;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
     AppError, AppResult, Assistant, CulpritSearch, DetectedClientConfig, DetectedCloudFolder,
-    DeviceSyncConfig, IN_USE, Launcher, NewInstance, NewVersion, Removable, StagedUpdate,
-    StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats, current_build,
+    DeviceSyncConfig, IN_USE, InstanceStorage, Launcher, NewInstance, NewVersion, Removable,
+    StagedUpdate, StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats, current_build,
 };
 use xcvoxel_auth::{
     APP_NOT_APPROVED, AccountRecord, BROWSER_REDIRECT_UNCONFIGURED, DeviceCodePrompt, NO_LICENSE,
@@ -316,6 +316,7 @@ pub struct LauncherState {
     pub in_terminals: Option<bool>,
     /// Space that can be freed. `None` while it is counted.
     pub removable: Option<Removable>,
+    pub instance_storage: Option<Vec<InstanceStorage>>,
     /// Local cross-instance sync profiles and stats for the currently shown profile.
     pub sync_tab: SyncTab,
     pub sync_backend_choice: SyncBackendChoice,
@@ -416,6 +417,7 @@ impl LauncherState {
             assistants: Vec::new(),
             in_terminals: None,
             removable: None,
+            instance_storage: None,
             sync_tab: SyncTab::Instances,
             sync_backend_choice: SyncBackendChoice::Folder,
             local_sync,

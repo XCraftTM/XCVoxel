@@ -16,8 +16,8 @@ use gpui_kit::{
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use xcvoxel_app::{
-    AppError, AppResult, Assistant, ConflictChoice, Deletion, DeviceSyncConfig, LaunchRequest,
-    Launcher, OpenTarget, ShortcutPlace, StartRequest, StoreLinks, SyncConflict,
+    AppError, AppResult, Assistant, ConflictChoice, Deletion, DeviceSyncConfig, DuplicateOptions,
+    LaunchRequest, Launcher, OpenTarget, ShortcutPlace, StartRequest, StoreLinks, SyncConflict,
     generate_passphrase, in_terminals,
 };
 use xcvoxel_auth::{AuthError, BrowserCallbackPage};
@@ -443,12 +443,21 @@ impl XcVoxelShell {
         cx: &mut Context<Self>,
     ) {
         self.state.removable = None;
+        self.state.instance_storage = None;
         let launcher = backend::launcher(cx);
         let work = async move {
             work.await?;
-            launcher.removable().await
+            let (removable, instances) =
+                tokio::join!(launcher.removable(), launcher.all_instances_storage());
+            AppResult::Ok((removable.ok(), instances.ok()))
         };
-        backend::run(cx, work, |shell, result, _| shell.state.removable = result.ok()).detach();
+        backend::run(cx, work, |shell, result, _| {
+            if let Ok((removable, instances)) = result {
+                shell.state.removable = removable;
+                shell.state.instance_storage = instances;
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -711,20 +720,50 @@ impl XcVoxelShell {
         cx.notify();
     }
 
-    pub fn duplicate_instance(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(inst) = self.state.instance(id) else {
-            return;
-        };
-        let name = self.state.tf("instance.copy_name", &[("name", &inst.name)]).to_string();
-        let job = self.new_job(name.clone(), Some(id));
+    pub fn duplicate_instance_with(
+        &mut self,
+        id: &str,
+        options: DuplicateOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = self.new_job(options.name.clone(), Some(id));
         let id = id.to_string();
         self.start_job(
             job,
-            |launcher, _| async move { launcher.duplicate_instance(&id, &name).await },
+            |launcher, _| async move { launcher.duplicate_instance_with(&id, options).await },
             |_, _, _, _| {},
             window,
             cx,
         );
+    }
+
+    pub fn repair_instance(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inst) = self.state.instance(id).cloned() else {
+            return;
+        };
+        let title = self.state.tf("instance.repair_job", &[("name", &inst.name)]);
+        let done_title = self.state.tf("instance.repaired", &[("name", &inst.name)]);
+        let job = self.new_job(title, Some(&inst.id));
+        self.start_job(
+            job,
+            |launcher, progress| async move {
+                launcher.repair_instance(&inst, progress.callback()).await
+            },
+            move |shell, (), _, _| {
+                shell.state.notify(NoticeKind::Success, done_title, None);
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn unlink_modpack(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.check(backend::launcher(cx).unlink_pack(id)).is_some() {
+            let title = self.state.t("pack.unlinked");
+            self.state.notify(NoticeKind::Success, title, None);
+            self.files_changed(cx);
+        }
     }
 
     /// Tell open pages to read the files of instances again.

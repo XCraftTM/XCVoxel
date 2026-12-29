@@ -70,6 +70,7 @@ async fn launch(loader: LoaderKind, mc_version: &str, loader_marker: &str) -> Ve
         paths,
         quick_play: None,
         proxy_password: None,
+        repair: false,
     };
     let prepared = prepare_instance(
         &net,

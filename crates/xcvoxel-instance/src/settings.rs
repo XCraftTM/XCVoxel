@@ -18,6 +18,9 @@ const PATCHES_DIR: &str = "patches";
 #[serde(default)]
 pub struct InstanceSettings {
     pub game: OwnOptions,
+    /// Optional account override (`AccountRecord::id`). `None` follows the active account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     /// What the user wrote down about it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub notes: String,

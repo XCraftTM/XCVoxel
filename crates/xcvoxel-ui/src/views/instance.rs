@@ -150,6 +150,26 @@ impl InstancePage {
                     dialogs::modpack::open_versions(&shell, &id, window, cx);
                 })
         };
+        let unlink = {
+            let (shell, id) = (shell.clone(), id.clone());
+            let title = state.tf("pack.unlink_title", &[("name", &pack.name)]);
+            let (body, ok, cancel) =
+                (state.t("pack.unlink_body"), state.t("pack.unlink"), state.t("action.cancel"));
+            button("pack-unlink").ghost().label(state.t("pack.unlink")).disabled(blocked).on_click(
+                move |_, window, cx| {
+                    let (shell, id) = (shell.clone(), id.clone());
+                    dialogs::confirm_harmless(
+                        title.clone(),
+                        body.clone(),
+                        ok.clone(),
+                        cancel.clone(),
+                        move |_, cx| shell.update(cx, |shell, cx| shell.unlink_modpack(&id, cx)),
+                        window,
+                        cx,
+                    );
+                },
+            )
+        };
         let update = self.pack_update.clone().map(|version| {
             let label = state.tf("pack.update_to", &[("version", &version.name)]);
             button("pack-update")
@@ -173,6 +193,7 @@ impl InstancePage {
                         .child(hint(origin.join(" · "), p)),
                 )
                 .when(!pack.store_id.is_empty(), |row| row.child(versions))
+                .child(unlink)
                 .children(update),
         )
     }

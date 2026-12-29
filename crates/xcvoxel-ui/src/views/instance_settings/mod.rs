@@ -9,7 +9,8 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Subscription, Window, div};
+use gpui_kit::{AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div};
+use xcvoxel_app::InstanceStorage;
 use xcvoxel_core::{
     DEFAULT_SYNC_PROFILE_ID, GraphicsBackend, InstanceRecord, InstanceSyncConfig, InstanceSyncMode,
     LoaderKind, McVersion,
@@ -26,6 +27,7 @@ use crate::components::{
 };
 use crate::dialogs::new_instance::category_choice;
 use crate::dialogs::{self, pick_files, pick_folder};
+use crate::format;
 use crate::reorder::Reorder;
 use crate::shell::XcVoxelShell;
 use crate::state::{LauncherState, NoticeKind, Page, SettingsSection};
@@ -74,6 +76,9 @@ pub struct SettingsTab {
     components: Vec<Component>,
     order: Reorder,
     builds: Builds,
+    storage: Option<InstanceStorage>,
+    storage_seen: Option<u64>,
+    storage_task: Option<Task<()>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -120,6 +125,9 @@ impl SettingsTab {
             components,
             order: Reorder::new("components"),
             builds: Builds::default(),
+            storage: None,
+            storage_seen: None,
+            storage_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -177,9 +185,35 @@ impl SettingsTab {
         );
     }
 
+    fn load_storage(&mut self, cx: &mut Context<Self>) {
+        let state = &self.shell.read(cx).state;
+        if self.storage_seen == Some(state.files_revision) {
+            return;
+        }
+        self.storage_seen = Some(state.files_revision);
+        let Some(inst) = state.instance(&self.id).cloned() else {
+            return;
+        };
+        let launcher = backend::launcher(cx);
+        self.storage_task = Some(backend::run(
+            cx,
+            async move { launcher.instance_storage(&inst).await },
+            |this: &mut Self, result, _| {
+                if let Ok(storage) = result {
+                    this.storage = Some(storage);
+                }
+            },
+        ));
+    }
+
     // ---- Sections ---------------------------------------------------------------------------
 
-    fn general(&self, state: &LauncherState, inst: &InstanceRecord) -> AnyElement {
+    fn general(
+        &self,
+        state: &LauncherState,
+        inst: &InstanceRecord,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let p = state.palette;
         let (for_icon, for_category, for_graphics, for_delete) =
             (self.shell.clone(), self.shell.clone(), self.shell.clone(), self.shell.clone());
@@ -199,6 +233,36 @@ impl SettingsTab {
                 cx.notify();
             });
         });
+        let account_row = {
+            let mut options = vec![state.t("instance.settings_account_default")];
+            let ids: Vec<String> = state.accounts.iter().map(|acc| acc.id.clone()).collect();
+            options.extend(state.accounts.iter().map(|acc| acc.username.clone().into()));
+            let selected = match self.settings.account_id.as_deref() {
+                Some(bound) => {
+                    ids.iter().position(|id| id == bound).map_or(Some(0), |ix| Some(ix + 1))
+                }
+                None => Some(0),
+            };
+            let this = cx.entity();
+            let picker = choice(
+                "instance-account",
+                options,
+                selected,
+                state.t("instance.settings_account_default"),
+                move |ix, _, cx| {
+                    let chosen = ix.checked_sub(1).and_then(|i| ids.get(i).cloned());
+                    this.update(cx, |this, cx| {
+                        this.edit(|settings| settings.account_id = chosen, cx);
+                    });
+                },
+            );
+            setting_row(
+                state.t("instance.settings_account"),
+                Some(state.t("instance.settings_account_hint")),
+                picker,
+                p,
+            )
+        };
         // Older versions only know OpenGL.
         let has_backends =
             inst.mc_version.parse::<McVersion>().is_ok_and(|v| v.supports_vulkan_backend());
@@ -220,6 +284,37 @@ impl SettingsTab {
         let open = button("open-folder")
             .label(state.t("instance.open_folder"))
             .on_click(move |_, _, cx| open_folder(&folder, cx));
+        let storage_card = {
+            let summary: AnyElement = match &self.storage {
+                None => hint(state.t("settings.counting"), p).into_any_element(),
+                Some(usage) => {
+                    let parts = [
+                        ("storage.mods", usage.mods),
+                        ("storage.worlds", usage.worlds),
+                        ("storage.packs", usage.packs),
+                        ("storage.screenshots", usage.screenshots),
+                        ("storage.other", usage.other),
+                    ];
+                    let details: Vec<String> = parts
+                        .into_iter()
+                        .filter(|(_, bytes)| *bytes > 0)
+                        .map(|(key, bytes)| format!("{}: {}", state.t(key), format::bytes(bytes)))
+                        .collect();
+                    let detail = if details.is_empty() {
+                        state.t("settings.nothing_there")
+                    } else {
+                        details.join(" · ").into()
+                    };
+                    v_flex()
+                        .items_end()
+                        .gap(u(2.0))
+                        .child(div().text_color(p.text_primary).child(format::bytes(usage.total)))
+                        .child(hint(detail, p))
+                        .into_any_element()
+                }
+            };
+            card(p).child(setting_row(state.t("storage.breakdown_title"), None, summary, p))
+        };
         let delete = button("delete-instance")
             .danger()
             .label(state.t("instance.delete"))
@@ -240,6 +335,7 @@ impl SettingsTab {
                     ))
                     .child(setting_row(state.t("instance.settings_icon"), None, icon, p))
                     .child(setting_row(state.t("instance.settings_category"), None, category, p))
+                    .child(account_row)
                     .children(graphics)
                     .child(setting_row(
                         state.t("instance.settings_folder"),
@@ -248,6 +344,7 @@ impl SettingsTab {
                         p,
                     )),
             )
+            .child(storage_card)
             .child(v_flex().gap(u(10.0)).child(section_title(state.t("instance.notes"), p)).child(
                 Textarea::new(&self.notes).aria_label(state.t("instance.notes")).h(u(120.0)),
             ))
@@ -687,6 +784,9 @@ impl Render for SettingsTab {
         if self.seen != self.shell.read(cx).state.files_revision {
             self.reload(cx);
         }
+        if self.section == Section::General {
+            self.load_storage(cx);
+        }
         if self.section == Section::Version {
             self.load_builds(cx);
         }
@@ -712,7 +812,7 @@ impl Render for SettingsTab {
             },
         ));
         let body = match self.section {
-            Section::General => self.general(state, inst),
+            Section::General => self.general(state, inst, cx),
             Section::Version => self.version(state, inst, cx),
             Section::Java | Section::Game => v_flex().children(options).into_any_element(),
             Section::Sync => self.sync_section(state, cx),

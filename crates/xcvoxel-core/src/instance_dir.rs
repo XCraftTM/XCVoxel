@@ -110,6 +110,13 @@ impl InstanceOverview {
 ///
 /// Symbolic links are skipped, so the copy never reaches outside the source folder.
 pub fn copy_game_dir(source: &Path, target: &Path) -> CoreResult<()> {
+    copy_game_dir_filtered(source, target, &[])
+}
+
+/// Copy a game directory while skipping top-level entries whose names appear in `skip_top`.
+///
+/// Symbolic links are skipped, so the copy never reaches outside the source folder.
+pub fn copy_game_dir_filtered(source: &Path, target: &Path, skip_top: &[&str]) -> CoreResult<()> {
     let io_error = |path: &Path| {
         let path = path.to_path_buf();
         move |source| CoreError::Io { path, source }
@@ -120,10 +127,14 @@ pub fn copy_game_dir(source: &Path, target: &Path) -> CoreResult<()> {
     }
     for entry in fs::read_dir(source).map_err(io_error(source))? {
         let entry = entry.map_err(io_error(source))?;
-        let (from, to) = (entry.path(), target.join(entry.file_name()));
+        let name = entry.file_name();
+        if skip_top.iter().any(|skip| name.to_string_lossy().eq_ignore_ascii_case(skip)) {
+            continue;
+        }
+        let (from, to) = (entry.path(), target.join(&name));
         let kind = entry.file_type().map_err(io_error(&from))?;
         if kind.is_dir() {
-            copy_game_dir(&from, &to)?;
+            copy_game_dir_filtered(&from, &to, &[])?;
         } else if kind.is_file() {
             fs::copy(&from, &to).map_err(io_error(&from))?;
         }

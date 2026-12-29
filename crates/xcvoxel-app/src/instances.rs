@@ -5,8 +5,8 @@ use std::{fs, slice};
 
 use uuid::Uuid;
 use xcvoxel_core::{
-    DEFAULT_GROUP_NAME, GraphicsBackend, InstanceRecord, LoaderKind, copy_game_dir, unix_now,
-    write_file_atomic,
+    DEFAULT_GROUP_NAME, GraphicsBackend, InstanceRecord, LoaderKind, copy_game_dir,
+    copy_game_dir_filtered, unix_now, write_file_atomic,
 };
 use xcvoxel_instance::InstanceSettings;
 use xcvoxel_instance::content::write_thumbnail;
@@ -19,6 +19,41 @@ use crate::launcher::Launcher;
 
 /// Icons larger than this are scaled down.
 pub(crate) const ICON_SIZE: u32 = 256;
+
+/// What parts of an instance to include when duplicating it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateOptions {
+    pub name: String,
+    /// `None` keeps the original instance's category.
+    pub group: Option<String>,
+    pub mods_and_configs: bool,
+    pub worlds: bool,
+    pub packs: bool,
+    pub screenshots: bool,
+    pub logs: bool,
+    pub copy_playtime: bool,
+}
+
+impl DuplicateOptions {
+    /// Copy everything except logs and playtime (sensible default for the UI dialog).
+    pub fn standard(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            group: None,
+            mods_and_configs: true,
+            worlds: true,
+            packs: true,
+            screenshots: true,
+            logs: false,
+            copy_playtime: false,
+        }
+    }
+
+    /// Copy every file of the instance (playtime starts at zero).
+    pub fn all(name: impl Into<String>) -> Self {
+        Self { logs: true, ..Self::standard(name) }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct NewInstance {
@@ -165,17 +200,34 @@ impl Launcher {
 
     /// Copy an instance with all its files.
     pub async fn duplicate_instance(&self, id: &str, name: &str) -> AppResult<InstanceRecord> {
+        self.duplicate_instance_with(id, DuplicateOptions::all(name)).await
+    }
+
+    /// Copy an instance with selective folder and metadata options.
+    pub async fn duplicate_instance_with(
+        &self,
+        id: &str,
+        options: DuplicateOptions,
+    ) -> AppResult<InstanceRecord> {
         let original = self.instance(id)?;
+        let group = options
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .unwrap_or(&original.group_name)
+            .to_string();
         let record = InstanceRecord {
             graphics_backend: original.graphics_backend,
             plate: original.plate.clone(),
             banner: original.banner.clone(),
+            playtime_secs: if options.copy_playtime { original.playtime_secs } else { 0 },
             ..self.new_record(NewInstance {
-                name: name.to_string(),
+                name: options.name.clone(),
                 mc_version: original.mc_version.clone(),
                 loader: original.loader,
                 loader_version: original.loader_version.clone(),
-                group: original.group_name.clone(),
+                group,
                 icon_key: original.icon_key.clone(),
                 graphics: None,
             })?
@@ -185,15 +237,45 @@ impl Launcher {
             (self.instance_dir(&original), self.instance_dir(&record), folder.clone());
         blocking(move || {
             let _copying = copying;
-            copy_game_dir(&source.join("minecraft"), &target.join("minecraft"))?;
-            for folder in [".index", "patches", "jarmods", "libraries"] {
-                if source.join(folder).is_dir() {
-                    copy_game_dir(&source.join(folder), &target.join(folder))?;
+            let mut skip: Vec<&str> = Vec::new();
+            if !options.mods_and_configs {
+                skip.extend([
+                    "mods",
+                    "config",
+                    "defaultconfigs",
+                    "kubejs",
+                    "scripts",
+                    "datapacks",
+                    "global_packs",
+                    "openloader",
+                    "coremods",
+                ]);
+            }
+            if !options.worlds {
+                skip.extend(["saves", "backups"]);
+            }
+            if !options.packs {
+                skip.extend(["resourcepacks", "shaderpacks"]);
+            }
+            if !options.screenshots {
+                skip.push("screenshots");
+            }
+            if !options.logs {
+                skip.extend(["logs", "crash-reports", "debug"]);
+            }
+            copy_game_dir_filtered(&source.join("minecraft"), &target.join("minecraft"), &skip)?;
+            for sub in ["patches", "jarmods", "libraries"] {
+                if source.join(sub).is_dir() {
+                    copy_game_dir(&source.join(sub), &target.join(sub))?;
                 }
+            }
+            if options.mods_and_configs && source.join(".index").is_dir() {
+                copy_game_dir(&source.join(".index"), &target.join(".index"))?;
             }
             Ok(InstanceSettings::load(&source)?.save(&target)?)
         })
         .await?;
+        self.db().ensure_group(&record.group_name)?;
         self.save_record(&record)?;
         folder.finish();
         Ok(record)
@@ -427,5 +509,47 @@ pub(crate) mod tests {
             .expect("change");
         assert_eq!(vanilla.loader_version, None);
         assert_eq!(launcher.icon_file("file:../xcvoxel.db"), None);
+    }
+
+    #[tokio::test]
+    async fn selective_duplication_skips_unchecked_folders() {
+        let (_tmp, launcher) = launcher();
+        let orig = launcher.create_instance(fabric("Base")).expect("create");
+        launcher.edit_instance(&orig.id, |inst| inst.playtime_secs = 3600).expect("playtime");
+        let game = launcher.game_dir(&orig);
+        for rel in [
+            "mods/a.jar",
+            "saves/World/level.dat",
+            "screenshots/shot.png",
+            "logs/latest.log",
+            "options.txt",
+        ] {
+            let p = game.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let copy = launcher
+            .duplicate_instance_with(
+                &orig.id,
+                DuplicateOptions {
+                    name: "Slim Copy".into(),
+                    group: None,
+                    mods_and_configs: true,
+                    worlds: false,
+                    packs: true,
+                    screenshots: false,
+                    logs: false,
+                    copy_playtime: true,
+                },
+            )
+            .await
+            .expect("dup");
+        let copy_game = launcher.game_dir(&copy);
+        assert_eq!(copy.playtime_secs, 3600);
+        assert!(copy_game.join("mods/a.jar").is_file());
+        assert!(copy_game.join("options.txt").is_file());
+        assert!(!copy_game.join("saves/World/level.dat").exists());
+        assert!(!copy_game.join("screenshots/shot.png").exists());
+        assert!(!copy_game.join("logs/latest.log").exists());
     }
 }

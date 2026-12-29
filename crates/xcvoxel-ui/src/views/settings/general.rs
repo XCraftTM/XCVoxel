@@ -911,5 +911,82 @@ pub fn storage(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEleme
                     .child(pick_downloads),
             ),
         )
+        .child(instances_storage_section(state, cx))
         .into_any_element()
+}
+
+fn instances_storage_section(
+    state: &LauncherState,
+    cx: &mut Context<XcVoxelShell>,
+) -> impl IntoElement + use<> {
+    let p = state.palette;
+    let body: AnyElement = match &state.instance_storage {
+        None => card(p)
+            .child(card_row(p).child(hint(state.t("settings.counting"), p)))
+            .into_any_element(),
+        Some(list) if list.is_empty() => card(p)
+            .child(card_row(p).child(hint(state.t("storage.instances_empty"), p)))
+            .into_any_element(),
+        Some(list) => {
+            let grand_total: u64 = list.iter().map(|i| i.total).sum();
+            let summary = state.tf(
+                "storage.instances_total",
+                &[("size", &format::bytes(grand_total)), ("n", &list.len().to_string())],
+            );
+            let rows = list.iter().enumerate().map(|(ix, entry)| {
+                let id = entry.instance_id.clone();
+                let parts = [
+                    ("storage.mods", entry.mods),
+                    ("storage.worlds", entry.worlds),
+                    ("storage.packs", entry.packs),
+                    ("storage.screenshots", entry.screenshots),
+                    ("storage.other", entry.other),
+                ];
+                let detail: Vec<String> = parts
+                    .into_iter()
+                    .filter(|(_, bytes)| *bytes > 0)
+                    .map(|(key, bytes)| format!("{}: {}", state.t(key), format::bytes(bytes)))
+                    .collect();
+                let detail = if detail.is_empty() {
+                    state.t("settings.nothing_there")
+                } else {
+                    detail.join(" · ").into()
+                };
+                let size_text = format::bytes(entry.total);
+                card_row(p)
+                    .id(("inst-storage", ix))
+                    .gap(u(16.0))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(u(2.0))
+                            .child(div().truncate().child(entry.name.clone()))
+                            .child(hint(detail, p).truncate()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(u(13.0))
+                            .text_color(p.text_secondary)
+                            .child(size_text),
+                    )
+                    .child(
+                        button(("open-inst-storage", ix))
+                            .small()
+                            .ghost()
+                            .label(state.t("action.open"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_instance_default(&id, cx);
+                            })),
+                    )
+            });
+            v_flex()
+                .gap(u(8.0))
+                .child(hint(summary, p))
+                .child(card(p).children(rows))
+                .into_any_element()
+        }
+    };
+    v_flex().gap(u(10.0)).child(section_title(state.t("storage.instances"), p)).child(body)
 }

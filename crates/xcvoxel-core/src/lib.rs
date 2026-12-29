@@ -21,7 +21,9 @@ pub use config::{
     ThemeOverrides, UiDensity, UpdateChannel,
 };
 pub use error::{CoreError, CoreResult};
-pub use instance_dir::{ContentFolder, InstanceOverview, Screenshot, copy_game_dir};
+pub use instance_dir::{
+    ContentFolder, InstanceOverview, Screenshot, copy_game_dir, copy_game_dir_filtered,
+};
 pub use locale::{LocaleCatalog, LocaleRegistry};
 pub use model::{
     ContentType, DEFAULT_GROUP_NAME, GraphicsBackend, InstanceGroupRecord, InstanceRecord,

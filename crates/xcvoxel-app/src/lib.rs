@@ -43,7 +43,7 @@ pub use diagnosis::{Change, Diagnosis, Fact, LogToRead, ModChange, Reason, Suspe
 pub use error::{AppError, AppResult, IN_USE};
 pub use game_pictures::GamePicture;
 pub use games::LaunchRequest;
-pub use instances::NewInstance;
+pub use instances::{DuplicateOptions, NewInstance};
 pub use launcher::Launcher;
 pub use links::StoreLinks;
 pub use packs::PackOptions;
@@ -53,7 +53,7 @@ pub use request::{OpenTarget, StartRequest, project_of_page};
 pub use self_update::{NewVersion, VERSION, current_build, display_version};
 pub use shortcuts::ShortcutPlace;
 pub use skins::SavedSkin;
-pub use storage::Removable;
+pub use storage::{InstanceStorage, Removable};
 pub use sync::{DetectedClientConfig, SyncProfileStats};
 pub use xcvoxel_launch::SyncReport;
 pub use xcvoxel_sync::{

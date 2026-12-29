@@ -172,6 +172,7 @@ fn instance_actions(
     };
     let active = state.is_active(id);
     let changing = state.is_changing(id);
+    let online = state.is_online();
     let running = state.run(id).is_some_and(InstanceRunState::is_running);
     let t = |key: &str| state.t(key);
     let play_label = t(if running { "action.stop" } else { "action.play" });
@@ -179,8 +180,9 @@ fn instance_actions(
     let (pin_label, pin_icon) = pin_look(state, std::slice::from_ref(&inst.id));
     let (open_label, move_label, icon_label) =
         (t("action.open"), t("instance.move_to"), t("look.title"));
-    let (duplicate_label, export_label, folder_label, delete_label) = (
+    let (duplicate_label, repair_label, export_label, folder_label, delete_label) = (
         t("instance.duplicate"),
+        t("instance.repair"),
         t("instance.export"),
         t("instance.open_folder"),
         t("instance.delete"),
@@ -237,11 +239,15 @@ fn instance_actions(
         let (shell, id) = (shell.clone(), id.to_string());
         move |_, window, cx| dialogs::look::open(&shell, &id, window, cx)
     }))
-    .item(item(duplicate_label, IconName::Copy).disabled(active || changing).on_click(on_shell(
-        |shell, id, window, cx| {
-            shell.duplicate_instance(id, window, cx);
-        },
-    )))
+    .item(item(duplicate_label, IconName::Copy).disabled(active || changing).on_click({
+        let (shell, id) = (shell.clone(), id.to_string());
+        move |_, window, cx| dialogs::duplicate::open(&shell, &id, window, cx)
+    }))
+    .item(item(repair_label, IconName::Wrench).disabled(active || changing || !online).on_click(
+        on_shell(|shell, id, window, cx| {
+            shell.repair_instance(id, window, cx);
+        }),
+    ))
     .item(item(export_label, IconName::FolderOutput).on_click({
         let (shell, id) = (shell.clone(), id.to_string());
         move |_, window, cx| dialogs::export::open(&shell, &id, window, cx)

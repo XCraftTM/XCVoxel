@@ -168,6 +168,17 @@ impl Launcher {
             .find(|version| on_pre_release || version.channel == ReleaseChannel::Release))
     }
 
+    /// Unlink an instance from its upstream modpack without removing any files.
+    pub fn unlink_pack(&self, id: &str) -> AppResult<()> {
+        if self.is_active(id) {
+            return Err(AppError::AlreadyRunning);
+        }
+        let inst = self.instance(id)?;
+        let mut settings = self.settings(&inst)?;
+        settings.pack = None;
+        self.save_settings(&inst, &settings)
+    }
+
     /// Write an instance to a pack file.
     pub async fn export_instance(
         &self,

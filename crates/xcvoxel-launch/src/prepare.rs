@@ -19,7 +19,7 @@ use xcvoxel_meta::{
     TRAIT_LEGACY_FML, fetch_component, fetch_loader, library_downloads, loader_versions, lwjgl_uid,
     lwjgl_version, preferred_version,
 };
-use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash, NetClient};
+use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash, NetClient, verify_file};
 
 use crate::error::{LaunchError, LaunchResult};
 use crate::files::{
@@ -77,6 +77,8 @@ pub struct PrepareConfig {
     pub quick_play: Option<QuickPlay>,
     /// Optional proxy password read from OS Keyring when `launcher.proxy.apply_to_minecraft` is true.
     pub proxy_password: Option<String>,
+    /// Force strict verification and rebuild of natives, loader processors, and assets.
+    pub repair: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -211,9 +213,9 @@ where
         let unpacked = blocking(move || Ok(installer.unpack_libraries(&dir)?)).await?;
         plan.downloads.retain(|file| !unpacked.contains(&file.path));
     }
-    let needs_install = installer
-        .as_ref()
-        .filter(|installer| installer.has_processors() && !installer.is_done(&libraries_dir));
+    let needs_install = installer.as_ref().filter(|installer| {
+        installer.has_processors() && (cfg.repair || !installer.is_done(&libraries_dir))
+    });
     if let Some(installer) = needs_install {
         plan.downloads
             .extend(installer.tool_libraries().iter().filter_map(Library::class_path_file));
@@ -260,6 +262,10 @@ where
     if let Some(missing) = plan.classpath.iter().find(|path| !path.is_file()) {
         return Err(LaunchError::MissingFile(missing.clone()));
     }
+    if cfg.repair {
+        let _ = fs::remove_dir_all(&natives_dir);
+        let _ = fs::remove_dir_all(instance_dir.join("bin"));
+    }
     if own_jar.is_some() || !jar_mods.is_empty() {
         let source = own_jar.unwrap_or(client_jar);
         let target = instance_dir.join("bin").join(&client_name);
@@ -279,7 +285,10 @@ where
     let index_id = profile.asset_index.id.clone();
     let index_file = safe_join(&assets_dir.join("indexes"), &format!("{index_id}.json"))?;
     write_file_atomic(&index_file, &serde_json::to_vec(&index)?)?;
-    let requests = missing_assets(&index, &assets_dir)?;
+    let requests = {
+        let (idx, dir, strict) = (index.clone(), assets_dir.clone(), cfg.repair);
+        blocking(move || missing_assets(&idx, &dir, strict)).await?
+    };
     if !requests.is_empty() {
         info!(count = requests.len(), "downloading missing assets");
         net.download_batch(requests, concurrency, on_progress).await?;
@@ -540,9 +549,12 @@ fn agent_argument(path: &Path, argument: &str) -> String {
     }
 }
 
-/// Downloads for assets that are not there yet. Comparing sizes is enough here: every download
-/// was verified before it was put in place.
-fn missing_assets(index: &AssetIndex, assets_dir: &Path) -> LaunchResult<Vec<DownloadRequest>> {
+/// Downloads for assets that are missing or (when `verify_hashes` is set) fail SHA-1 check.
+fn missing_assets(
+    index: &AssetIndex,
+    assets_dir: &Path,
+    verify_hashes: bool,
+) -> LaunchResult<Vec<DownloadRequest>> {
     let mut seen = HashSet::new();
     let mut requests = Vec::new();
     for (name, object) in &index.objects {
@@ -550,8 +562,17 @@ fn missing_assets(index: &AssetIndex, assets_dir: &Path) -> LaunchResult<Vec<Dow
             continue;
         }
         let dest = safe_join(assets_dir, &object.relative_object_path())?;
-        if fs::metadata(&dest).is_ok_and(|meta| meta.len() == object.size) {
+        let size_ok = fs::metadata(&dest).is_ok_and(|meta| meta.len() == object.size);
+        let valid = if verify_hashes {
+            size_ok && verify_file(&dest, &ExpectedHash::sha1(&object.hash)).unwrap_or(false)
+        } else {
+            size_ok
+        };
+        if valid {
             continue;
+        }
+        if verify_hashes && dest.is_file() {
+            let _ = fs::remove_file(&dest);
         }
         requests.push(
             DownloadRequest::new(object.download_url(), dest, name)

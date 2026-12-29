@@ -602,6 +602,18 @@ impl SettingsTab {
                 );
             }));
 
+        let repair = {
+            let (shell, id) = (self.shell.clone(), self.id.clone());
+            button("repair-files")
+                .icon(small_icon(IconName::Wrench))
+                .label(state.t("instance.repair"))
+                .needs_internet(state)
+                .disabled(self.is_blocked(state))
+                .on_click(move |_, window, cx| {
+                    shell.update(cx, |shell, cx| shell.repair_instance(&id, window, cx));
+                })
+        };
+
         v_flex()
             .id("parts")
             .gap(u(20.0))
@@ -623,12 +635,21 @@ impl SettingsTab {
                     .child(self.add_button(state, inst, cx)),
             )
             .when(!rows.is_empty(), |el| el.child(card(p).children(rows)))
-            .child(card(p).child(setting_row(
-                state.t("parts.load"),
-                Some(state.t("parts.load_hint")),
-                load,
-                p,
-            )))
+            .child(
+                card(p)
+                    .child(setting_row(
+                        state.t("parts.load"),
+                        Some(state.t("parts.load_hint")),
+                        load,
+                        p,
+                    ))
+                    .child(setting_row(
+                        state.t("instance.repair_title"),
+                        Some(state.t("instance.repair_hint")),
+                        repair,
+                        p,
+                    )),
+            )
             .into_any_element()
     }
 }

@@ -1,10 +1,11 @@
 //! Space on the disk.
 
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use tracing::info;
-use xcvoxel_core::unix_now;
+use xcvoxel_core::{InstanceRecord, unix_now};
 
 use crate::error::{AppResult, blocking};
 use crate::launcher::Launcher;
@@ -21,6 +22,62 @@ pub struct Removable {
     pub cache: u64,
 }
 
+/// Disk space used by a single instance, broken down by folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceStorage {
+    pub instance_id: String,
+    pub name: String,
+    pub mods: u64,
+    pub worlds: u64,
+    pub packs: u64,
+    pub screenshots: u64,
+    pub other: u64,
+    pub total: u64,
+}
+
+fn dir_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            sum = sum.saturating_add(dir_bytes(&entry.path()));
+        } else if kind.is_file() {
+            sum = sum.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+        }
+    }
+    sum
+}
+
+fn measure_instance(inst: &InstanceRecord, instance_dir: &Path) -> InstanceStorage {
+    let game_dir = instance_dir.join("minecraft");
+    let total = dir_bytes(instance_dir);
+    let mods = dir_bytes(&game_dir.join("mods"));
+    let worlds =
+        dir_bytes(&game_dir.join("saves")).saturating_add(dir_bytes(&game_dir.join("backups")));
+    let packs = dir_bytes(&game_dir.join("resourcepacks"))
+        .saturating_add(dir_bytes(&game_dir.join("shaderpacks")))
+        .saturating_add(dir_bytes(&game_dir.join("datapacks")));
+    let screenshots = dir_bytes(&game_dir.join("screenshots"));
+    let known = mods.saturating_add(worlds).saturating_add(packs).saturating_add(screenshots);
+    let other = total.saturating_sub(known);
+    InstanceStorage {
+        instance_id: inst.id.clone(),
+        name: inst.name.clone(),
+        mods,
+        worlds,
+        packs,
+        screenshots,
+        other,
+        total,
+    }
+}
+
 impl Launcher {
     pub async fn removable(&self) -> AppResult<Removable> {
         let launcher = self.clone();
@@ -31,6 +88,28 @@ impl Launcher {
             let pictures: u64 = pictures.filter_map(|file| Some(file.metadata().ok()?.len())).sum();
             let answers = launcher.db().cache_size()?;
             Ok(Removable { unused_files, cache: pictures + answers })
+        })
+        .await
+    }
+
+    /// Measure disk usage of one instance, broken down by content category.
+    pub async fn instance_storage(&self, inst: &InstanceRecord) -> AppResult<InstanceStorage> {
+        let dir = self.instance_dir(inst);
+        let inst = inst.clone();
+        blocking(move || Ok(measure_instance(&inst, &dir))).await
+    }
+
+    /// Measure disk usage of all instances, sorted largest first.
+    pub async fn all_instances_storage(&self) -> AppResult<Vec<InstanceStorage>> {
+        let launcher = self.clone();
+        blocking(move || {
+            let instances = launcher.instances()?;
+            let mut list: Vec<InstanceStorage> = instances
+                .iter()
+                .map(|inst| measure_instance(inst, &launcher.instance_dir(inst)))
+                .collect();
+            list.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+            Ok(list)
         })
         .await
     }
@@ -122,5 +201,37 @@ mod tests {
         launcher.clear_cache().await.expect("clear");
         assert!(!picture.exists());
         assert_eq!(launcher.removable().await.expect("size").cache, 0);
+    }
+
+    #[tokio::test]
+    async fn measures_instance_storage_breakdown() {
+        let (_tmp, launcher) = launcher();
+        let inst = launcher
+            .create_instance(crate::NewInstance {
+                name: "Sized".into(),
+                mc_version: "1.21.1".into(),
+                loader: xcvoxel_core::LoaderKind::Fabric,
+                ..Default::default()
+            })
+            .expect("create");
+        let game = launcher.game_dir(&inst);
+        for (rel, len) in [
+            ("mods/a.jar", 100usize),
+            ("saves/w/level.dat", 250),
+            ("resourcepacks/p.zip", 80),
+            ("screenshots/s.png", 40),
+            ("options.txt", 30),
+        ] {
+            let path = game.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0u8; len]).unwrap();
+        }
+        let usage = launcher.instance_storage(&inst).await.expect("measure");
+        assert_eq!(usage.mods, 100);
+        assert_eq!(usage.worlds, 250);
+        assert_eq!(usage.packs, 80);
+        assert_eq!(usage.screenshots, 40);
+        assert_eq!(usage.other, 30);
+        assert_eq!(usage.total, 500);
     }
 }
