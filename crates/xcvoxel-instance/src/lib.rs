@@ -32,4 +32,4 @@ pub use mod_meta::{DependencyKind, ModDependency, ModMetadata, PackMetadata, ins
 pub use ping::{MotdSpan, ServerStatus, ping_server};
 pub use servers::{ServerEntry, ServerList};
 pub use settings::{CustomPatch, InstanceSettings, LinkedPack};
-pub use worlds::{PlayerInfo, WorldInfo};
+pub use worlds::{PlayerInfo, WorldBackup, WorldInfo, WorldResetScope};

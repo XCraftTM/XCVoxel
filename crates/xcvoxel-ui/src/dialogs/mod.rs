@@ -22,6 +22,7 @@ pub mod store;
 pub mod sync_conflict;
 pub mod update;
 pub mod world;
+pub mod world_tools;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};

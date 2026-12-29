@@ -207,8 +207,21 @@ impl LogBuffer {
     const MAX_LINES: usize = 100_000;
 
     pub fn push(&mut self, stream: LogStream, line: impl Into<SharedString>) {
-        if self.lines.len() >= Self::MAX_LINES {
-            self.lines.drain(..Self::MAX_LINES / 20);
+        self.push_with_limit(stream, line, Self::MAX_LINES);
+    }
+
+    /// Push a line while honoring a configurable maximum (`0` = unlimited).
+    pub fn push_with_limit(
+        &mut self,
+        stream: LogStream,
+        line: impl Into<SharedString>,
+        max_lines: usize,
+    ) {
+        if max_lines > 0 && self.lines.len() >= max_lines {
+            let chunk = (max_lines / 20).max(1);
+            let excess = self.lines.len().saturating_sub(max_lines);
+            let drop = (excess + chunk).min(self.lines.len());
+            self.lines.drain(..drop);
         }
         self.lines.push_back((stream, line.into()));
     }
@@ -1423,5 +1436,21 @@ pub mod tests {
         assert_eq!(state.tasks[0].percent(), Some(50.0));
         state.finish_task(&job, Err("no network".into()));
         assert_eq!(state.finished_tasks[0].error.as_deref(), Some("no network"));
+    }
+
+    #[test]
+    fn log_buffer_honors_custom_and_unlimited_limits() {
+        let mut buf = LogBuffer::default();
+        for i in 0..25 {
+            buf.push_with_limit(LogStream::Stdout, format!("line {i}"), 10);
+        }
+        assert!(buf.len() <= 10);
+        assert_eq!(buf.get(buf.len() - 1).map(|(_, s)| s.as_ref()), Some("line 24"));
+
+        let mut unlimited = LogBuffer::default();
+        for i in 0..50 {
+            unlimited.push_with_limit(LogStream::Stdout, format!("u {i}"), 0);
+        }
+        assert_eq!(unlimited.len(), 50);
     }
 }

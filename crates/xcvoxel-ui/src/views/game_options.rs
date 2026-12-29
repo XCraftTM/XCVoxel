@@ -504,13 +504,45 @@ impl GameOptionsView {
     }
 
     fn log_group(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
+        const LIMITS: [(usize, Option<&str>); 4] = [
+            (10_000, None),
+            (50_000, None),
+            (100_000, None),
+            (0, Some("options.log_max_unlimited")),
+        ];
         let flags: [(&'static str, Flag); 3] = [
             ("options.log_on_start", |options| &mut options.log.open_on_start),
             ("options.log_on_crash", |options| &mut options.log.open_on_crash),
             ("options.log_close", |options| &mut options.log.close_on_quit),
         ];
-        let rows = flags.map(|(title, field)| self.flag(title, None, field, state, cx));
-        self.group(OptionGroup::Log, "options.log", rows.into(), state, cx)
+        let mut rows: Vec<AnyElement> =
+            flags.map(|(title, field)| self.flag(title, None, field, state, cx)).into();
+        let current = self.options.log.max_lines;
+        let labels: Vec<SharedString> = LIMITS
+            .iter()
+            .map(|(n, key)| match key {
+                Some(key) => state.t(key),
+                None => format!("{n}").into(),
+            })
+            .collect();
+        let selected = LIMITS.iter().position(|(n, _)| *n == current);
+        let this = cx.entity();
+        let limit_picker = choice("log-max-lines", labels, selected, "", move |ix, _, cx| {
+            let max_lines = LIMITS[ix].0;
+            this.update(cx, |this, cx| {
+                this.change(|options| options.log.max_lines = max_lines, cx);
+            });
+        });
+        rows.push(
+            setting_row(
+                state.t("options.log_max_lines"),
+                Some(state.t("options.log_max_lines_hint")),
+                limit_picker,
+                state.palette,
+            )
+            .into_any_element(),
+        );
+        self.group(OptionGroup::Log, "options.log", rows, state, cx)
     }
 
     /// What only the launcher as a whole can decide.

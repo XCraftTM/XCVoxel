@@ -28,11 +28,11 @@ use crate::components::{
     local_icon, more_button, play_icon_button, segmented, small_icon, u,
 };
 use crate::dialogs::prompt::{self, Prompt};
-use crate::dialogs::{self, confirm, pick_files, pick_target};
+use crate::dialogs::{self, confirm, pick_files};
 use crate::reorder::Reorder;
 use crate::shell::XcVoxelShell;
 use crate::skeleton;
-use crate::state::{LauncherState, NoticeKind};
+use crate::state::LauncherState;
 use crate::theme_bridge::XcPalette;
 use crate::views::instance_actions::{open_folder, shortcut_menu};
 
@@ -601,13 +601,16 @@ fn world_menu(
     };
     let (p, active) = (state.palette, state.is_active(&this.id));
     let changing = state.is_changing(&this.id);
-    let [details, open, data_packs, rename, duplicate, back_up, delete] = [
+    let has_other_instance = state.instances.len() > 1;
+    let [details, open, data_packs, rename, duplicate, copy_to, backups, reset, delete] = [
         "worlds.details",
         "instance.open_folder",
         "worlds.data_packs",
         "action.rename",
         "instance.duplicate",
-        "worlds.back_up",
+        "worlds.copy_to",
+        "worlds.backups",
+        "worlds.reset",
         "action.delete",
     ]
     .map(|key| state.t(key));
@@ -639,9 +642,34 @@ fn world_menu(
         menu_item(duplicate, IconName::Copy).disabled(active).on_click(with_world(duplicate_world)),
     )
     .item(
-        menu_item(back_up, IconName::Archive).disabled(active).on_click(with_world(back_up_world)),
+        menu_item(copy_to, IconName::FolderOutput)
+            .disabled(active || !has_other_instance)
+            .on_click({
+                let (shell, id, world) = (shell.clone(), id.clone(), world.clone());
+                move |_, window, cx| {
+                    dialogs::world_tools::open_copy_to_instance(
+                        &shell,
+                        &id,
+                        world.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            }),
     )
+    .item(menu_item(backups, IconName::Archive).disabled(active).on_click({
+        let (shell, id, world) = (shell.clone(), id.clone(), world.clone());
+        move |_, window, cx| {
+            dialogs::world_tools::open_backups(&shell, &id, world.clone(), window, cx);
+        }
+    }))
     .separator()
+    .item(menu_item(reset, IconName::RotateCcw).disabled(active || changing).on_click({
+        let (shell, id, world) = (shell.clone(), id.clone(), world.clone());
+        move |_, window, cx| {
+            dialogs::world_tools::open_reset(&shell, &id, world.clone(), window, cx);
+        }
+    }))
     .item(
         // A copy or backup of it may not be done yet.
         menu_item(delete, IconName::Trash)
@@ -689,47 +717,6 @@ fn duplicate_world(
     let name = state.tf("instance.copy_name", &[("name", &world.name)]);
     let copy = name.to_string();
     this.world_job(name, move || worlds::clone_world(&world.path, &copy), window, cx);
-}
-
-fn back_up_world(
-    this: &WorldsTab,
-    world: WorldInfo,
-    window: &mut Window,
-    cx: &mut Context<WorldsTab>,
-) {
-    let state = &this.shell.read(cx).state;
-    let title = state.tf("worlds.backing_up", &[("name", &world.name)]);
-    let done_text = state.tf("worlds.backed_up", &[("name", &world.name)]);
-    let folder = this.game_dir(cx).map(|dir| dir.join("backups")).unwrap_or_default();
-    let _ = std::fs::create_dir_all(&folder);
-    let (shell, id) = (this.shell.clone(), this.id.clone());
-    pick_target(
-        &folder,
-        &format!("{}.zip", world.folder),
-        window,
-        cx,
-        move |target, window, cx| {
-            shell.update(cx, |shell, cx| {
-                let job = shell.new_job(title, Some(&id));
-                let file = target.clone();
-                shell.start_job(
-                    job,
-                    |_, _| async move {
-                        let work = move || worlds::backup_world(&world.path, &file);
-                        let done = tokio::task::spawn_blocking(work).await;
-                        done.map_err(|err| AppError::Other(err.to_string()))?
-                            .map_err(AppError::from)
-                    },
-                    move |shell, (), _, _| {
-                        let detail = Some(target.display().to_string());
-                        shell.state.notify(NoticeKind::Success, done_text, detail);
-                    },
-                    window,
-                    cx,
-                );
-            });
-        },
-    );
 }
 
 fn delete_world(

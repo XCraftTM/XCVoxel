@@ -88,6 +88,10 @@ pub struct LogTab {
     /// Levels of all lines. Those of a stack trace have the one of their message.
     levels: Vec<Level>,
     search: Entity<InputState>,
+    use_regex: bool,
+    regex_error: Option<String>,
+    /// Keep following the bottom of the live log as new lines arrive.
+    auto_scroll: bool,
     /// What the rows show, for a log with `counted` lines. `None` while each line has its row.
     rows: Option<Vec<Row>>,
     /// The widest row, which decides how far the log scrolls sideways.
@@ -138,6 +142,9 @@ impl LogTab {
             level: Level::Info,
             levels: Vec::new(),
             search,
+            use_regex: false,
+            regex_error: None,
+            auto_scroll: true,
             rows: None,
             widest: None,
             counted: 0,
@@ -267,7 +274,7 @@ impl LogTab {
 
     /// Follow new lines, and keep the search result and broken lines up to date.
     fn count_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        let raw_query = self.search.read(cx).value().trim().to_string();
         let state = &self.shell.read(cx).state;
         let columns = state.config.wrap_logs.then(|| columns(window, cx));
         let Some(log) = shown_log(&self.open, state, &self.id) else {
@@ -281,7 +288,6 @@ impl LogTab {
         // The scroll handle still describes the last drawn state.
         let handle = self.scroll.0.borrow().base_handle.clone();
         let offset = handle.offset();
-        let at_bottom = offset.y <= -handle.max_offset().y + px(1.0);
         let top_row = (-offset.y / u(LINE_HEIGHT).to_pixels(window.rem_size())).max(0.0) as usize;
         let top_line = self.rows.as_ref().and_then(|rows| Some(rows.get(top_row)?.0));
 
@@ -297,13 +303,14 @@ impl LogTab {
                 (LogStream::Stdout, None) => before,
             });
         }
-        let is_whole = query.is_empty() && self.level == Level::Info;
+        let (matcher, regex_err) = build_matcher(&raw_query, self.use_regex);
+        self.regex_error = regex_err;
+        let is_whole = matcher.matches_all() && self.level == Level::Info;
         self.rows = (!is_whole || columns.is_some()).then(|| {
             let lines = log.iter().zip(&self.levels).enumerate();
             let lines = lines.filter(|(_, (_, level))| **level >= self.level);
             let lines = lines.map(|(ix, ((_, line), _))| (ix, line));
-            let found =
-                lines.filter(|(_, line)| query.is_empty() || line.to_lowercase().contains(&query));
+            let found = lines.filter(|(_, line)| matcher.is_match(line));
             let columns = columns.unwrap_or(usize::MAX);
             found.flat_map(|(ix, line)| pieces(line, columns).map(move |part| (ix, part))).collect()
         });
@@ -321,7 +328,7 @@ impl LogTab {
         if let Some(line) = self.wanted_line.take() {
             let row = self.rows.as_ref().map_or(line, |rows| rows.partition_point(|r| r.0 < line));
             self.scroll.scroll_to_item(row, ScrollStrategy::Center);
-        } else if at_bottom && self.open.is_none() {
+        } else if self.auto_scroll && self.open.is_none() {
             self.scroll.scroll_to_bottom();
         }
     }
@@ -486,13 +493,53 @@ impl LogTab {
                 let search = Input::new(&self.search)
                     .prefix(small_icon(IconName::Search).text_color(p.text_muted))
                     .cleanable(true);
-                let search = div().w_full().max_w(u(260.0)).child(search);
+                let regex_tip = match &self.regex_error {
+                    Some(err) => state.tf("log.regex_invalid", &[("error", err)]),
+                    None => state.t("log.regex"),
+                };
+                let regex_btn = icon_button("log-regex", regex_tip, IconName::Regex, p)
+                    .aria_selected(self.use_regex)
+                    .when(self.regex_error.is_some(), |el| el.text_color(p.status_danger))
+                    .when(self.use_regex && self.regex_error.is_none(), |el| {
+                        el.text_color(p.accent_aqua)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.use_regex = !this.use_regex;
+                        this.counted = 0;
+                        cx.notify();
+                    }));
+                let search = h_flex()
+                    .w_full()
+                    .max_w(u(300.0))
+                    .gap(u(4.0))
+                    .child(div().flex_1().min_w_0().child(search))
+                    .child(regex_btn);
                 bar.child(levels).child(div().flex_1().min_w_0().child(search))
             })
             .when(!is_text, |bar| bar.child(div().flex_1()))
             .when(has_lines && is_text, |bar| {
                 let wraps = state.config.wrap_logs;
-                bar.child(
+                let auto_scroll = self.auto_scroll;
+                bar.when(self.open.is_none(), |bar| {
+                    bar.child(
+                        icon_button(
+                            "log-autoscroll",
+                            state.t("log.auto_scroll"),
+                            IconName::ArrowDownToLine,
+                            p,
+                        )
+                        .aria_selected(auto_scroll)
+                        .when(auto_scroll, |el| el.text_color(p.accent_aqua))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.auto_scroll = !this.auto_scroll;
+                            if this.auto_scroll {
+                                this.scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
                     icon_button("wrap-log", state.t("log.wrap"), IconName::TextWrap, p)
                         .aria_selected(wraps)
                         .when(wraps, |el| el.text_color(p.accent_aqua))
@@ -572,6 +619,40 @@ impl LogTab {
         .with_width_from_item(self.widest)
         .size_full()
         .py(u(12.0))
+    }
+}
+
+enum LogMatcher {
+    All,
+    Plain(String),
+    Regex(regex::Regex),
+}
+
+impl LogMatcher {
+    fn matches_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Plain(needle) => line.to_lowercase().contains(needle),
+            Self::Regex(re) => re.is_match(line),
+        }
+    }
+}
+
+fn build_matcher(query: &str, use_regex: bool) -> (LogMatcher, Option<String>) {
+    if query.is_empty() {
+        return (LogMatcher::All, None);
+    }
+    if use_regex {
+        match regex::RegexBuilder::new(query).case_insensitive(true).size_limit(1 << 20).build() {
+            Ok(re) => (LogMatcher::Regex(re), None),
+            Err(err) => (LogMatcher::All, Some(err.to_string())),
+        }
+    } else {
+        (LogMatcher::Plain(query.to_lowercase()), None)
     }
 }
 
@@ -803,5 +884,22 @@ mod tests {
         // Not after the first few characters, and never inside one.
         assert_eq!(cut("at com.example.Game", 9), ["at com.ex", "ample.Gam", "e"]);
         assert_eq!(cut("äöüäöü", 4), ["äöüä", "öü"]);
+    }
+
+    #[test]
+    fn regex_and_plain_log_matchers_handle_valid_and_invalid_patterns() {
+        let (plain, err) = build_matcher("ERROR", false);
+        assert!(err.is_none());
+        assert!(plain.is_match("[main/error] boom"));
+        assert!(!plain.is_match("[main/info] ok"));
+
+        let (re, err) = build_matcher(r"chunk\s+\d+", true);
+        assert!(err.is_none());
+        assert!(re.is_match("Loaded CHUNK 42"));
+        assert!(!re.is_match("Loaded chunk abc"));
+
+        let (bad, err) = build_matcher(r"[unclosed", true);
+        assert!(err.is_some());
+        assert!(bad.matches_all());
     }
 }

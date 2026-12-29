@@ -138,6 +138,12 @@ pub struct WindowOptions {
     pub quit_launcher: bool,
 }
 
+pub const DEFAULT_LOG_MAX_LINES: usize = 100_000;
+
+fn default_log_max_lines() -> usize {
+    DEFAULT_LOG_MAX_LINES
+}
+
 /// When the page with the game's log opens and closes by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -145,11 +151,19 @@ pub struct LogOptions {
     pub open_on_start: bool,
     pub open_on_crash: bool,
     pub close_on_quit: bool,
+    /// Maximum number of lines kept in memory for a running game (`0` = unlimited).
+    #[serde(default = "default_log_max_lines")]
+    pub max_lines: usize,
 }
 
 impl Default for LogOptions {
     fn default() -> Self {
-        Self { open_on_start: false, open_on_crash: true, close_on_quit: false }
+        Self {
+            open_on_start: false,
+            open_on_crash: true,
+            close_on_quit: false,
+            max_lines: DEFAULT_LOG_MAX_LINES,
+        }
     }
 }
 
@@ -207,5 +221,15 @@ mod tests {
 
         own.set_own(OptionGroup::Window, false, &launcher);
         assert_eq!(own, OwnOptions::default());
+    }
+
+    #[test]
+    fn log_max_lines_preserves_unlimited_and_defaults_old_configs() {
+        let old: LogOptions = toml::from_str("open_on_start = true\n").expect("old");
+        assert_eq!(old.max_lines, DEFAULT_LOG_MAX_LINES);
+        let unlimited = LogOptions { max_lines: 0, ..LogOptions::default() };
+        let raw = toml::to_string(&unlimited).expect("serialize");
+        let parsed: LogOptions = toml::from_str(&raw).expect("parse");
+        assert_eq!(parsed.max_lines, 0);
     }
 }

@@ -2077,8 +2077,9 @@ impl XcVoxelShell {
     // -------------------------------------------------------------------------
 
     fn log(&mut self, id: &str, stream: LogStream, line: impl Into<SharedString>) {
+        let limit = self.state.game_options(id).log.max_lines;
         if let Some(run) = self.state.runs.get_mut(id) {
-            run.logs.push(stream, line);
+            run.logs.push_with_limit(stream, line, limit);
         }
     }
 
