@@ -8,7 +8,8 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Anchor, AnyElement, Context, Entity, Hsla, SharedString, div, px};
+use gpui_kit::{Anchor, AnyElement, Context, Entity, FontWeight, Hsla, SharedString, div, px};
+use xcvoxel_app::InstanceStorage;
 use xcvoxel_core::{
     ACCENT_PRESETS, Motion, ProxyKind, SURFACE_PRESETS, ScreenshotUploadKind, SurfaceStyle,
     ThemeManifest, ThemeOverrides, ThemeRegistry, TrayMode, UiDensity,
@@ -17,7 +18,8 @@ use xcvoxel_core::{
 use crate::backend;
 use crate::components::{
     Disableable as _, HoverUnless as _, Menu, MenuItem, Pressable, button, card, card_row, choice,
-    hint, more_button, pressable, section_title, segmented, setting_row, small_icon, switch, u,
+    hint, more_button, pressable, section_title, segmented, setting_row, small_icon, storage_bar,
+    storage_legend, storage_segments, switch, u,
 };
 use crate::dialogs::{self, pick_folder};
 use crate::format;
@@ -1072,24 +1074,60 @@ fn instances_storage_section(
             .child(card_row(p).child(hint(state.t("storage.instances_empty"), p)))
             .into_any_element(),
         Some(list) => {
-            let grand_total: u64 = list.iter().map(|i| i.total).sum();
+            let aggregate = list.iter().fold(
+                InstanceStorage {
+                    instance_id: String::new(),
+                    name: String::new(),
+                    total: 0,
+                    mods: 0,
+                    worlds: 0,
+                    packs: 0,
+                    screenshots: 0,
+                    other: 0,
+                },
+                |mut acc, entry| {
+                    acc.total += entry.total;
+                    acc.mods += entry.mods;
+                    acc.worlds += entry.worlds;
+                    acc.packs += entry.packs;
+                    acc.screenshots += entry.screenshots;
+                    acc.other += entry.other;
+                    acc
+                },
+            );
+            let total_segments = storage_segments(&aggregate, state);
             let summary = state.tf(
                 "storage.instances_total",
-                &[("size", &format::bytes(grand_total)), ("n", &list.len().to_string())],
+                &[("size", &format::bytes(aggregate.total)), ("n", &list.len().to_string())],
             );
+            let header = v_flex()
+                .w_full()
+                .px(u(18.0))
+                .py(u(14.0))
+                .gap(u(10.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(hint(summary, p))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(format::bytes(aggregate.total)),
+                        ),
+                )
+                .child(storage_bar("all-inst-storage", &total_segments, 10.0, p))
+                .when(!total_segments.is_empty(), |el| {
+                    el.child(storage_legend(&total_segments, p))
+                });
             let rows = list.iter().enumerate().map(|(ix, entry)| {
                 let id = entry.instance_id.clone();
-                let parts = [
-                    ("storage.mods", entry.mods),
-                    ("storage.worlds", entry.worlds),
-                    ("storage.packs", entry.packs),
-                    ("storage.screenshots", entry.screenshots),
-                    ("storage.other", entry.other),
-                ];
-                let detail: Vec<String> = parts
-                    .into_iter()
-                    .filter(|(_, bytes)| *bytes > 0)
-                    .map(|(key, bytes)| format!("{}: {}", state.t(key), format::bytes(bytes)))
+                let segments = storage_segments(entry, state);
+                let detail: Vec<String> = segments
+                    .iter()
+                    .map(|seg| format!("{}: {}", seg.label, format::bytes(seg.bytes)))
                     .collect();
                 let detail = if detail.is_empty() {
                     state.t("settings.nothing_there")
@@ -1104,8 +1142,9 @@ fn instances_storage_section(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(u(2.0))
+                            .gap(u(5.0))
                             .child(div().truncate().child(entry.name.clone()))
+                            .child(storage_bar(format!("inst-row-{ix}"), &segments, 6.0, p))
                             .child(hint(detail, p).truncate()),
                     )
                     .child(
@@ -1125,11 +1164,7 @@ fn instances_storage_section(
                             })),
                     )
             });
-            v_flex()
-                .gap(u(8.0))
-                .child(hint(summary, p))
-                .child(card(p).children(rows))
-                .into_any_element()
+            card(p).child(header).children(rows).into_any_element()
         }
     };
     v_flex().gap(u(10.0)).child(section_title(state.t("storage.instances"), p)).child(body)

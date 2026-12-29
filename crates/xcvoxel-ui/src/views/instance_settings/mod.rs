@@ -9,7 +9,9 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div};
+use gpui_kit::{
+    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Task, Window, div,
+};
 use xcvoxel_app::InstanceStorage;
 use xcvoxel_core::{
     DEFAULT_SYNC_PROFILE_ID, GraphicsBackend, InstanceRecord, InstanceSyncConfig, InstanceSyncMode,
@@ -23,7 +25,7 @@ use crate::backend;
 use crate::components::{
     Disableable as _, MenuItem, button, card, card_row, choice, hint, icon_button, icon_plate,
     input_row, section_entry, section_list, section_title, segmented, setting_row, small_icon,
-    switch, u,
+    storage_bar, storage_legend, storage_segments, switch, u,
 };
 use crate::dialogs::new_instance::category_choice;
 use crate::dialogs::{self, pick_files, pick_folder};
@@ -284,36 +286,45 @@ impl SettingsTab {
         let open = button("open-folder")
             .label(state.t("instance.open_folder"))
             .on_click(move |_, _, cx| open_folder(&folder, cx));
-        let storage_card = {
-            let summary: AnyElement = match &self.storage {
-                None => hint(state.t("settings.counting"), p).into_any_element(),
-                Some(usage) => {
-                    let parts = [
-                        ("storage.mods", usage.mods),
-                        ("storage.worlds", usage.worlds),
-                        ("storage.packs", usage.packs),
-                        ("storage.screenshots", usage.screenshots),
-                        ("storage.other", usage.other),
-                    ];
-                    let details: Vec<String> = parts
-                        .into_iter()
-                        .filter(|(_, bytes)| *bytes > 0)
-                        .map(|(key, bytes)| format!("{}: {}", state.t(key), format::bytes(bytes)))
-                        .collect();
-                    let detail = if details.is_empty() {
-                        state.t("settings.nothing_there")
-                    } else {
-                        details.join(" · ").into()
-                    };
-                    v_flex()
-                        .items_end()
-                        .gap(u(2.0))
-                        .child(div().text_color(p.text_primary).child(format::bytes(usage.total)))
-                        .child(hint(detail, p))
-                        .into_any_element()
+        let storage_card = match &self.storage {
+            None => card(p).child(setting_row(
+                state.t("storage.breakdown_title"),
+                None,
+                hint(state.t("settings.counting"), p),
+                p,
+            )),
+            Some(usage) => {
+                let segments = storage_segments(usage, state);
+                let mut body = v_flex()
+                    .w_full()
+                    .px(u(18.0))
+                    .py(u(14.0))
+                    .gap(u(10.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_color(p.text_primary)
+                                    .child(state.t("storage.breakdown_title")),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(format::bytes(usage.total)),
+                            ),
+                    )
+                    .child(storage_bar("inst-storage", &segments, 10.0, p));
+                if segments.is_empty() {
+                    body = body.child(hint(state.t("settings.nothing_there"), p));
+                } else {
+                    body = body.child(storage_legend(&segments, p));
                 }
-            };
-            card(p).child(setting_row(state.t("storage.breakdown_title"), None, summary, p))
+                card(p).child(body)
+            }
         };
         let delete = button("delete-instance")
             .danger()

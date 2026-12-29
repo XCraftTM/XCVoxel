@@ -6,7 +6,7 @@ use std::{fs, slice};
 use uuid::Uuid;
 use xcvoxel_core::{
     DEFAULT_GROUP_NAME, GraphicsBackend, InstanceRecord, LoaderKind, copy_game_dir,
-    copy_game_dir_filtered, unix_now, write_file_atomic,
+    copy_game_dir_filtered, copy_game_dir_selected, unix_now, write_file_atomic,
 };
 use xcvoxel_instance::InstanceSettings;
 use xcvoxel_instance::content::write_thumbnail;
@@ -20,6 +20,60 @@ use crate::launcher::Launcher;
 /// Icons larger than this are scaled down.
 pub(crate) const ICON_SIZE: u32 = 256;
 
+/// High-level folder categories toggled by the quick checkboxes in the duplicate dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateGroup {
+    ModsAndConfigs,
+    Worlds,
+    Packs,
+    Screenshots,
+    Logs,
+}
+
+impl DuplicateGroup {
+    pub fn folders(self) -> &'static [&'static str] {
+        match self {
+            Self::ModsAndConfigs => &[
+                "mods",
+                "config",
+                "defaultconfigs",
+                "kubejs",
+                "scripts",
+                "datapacks",
+                "global_packs",
+                "openloader",
+                "coremods",
+            ],
+            Self::Worlds => &["saves", "backups"],
+            Self::Packs => &["resourcepacks", "shaderpacks"],
+            Self::Screenshots => &["screenshots"],
+            Self::Logs => &["logs", "crash-reports", "debug"],
+        }
+    }
+
+    pub fn matches(self, top_level: &str) -> bool {
+        self.folders().iter().any(|folder| folder.eq_ignore_ascii_case(top_level))
+    }
+}
+
+/// Top-level entries of a game folder and whether they are selected by default when duplicating.
+pub fn duplicate_entries(game_dir: &Path) -> Vec<(String, bool)> {
+    let Ok(entries) = fs::read_dir(game_dir) else {
+        return Vec::new();
+    };
+    let mut list: Vec<(String, bool, bool)> = entries
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            let selected = !DuplicateGroup::Logs.matches(&name);
+            (name, is_dir, selected)
+        })
+        .collect();
+    list.sort_by_cached_key(|(name, is_dir, _)| (!*is_dir, name.to_lowercase()));
+    list.into_iter().map(|(name, _, selected)| (name, selected)).collect()
+}
+
 /// What parts of an instance to include when duplicating it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateOptions {
@@ -32,6 +86,9 @@ pub struct DuplicateOptions {
     pub screenshots: bool,
     pub logs: bool,
     pub copy_playtime: bool,
+    /// Explicit relative paths inside `minecraft/` to copy. When `Some`, replaces the category
+    /// toggles above; each entry may be a file or a whole directory.
+    pub selected_files: Option<Vec<String>>,
 }
 
 impl DuplicateOptions {
@@ -46,6 +103,7 @@ impl DuplicateOptions {
             screenshots: true,
             logs: false,
             copy_playtime: false,
+            selected_files: None,
         }
     }
 
@@ -237,39 +295,51 @@ impl Launcher {
             (self.instance_dir(&original), self.instance_dir(&record), folder.clone());
         blocking(move || {
             let _copying = copying;
-            let mut skip: Vec<&str> = Vec::new();
-            if !options.mods_and_configs {
-                skip.extend([
-                    "mods",
-                    "config",
-                    "defaultconfigs",
-                    "kubejs",
-                    "scripts",
-                    "datapacks",
-                    "global_packs",
-                    "openloader",
-                    "coremods",
-                ]);
-            }
-            if !options.worlds {
-                skip.extend(["saves", "backups"]);
-            }
-            if !options.packs {
-                skip.extend(["resourcepacks", "shaderpacks"]);
-            }
-            if !options.screenshots {
-                skip.push("screenshots");
-            }
-            if !options.logs {
-                skip.extend(["logs", "crash-reports", "debug"]);
-            }
-            copy_game_dir_filtered(&source.join("minecraft"), &target.join("minecraft"), &skip)?;
+            let copy_index = match &options.selected_files {
+                Some(selected) => {
+                    copy_game_dir_selected(
+                        &source.join("minecraft"),
+                        &target.join("minecraft"),
+                        selected,
+                    )?;
+                    selected.iter().any(|rel| {
+                        let top = rel.split('/').next().unwrap_or("");
+                        top.eq_ignore_ascii_case("mods")
+                            || top.eq_ignore_ascii_case("resourcepacks")
+                            || top.eq_ignore_ascii_case("shaderpacks")
+                    })
+                }
+                None => {
+                    let mut skip: Vec<&str> = Vec::new();
+                    if !options.mods_and_configs {
+                        skip.extend(DuplicateGroup::ModsAndConfigs.folders());
+                    }
+                    if !options.worlds {
+                        skip.extend(DuplicateGroup::Worlds.folders());
+                    }
+                    if !options.packs {
+                        skip.extend(DuplicateGroup::Packs.folders());
+                    }
+                    if !options.screenshots {
+                        skip.extend(DuplicateGroup::Screenshots.folders());
+                    }
+                    if !options.logs {
+                        skip.extend(DuplicateGroup::Logs.folders());
+                    }
+                    copy_game_dir_filtered(
+                        &source.join("minecraft"),
+                        &target.join("minecraft"),
+                        &skip,
+                    )?;
+                    options.mods_and_configs
+                }
+            };
             for sub in ["patches", "jarmods", "libraries"] {
                 if source.join(sub).is_dir() {
                     copy_game_dir(&source.join(sub), &target.join(sub))?;
                 }
             }
-            if options.mods_and_configs && source.join(".index").is_dir() {
+            if copy_index && source.join(".index").is_dir() {
                 copy_game_dir(&source.join(".index"), &target.join(".index"))?;
             }
             Ok(InstanceSettings::load(&source)?.save(&target)?)
@@ -540,6 +610,7 @@ pub(crate) mod tests {
                     screenshots: false,
                     logs: false,
                     copy_playtime: true,
+                    selected_files: None,
                 },
             )
             .await
@@ -551,5 +622,21 @@ pub(crate) mod tests {
         assert!(!copy_game.join("saves/World/level.dat").exists());
         assert!(!copy_game.join("screenshots/shot.png").exists());
         assert!(!copy_game.join("logs/latest.log").exists());
+
+        let custom = launcher
+            .duplicate_instance_with(
+                &orig.id,
+                DuplicateOptions {
+                    selected_files: Some(vec!["saves/World".into(), "logs/latest.log".into()]),
+                    ..DuplicateOptions::standard("Custom Picks")
+                },
+            )
+            .await
+            .expect("custom dup");
+        let custom_game = launcher.game_dir(&custom);
+        assert!(custom_game.join("saves/World/level.dat").is_file());
+        assert!(custom_game.join("logs/latest.log").is_file());
+        assert!(!custom_game.join("mods/a.jar").exists());
+        assert!(!custom_game.join("options.txt").exists());
     }
 }

@@ -23,8 +23,9 @@ use gpui_kit::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Corners, Div,
     ElementId, Entity, FontWeight, Hsla, ImageSource, ObjectFit, Pixels, Rems, SharedString,
     Stateful, StyleRefinement, TestSupportExt as _, Window, div, img, linear_color_stop,
-    linear_gradient, px, rems, transparent_black,
+    linear_gradient, px, relative, rems, transparent_black,
 };
+use xcvoxel_app::InstanceStorage;
 use xcvoxel_auth::AccountRecord;
 use xcvoxel_core::StoreConfigRecord;
 use xcvoxel_store::Side;
@@ -32,6 +33,7 @@ use xcvoxel_store_builtin::icon_url;
 
 use crate::assets::{backdrop, instance_icon, is_complete};
 use crate::chrome::RAIL_WIDTH;
+use crate::format;
 use crate::motion;
 use crate::plates::Backdrop;
 use crate::state::LauncherState;
@@ -954,6 +956,131 @@ pub fn small_icon(icon: IconName) -> Icon {
     Icon::new(icon).small()
 }
 
+/// One colored category slice inside a disk-usage bar.
+pub struct StorageSegment {
+    pub label: SharedString,
+    pub bytes: u64,
+    pub color: Hsla,
+}
+
+/// Category breakdown of an instance's disk usage with distinct, non-Play-green palette colors.
+pub fn storage_segments(usage: &InstanceStorage, state: &LauncherState) -> Vec<StorageSegment> {
+    let p = state.palette;
+    [
+        ("storage.mods", usage.mods, parse_hsla("#00D8F0")),
+        ("storage.worlds", usage.worlds, parse_hsla("#4DA3FF")),
+        ("storage.packs", usage.packs, parse_hsla("#A78BFA")),
+        ("storage.screenshots", usage.screenshots, parse_hsla("#F0C64D")),
+        ("storage.other", usage.other, p.text_muted),
+    ]
+    .into_iter()
+    .filter(|(_, bytes, _)| *bytes > 0)
+    .map(|(key, bytes, color)| StorageSegment { label: state.t(key), bytes, color })
+    .collect()
+}
+
+/// Proportional widths in `0.0..=1.0` summing to `1.0`, giving tiny non-zero slices a thin
+/// minimum share so every present category stays visible in the bar.
+pub fn storage_shares(sizes: &[u64]) -> Vec<f32> {
+    let total: u64 = sizes.iter().sum();
+    if sizes.is_empty() || total == 0 {
+        return Vec::new();
+    }
+    let min_share = (0.025_f64).min(0.8 / sizes.len() as f64);
+    let mut fixed = vec![false; sizes.len()];
+    loop {
+        let fixed_count = fixed.iter().filter(|&&f| f).count();
+        let remaining_share = (1.0 - fixed_count as f64 * min_share).max(0.0);
+        let free_total: u64 = sizes
+            .iter()
+            .zip(&fixed)
+            .filter_map(|(&bytes, &is_fixed)| (!is_fixed).then_some(bytes))
+            .sum();
+        if free_total == 0 {
+            let share = 1.0 / sizes.len() as f32;
+            return vec![share; sizes.len()];
+        }
+        let mut changed = false;
+        for (ix, &bytes) in sizes.iter().enumerate() {
+            if !fixed[ix] && remaining_share * (bytes as f64 / free_total as f64) < min_share {
+                fixed[ix] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return sizes
+                .iter()
+                .zip(&fixed)
+                .map(|(&bytes, &is_fixed)| {
+                    if is_fixed {
+                        min_share as f32
+                    } else {
+                        (remaining_share * (bytes as f64 / free_total as f64)) as f32
+                    }
+                })
+                .collect();
+        }
+    }
+}
+
+/// Segmented horizontal disk-space bar with per-category tooltips.
+pub fn storage_bar(
+    id: impl Into<SharedString>,
+    segments: &[StorageSegment],
+    height: f32,
+    p: XcPalette,
+) -> Div {
+    let id = id.into();
+    let total: u64 = segments.iter().map(|s| s.bytes).sum();
+    let sizes: Vec<u64> = segments.iter().map(|s| s.bytes).collect();
+    let shares = storage_shares(&sizes);
+    let count = segments.len();
+
+    let mut track = h_flex().w_full().h(u(height)).rounded_full().overflow_hidden().bg(p.bg_input);
+    for (ix, (seg, share)) in segments.iter().zip(shares).enumerate() {
+        let pct = if total > 0 { (seg.bytes as f64 / total as f64) * 100.0 } else { 0.0 };
+        let pct_label = if pct > 0.0 && pct < 1.0 {
+            "< 1%".to_string()
+        } else {
+            format!("{}%", pct.round() as u32)
+        };
+        let tip: SharedString =
+            format!("{}: {} ({pct_label})", seg.label, format::bytes(seg.bytes)).into();
+        let slice = div()
+            .id(SharedString::from(format!("{id}-seg-{ix}")))
+            .h_full()
+            .w(relative(share))
+            .bg(seg.color)
+            .when(ix == 0, |el| el.rounded_l_full())
+            .when(ix + 1 == count, |el| el.rounded_r_full())
+            .when(ix + 1 < count, |el| el.border_r(px(2.0)).border_color(p.bg_surface))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        track = track.child(slice);
+    }
+    track
+}
+
+/// Colored legend dots paired with category labels and sizes below a [`storage_bar`].
+pub fn storage_legend(segments: &[StorageSegment], p: XcPalette) -> Div {
+    h_flex().flex_wrap().items_center().gap_x(u(16.0)).gap_y(u(6.0)).children(segments.iter().map(
+        |seg| {
+            h_flex()
+                .items_center()
+                .gap(u(6.0))
+                .child(div().flex_none().size(u(8.0)).rounded_full().bg(seg.color))
+                .child(
+                    div().text_size(u(12.5)).text_color(p.text_secondary).child(seg.label.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(u(12.5))
+                        .text_color(p.text_muted)
+                        .child(format::bytes(seg.bytes)),
+                )
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +1089,17 @@ mod tests {
     fn a_wider_page_fits_more_tiles() {
         let pictures = |width| tiles_per_line(width, 278.0, 14.0);
         assert_eq!([100.0, 1154.0, 1153.0, 1789.0].map(pictures), [1, 4, 3, 6]);
+    }
+
+    #[test]
+    fn storage_shares_keep_tiny_slices_visible_and_sum_to_one() {
+        let shares = storage_shares(&[2_048, 657_408, 3_072, 1_024]);
+        assert_eq!(shares.len(), 4);
+        assert!(shares.iter().all(|&s| s >= 0.024));
+        let sum: f32 = shares.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "sum was {sum}");
+        assert!(shares[1] > 0.9);
+        assert!(storage_shares(&[]).is_empty());
+        assert!(storage_shares(&[0, 0]).is_empty());
     }
 }

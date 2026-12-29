@@ -772,14 +772,6 @@ impl LauncherState {
         })
     }
 
-    /// Instance offered at the top of the library: running, else last played, else newest.
-    pub fn continue_instance(&self) -> Option<&InstanceRecord> {
-        self.instances.iter().max_by_key(|i| {
-            let active = self.run(&i.id).is_some_and(InstanceRunState::is_active);
-            (active, i.last_played_at, i.created_at)
-        })
-    }
-
     pub fn pinned_instances(&self) -> impl Iterator<Item = &InstanceRecord> {
         self.instances.iter().filter(|i| i.pinned)
     }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::error::{CoreError, CoreResult};
+use crate::paths::safe_join;
 use crate::time::parse_local_time;
 
 /// Well-known content folders inside a Minecraft game directory.
@@ -142,6 +143,60 @@ pub fn copy_game_dir_filtered(source: &Path, target: &Path, skip_top: &[&str]) -
     Ok(())
 }
 
+/// Copy only explicitly selected relative files and folders from `source` into `target`.
+///
+/// Guards against path traversal (`..`, absolute paths) and skips symbolic links at any depth.
+pub fn copy_game_dir_selected(source: &Path, target: &Path, selected: &[String]) -> CoreResult<()> {
+    let io_error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| CoreError::Io { path, source }
+    };
+    fs::create_dir_all(target).map_err(io_error(target))?;
+    if !source.is_dir() {
+        return Ok(());
+    }
+    for rel in selected {
+        let from = safe_join(source, rel)?;
+        let to = safe_join(target, rel)?;
+        // Reject symbolic links anywhere along the relative path inside `source`.
+        if has_symlink_component(source, &from)? {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&from) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_game_dir(&from, &to)?;
+        } else if meta.is_file() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(io_error(parent))?;
+            }
+            fs::copy(&from, &to).map_err(io_error(&from))?;
+        }
+    }
+    Ok(())
+}
+
+fn has_symlink_component(root: &Path, full: &Path) -> CoreResult<bool> {
+    let Ok(rel) = full.strip_prefix(root) else {
+        return Ok(true);
+    };
+    let mut cursor = root.to_path_buf();
+    for part in rel.components() {
+        cursor.push(part);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return Ok(false);
+        };
+        if meta.file_type().is_symlink() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn visible_entries(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -223,5 +278,28 @@ mod tests {
         let empty = tmp.path().join("c");
         copy_game_dir(&tmp.path().join("missing"), &empty).expect("copy nothing");
         assert!(empty.is_dir());
+    }
+
+    #[test]
+    fn copy_selected_copies_only_requested_files_and_blocks_traversal() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (source, target) = (tmp.path().join("src"), tmp.path().join("dst"));
+        touch(&source.join("saves/Keep/level.dat"));
+        touch(&source.join("saves/Skip/level.dat"));
+        touch(&source.join("mods/sodium.jar"));
+        touch(&source.join("options.txt"));
+        touch(&source.join("logs/latest.log"));
+
+        copy_game_dir_selected(&source, &target, &["saves/Keep".into(), "options.txt".into()])
+            .expect("selected copy");
+
+        assert!(target.join("saves/Keep/level.dat").is_file());
+        assert!(target.join("options.txt").is_file());
+        assert!(!target.join("saves/Skip").exists());
+        assert!(!target.join("mods").exists());
+        assert!(!target.join("logs").exists());
+
+        let err = copy_game_dir_selected(&source, &target, &["../escape.txt".into()]);
+        assert!(matches!(err, Err(CoreError::UnsafePath(_))));
     }
 }

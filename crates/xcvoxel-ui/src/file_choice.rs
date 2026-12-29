@@ -67,6 +67,66 @@ impl FileChoice {
         self.chosen.iter().cloned().collect()
     }
 
+    pub fn top_level_names(&self) -> Vec<String> {
+        self.known.get("").into_iter().flatten().map(|entry| entry.name.clone()).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.known.get("").is_none_or(Vec::is_empty)
+    }
+
+    pub fn select_all(&mut self) {
+        self.chosen = self.top_level_names().into_iter().collect();
+    }
+
+    pub fn clear_all(&mut self) {
+        self.chosen.clear();
+    }
+
+    pub fn set_selected(&mut self, path: &str, on: bool) {
+        if on {
+            if self.choice(path) == Choice::All {
+                return;
+            }
+            self.chosen.retain(|chosen| !is_inside(chosen, path));
+            self.chosen.insert(path.to_string());
+            self.merge_up(parent(path));
+        } else {
+            self.chosen.remove(path);
+            self.chosen.retain(|chosen| !is_inside(chosen, path));
+            if self.chosen_folder(path).is_some() {
+                self.toggle(path);
+            }
+        }
+    }
+
+    /// Combined state of all top-level entries matching `predicate`, or `None` when none exist.
+    pub fn group_choice(&self, predicate: impl Fn(&str) -> bool) -> Option<Choice> {
+        let mut saw_all = false;
+        let mut saw_none = false;
+        let mut saw_some = false;
+        for name in self.top_level_names() {
+            if !predicate(&name) {
+                continue;
+            }
+            match self.choice(&name) {
+                Choice::All => saw_all = true,
+                Choice::None => saw_none = true,
+                Choice::Some => saw_some = true,
+            }
+        }
+        if !saw_all && !saw_none && !saw_some {
+            return None;
+        }
+        if saw_some || (saw_all && saw_none) {
+            Some(Choice::Some)
+        } else if saw_all {
+            Some(Choice::All)
+        } else {
+            Some(Choice::None)
+        }
+    }
+
     pub fn choice(&self, path: &str) -> Choice {
         if self.chosen.contains(path) || self.chosen_folder(path).is_some() {
             Choice::All
@@ -230,5 +290,22 @@ mod tests {
                 ("options.txt".into(), 0)
             ]
         );
+    }
+
+    #[test]
+    fn set_selected_and_group_choice_stay_in_sync() {
+        let (_dir, mut files) = files();
+        assert_eq!(files.group_choice(|n| n == "config"), Some(Choice::All));
+        files.toggle_open("config");
+        files.toggle("config/a.toml");
+        assert_eq!(files.group_choice(|n| n == "config"), Some(Choice::Some));
+        files.set_selected("config", false);
+        assert_eq!(files.choice("config"), Choice::None);
+        files.set_selected("config", true);
+        assert_eq!(files.choice("config"), Choice::All);
+        files.clear_all();
+        assert!(files.selected().is_empty());
+        files.select_all();
+        assert_eq!(files.selected(), ["config", "options.txt"]);
     }
 }

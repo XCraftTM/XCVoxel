@@ -1,4 +1,4 @@
-//! Library: the instance to continue with, then all instances by category.
+//! Library: all instances by category.
 
 use std::f32::consts::FRAC_PI_2;
 use std::ops::Range;
@@ -21,8 +21,8 @@ use xcvoxel_core::{
 
 use crate::assets::{backdrop, instance_icon};
 use crate::components::{
-    Disableable as _, HoverUnless as _, Menu, MenuItem, PAGE_PADDING, Pressable, banner, button,
-    choice, empty_state, exact_time, icon_button, icon_plate, more_button, page_title, page_width,
+    Disableable as _, HoverUnless as _, Menu, MenuItem, PAGE_PADDING, Pressable, button, choice,
+    empty_state, exact_time, icon_button, icon_plate, more_button, page_title, page_width,
     pick_box, pressable, progress_bar, reverse_button, section_title, small_icon, tiles_per_line,
     title_link, u,
 };
@@ -31,9 +31,7 @@ use crate::motion;
 use crate::plates::Backdrop;
 use crate::shell::XcVoxelShell;
 use crate::state::{ActiveTask, InstanceRunState, LauncherState, LibrarySection, Page};
-use crate::views::instance_actions::{
-    categories, instance_menu, pin_look, play_button, running_since,
-};
+use crate::views::instance_actions::{categories, instance_menu, pin_look, running_since};
 
 const TILE_MIN_WIDTH: f32 = 164.0;
 const TILE_GAP: f32 = 18.0;
@@ -98,8 +96,8 @@ impl Nearby {
             _ => start - screen..start + 2.0 * screen,
         };
         let (columns, height, gap) = lines(state, columns);
-        // Panel, tool bar and the gaps between them.
-        let top = if state.search.trim().is_empty() { 256.0 } else { 82.0 };
+        // Tool bar and the gap below it.
+        let top = 82.0;
         Self { visible, columns, height, gap, top, drawn: 0 }
     }
 
@@ -135,11 +133,10 @@ pub fn render(
 ) -> AnyElement {
     let state = &shell.state;
     let p = state.palette;
-    let Some(next) = state.continue_instance() else {
+    if state.instances.is_empty() {
         return empty_library(state, cx);
-    };
+    }
 
-    let searching = !state.search.trim().is_empty() || state.library_loader_filter.is_some();
     let sections = state.library_sections();
     let columns = tiles_per_line(page_width(window), TILE_MIN_WIDTH, TILE_GAP).max(2);
     let mut nearby = Nearby::new(state, shell.library_top.get(), columns, window);
@@ -192,7 +189,6 @@ pub fn render(
             .pb(u(32.0))
             .gap(u(26.0))
             .child(watch_scrolling(shell, cx))
-            .when(!searching, |el| el.child(continue_panel(state, next, cx)))
             .child(toolbar(shell, cx))
             .child(list),
     );
@@ -350,71 +346,6 @@ pub fn version_label(loader: LoaderKind, mc_version: &str) -> SharedString {
         LoaderKind::Vanilla => format!("Minecraft {mc_version}").into(),
         loader => format!("{loader} {mc_version}").into(),
     }
-}
-
-/// Large panel for the instance the user most likely wants to play next.
-fn continue_panel(
-    state: &LauncherState,
-    inst: &InstanceRecord,
-    cx: &mut Context<XcVoxelShell>,
-) -> AnyElement {
-    let p = state.palette;
-    let id = inst.id.clone();
-    let run = state.run(&id);
-    let preparing = run.is_some_and(|run| run.is_active() && !run.is_running());
-
-    let status: AnyElement = if preparing {
-        let stage = run.map(|run| state.stage_label(run.stage)).unwrap_or_default();
-        let percent = state.launch_task(&id).and_then(ActiveTask::percent);
-        v_flex()
-            .max_w(u(320.0))
-            .gap(u(8.0))
-            .child(div().text_color(p.text_secondary).child(stage))
-            .child(progress_bar("continue-progress", percent).small())
-            .into_any_element()
-    } else if let Some(run) = run.filter(|run| run.is_running()) {
-        running_since("next", state.running_label(run), run, state).into_any_element()
-    } else {
-        play_history(state, inst).into_any_element()
-    };
-
-    let panel = pressable("continue", inst.name.clone(), p)
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .w_full()
-        .h(u(148.0))
-        .gap(u(22.0))
-        .px(u(24.0))
-        .rounded(p.radius_lg)
-        .bg(p.bg_surface)
-        .overflow_hidden()
-        .hover(move |s| s.border_color(p.border_strong))
-        .children(banner(&inst.banner, &inst.icon_key, p.bg_surface, p.radius_lg))
-        .child(icon_plate(&inst.icon_key, &inst.plate, 100.0, p))
-        .child(
-            v_flex()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .gap(u(4.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(u(26.0))
-                        .line_height(u(34.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(inst.name.clone()),
-                )
-                .child(div().text_color(p.text_secondary).child(version_line(inst)))
-                .child(status),
-        )
-        .child(div().relative().flex_none().child(play_button(state, inst, &cx.entity())))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_instance_default(&id, cx);
-        }));
-    instance_menu(&cx.entity(), &inst.id).on(panel).into_any_element()
 }
 
 /// "Last played 3 h ago · Played 12 h 4 min"

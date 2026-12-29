@@ -24,6 +24,7 @@ pub use config::{
 pub use error::{CoreError, CoreResult};
 pub use instance_dir::{
     ContentFolder, InstanceOverview, Screenshot, copy_game_dir, copy_game_dir_filtered,
+    copy_game_dir_selected,
 };
 pub use locale::{LocaleCatalog, LocaleRegistry};
 pub use model::{
