@@ -124,6 +124,21 @@ impl LauncherPaths {
         self.sync_dir().join("profiles.toml")
     }
 
+    /// Device-local cross-device sync settings (`sync/device.toml`).
+    pub fn device_sync_config_file(&self) -> PathBuf {
+        self.sync_dir().join("device.toml")
+    }
+
+    /// Last synced 3-way baseline state for cross-device sync (`sync/device_state.json`).
+    pub fn device_sync_state_file(&self) -> PathBuf {
+        self.sync_dir().join("device_state.json")
+    }
+
+    /// Automatic local rollback snapshots taken before cross-device sync overwrites files.
+    pub fn sync_backups_dir(&self) -> PathBuf {
+        self.cache_dir().join("sync-backups")
+    }
+
     pub fn instances_dir(&self) -> PathBuf {
         self.root.join("instances")
     }

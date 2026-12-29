@@ -37,8 +37,8 @@ pub use paths::{
 };
 pub use sync::{
     DEFAULT_SYNC_PROFILE_ID, InstanceSyncConfig, InstanceSyncMode, KNOWN_CLIENT_CONFIGS,
-    KnownClientConfig, LocalSyncConfig, OptionsSyncCategories, SyncProfile, known_client_config,
-    normalize_config_path, profile_slug,
+    KnownClientConfig, LocalSyncConfig, OptionsSyncCategories, POPULAR_CUSTOM_PATHS, SyncProfile,
+    known_client_config, normalize_config_path, normalize_game_path, profile_slug,
 };
 pub use theme::{
     ACCENT_PRESETS, RgbaColor, SURFACE_PRESETS, ThemeColors, ThemeManifest, ThemeRegistry,

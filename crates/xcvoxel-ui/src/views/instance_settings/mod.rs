@@ -5,6 +5,7 @@ mod version;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -19,14 +20,15 @@ use self::version::Builds;
 use super::game_options::{GameOptionsView, GameSection};
 use crate::backend;
 use crate::components::{
-    Disableable as _, button, card, choice, icon_button, icon_plate, input_row, section_entry,
-    section_list, section_title, segmented, setting_row, switch, u,
+    Disableable as _, MenuItem, button, card, card_row, choice, hint, icon_button, icon_plate,
+    input_row, section_entry, section_list, section_title, segmented, setting_row, small_icon,
+    switch, u,
 };
 use crate::dialogs::new_instance::category_choice;
-use crate::dialogs::{self, pick_folder};
+use crate::dialogs::{self, pick_files, pick_folder};
 use crate::reorder::Reorder;
 use crate::shell::XcVoxelShell;
-use crate::state::{LauncherState, Page, SettingsSection};
+use crate::state::{LauncherState, NoticeKind, Page, SettingsSection};
 use crate::views::instance_actions::open_folder;
 
 pub const GRAPHICS_OPTIONS: [(GraphicsBackend, &str); 3] = [
@@ -434,6 +436,13 @@ impl SettingsTab {
                 eff.exclude_mod_configs,
                 |s, v| s.exclude_mod_configs = v,
             );
+            add(
+                !profile.custom_paths.is_empty(),
+                "excl-custom-paths",
+                "sync.exclude_custom_paths",
+                eff.exclude_custom_paths,
+                |s, v| s.exclude_custom_paths = v,
+            );
             (!rows.is_empty()).then(|| {
                 v_flex()
                     .gap(u(12.0))
@@ -442,7 +451,186 @@ impl SettingsTab {
             })
         });
 
-        v_flex().gap(u(20.0)).child(main_card).children(overrides).into_any_element()
+        let device_section = state.device_sync.is_configured().then(|| {
+            let toggle = switch("inst-device-sync")
+                .accessibility_label(state.t("sync.instance_device_sync"))
+                .checked(eff.device_sync)
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.edit_sync(|sync| sync.device_sync = on, cx);
+                }));
+
+            let worlds = backend::launcher(cx).instance_world_paths(&self.id);
+            let this_world = cx.entity();
+            let chosen_paths = eff.device_custom_paths.clone();
+            let world_btn = (!worlds.is_empty()).then(|| {
+                button("inst-add-world")
+                    .label(state.t("sync.add_world"))
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for rel in worlds.clone() {
+                            let is_on = chosen_paths.iter().any(|p| p.eq_ignore_ascii_case(&rel));
+                            let label = rel.strip_prefix("saves/").unwrap_or(&rel).to_string();
+                            let this = this_world.clone();
+                            menu = menu.item(MenuItem::new(label).checked(is_on).on_click(
+                                move |_, _, cx| {
+                                    let rel = rel.clone();
+                                    this.update(cx, |this, cx| {
+                                        this.edit_sync(
+                                            |sync| {
+                                                sync.set_device_custom_path(&rel, !is_on);
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            });
+
+            let this_pick = cx.entity();
+            let shell_pick = self.shell.clone();
+            let inst_id_pick = self.id.clone();
+            let pick_folder_lbl = state.t("sync.pick_custom_folder");
+            let pick_file_lbl = state.t("sync.pick_custom_file");
+            let add_btn = button("inst-add-custom")
+                .icon(small_icon(IconName::Plus))
+                .label(state.t("action.add"))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    let (t1, s1, id1) =
+                        (this_pick.clone(), shell_pick.clone(), inst_id_pick.clone());
+                    let (t2, s2, id2) =
+                        (this_pick.clone(), shell_pick.clone(), inst_id_pick.clone());
+                    menu.item(
+                        MenuItem::new(pick_folder_lbl.clone())
+                            .icon(small_icon(IconName::Folder))
+                            .on_click(move |_, window, cx| {
+                                let (t, s, id) = (t1.clone(), s1.clone(), id1.clone());
+                                pick_folder(window, cx, move |picked, _, cx| {
+                                    let rel = s.read(cx).relative_game_path_from_picker(
+                                        &picked,
+                                        true,
+                                        Some(&id),
+                                    );
+                                    if let Some(rel) = rel {
+                                        t.update(cx, |this, cx| {
+                                            this.edit_sync(
+                                                |sync| {
+                                                    sync.set_device_custom_path(&rel, true);
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    } else {
+                                        s.update(cx, |shell, cx| {
+                                            let title = shell.state.t("sync.pick_inside_instance");
+                                            shell.state.notify(NoticeKind::Info, title, None);
+                                            cx.notify();
+                                        });
+                                    }
+                                });
+                            }),
+                    )
+                    .item(
+                        MenuItem::new(pick_file_lbl.clone())
+                            .icon(small_icon(IconName::FileText))
+                            .on_click(move |_, window, cx| {
+                                let (t, s, id) = (t2.clone(), s2.clone(), id2.clone());
+                                pick_files(false, window, cx, move |mut picked, _, cx| {
+                                    if let Some(file) = picked.pop() {
+                                        let rel = s.read(cx).relative_game_path_from_picker(
+                                            &file,
+                                            true,
+                                            Some(&id),
+                                        );
+                                        if let Some(rel) = rel {
+                                            t.update(cx, |this, cx| {
+                                                this.edit_sync(
+                                                    |sync| {
+                                                        sync.set_device_custom_path(&rel, true);
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        } else {
+                                            s.update(cx, |shell, cx| {
+                                                let title =
+                                                    shell.state.t("sync.pick_inside_instance");
+                                                shell.state.notify(NoticeKind::Info, title, None);
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                });
+                            }),
+                    )
+                });
+
+            let custom_rows: Vec<AnyElement> = eff
+                .device_custom_paths
+                .iter()
+                .enumerate()
+                .map(|(ix, rel)| {
+                    let rel_rem = rel.clone();
+                    let rem = icon_button(
+                        SharedString::from(format!("inst-dev-custom-rem-{ix}")),
+                        state.t("action.remove"),
+                        IconName::X,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let rel = rel_rem.clone();
+                        this.edit_sync(
+                            |sync| {
+                                sync.set_device_custom_path(&rel, false);
+                            },
+                            cx,
+                        );
+                    }));
+                    setting_row(rel.clone(), None, rem, p).into_any_element()
+                })
+                .collect();
+
+            v_flex().gap(u(12.0)).child(section_title(state.t("sync.tab_devices"), p)).child(
+                card(p)
+                    .child(setting_row(
+                        state.t("sync.instance_device_sync"),
+                        Some(state.t("sync.instance_device_sync_hint")),
+                        toggle,
+                        p,
+                    ))
+                    .when(eff.device_sync, |c| {
+                        c.child(
+                            card_row(p)
+                                .justify_between()
+                                .gap(u(16.0))
+                                .child(
+                                    hint(state.t("sync.instance_device_custom_hint"), p)
+                                        .flex_1()
+                                        .min_w_0(),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap(u(8.0))
+                                        .children(world_btn)
+                                        .child(add_btn),
+                                ),
+                        )
+                        .children(custom_rows)
+                    }),
+            )
+        });
+
+        v_flex()
+            .gap(u(20.0))
+            .child(main_card)
+            .children(overrides)
+            .children(device_section)
+            .into_any_element()
     }
 
     fn advanced(

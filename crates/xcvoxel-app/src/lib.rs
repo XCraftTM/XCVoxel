@@ -8,6 +8,7 @@ pub mod content;
 mod culprit;
 pub mod default_skins;
 mod deletion;
+pub mod device_sync;
 mod diagnosis;
 pub mod error;
 mod game_pictures;
@@ -37,6 +38,7 @@ pub use command_line::{command_line, in_terminals, set_in_terminals};
 pub use components::{Part, part_of};
 pub use culprit::{CulpritSearch, CulpritStep};
 pub use deletion::Deletion;
+pub use device_sync::DeviceSyncRun;
 pub use diagnosis::{Change, Diagnosis, Fact, LogToRead, ModChange, Reason, Suspect};
 pub use error::{AppError, AppResult, IN_USE};
 pub use game_pictures::GamePicture;
@@ -54,4 +56,8 @@ pub use skins::SavedSkin;
 pub use storage::Removable;
 pub use sync::{DetectedClientConfig, SyncProfileStats};
 pub use xcvoxel_launch::SyncReport;
+pub use xcvoxel_sync::{
+    ConflictChoice, DetectedCloudFolder, DeviceSyncCategories, DeviceSyncConfig, KnownDevice,
+    SyncBackendConfig, SyncBackupInfo, SyncConflict, SyncError, SyncSummary, generate_passphrase,
+};
 pub use xcvoxel_update::{CurrentBuild, Restart, StagedUpdate};

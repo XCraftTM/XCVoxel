@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use gpui_kit::SharedString;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
-    AppError, AppResult, Assistant, CulpritSearch, DetectedClientConfig, IN_USE, Launcher,
-    NewInstance, NewVersion, Removable, StagedUpdate, StoreLinks, SyncProfileStats, current_build,
+    AppError, AppResult, Assistant, CulpritSearch, DetectedClientConfig, DetectedCloudFolder,
+    DeviceSyncConfig, IN_USE, Launcher, NewInstance, NewVersion, Removable, StagedUpdate,
+    StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats, current_build,
 };
 use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE, NO_PLAYER_NAME};
 use xcvoxel_core::{
@@ -90,6 +91,22 @@ pub enum SettingsSection {
     Storage,
     Accounts,
     About,
+}
+
+/// Active sub-view inside Settings -> Sync.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SyncTab {
+    #[default]
+    Instances,
+    Devices,
+}
+
+/// Selected storage backend during inline cross-device sync setup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SyncBackendChoice {
+    #[default]
+    Folder,
+    WebDav,
 }
 
 /// Pages of the setup.
@@ -290,10 +307,20 @@ pub struct LauncherState {
     /// Space that can be freed. `None` while it is counted.
     pub removable: Option<Removable>,
     /// Local cross-instance sync profiles and stats for the currently shown profile.
+    pub sync_tab: SyncTab,
+    pub sync_backend_choice: SyncBackendChoice,
     pub local_sync: LocalSyncConfig,
     pub active_sync_profile: String,
     pub sync_stats: SyncProfileStats,
     pub detected_client_configs: Vec<DetectedClientConfig>,
+    /// Cross-device sync state, detected cloud folders, rollback snapshots, and pending conflicts.
+    pub device_sync: DeviceSyncConfig,
+    pub detected_cloud_folders: Vec<DetectedCloudFolder>,
+    pub sync_backups: Vec<SyncBackupInfo>,
+    pub sync_conflicts: Vec<SyncConflict>,
+    pub device_sync_running: bool,
+    pub device_sync_error: Option<String>,
+    pub sync_encrypt_setup: bool,
     pub plugins: Vec<InstalledPlugin>,
     pub accounts: Vec<AccountRecord>,
     pub java_installations: Vec<JavaInstallation>,
@@ -354,6 +381,7 @@ impl LauncherState {
         let config = launcher.config();
         let local_sync = launcher.local_sync_config();
         let active_sync_profile = local_sync.default_profile.clone();
+        let device_sync = launcher.device_sync_config();
         let (themes, locales) = appearance_files(&launcher);
         let palette = XcPalette::from_manifest(
             &themes.get(&config.theme_id).with_overrides(&config.theme_colors),
@@ -374,10 +402,19 @@ impl LauncherState {
             assistants: Vec::new(),
             in_terminals: None,
             removable: None,
+            sync_tab: SyncTab::Instances,
+            sync_backend_choice: SyncBackendChoice::Folder,
             local_sync,
             active_sync_profile,
             sync_stats: SyncProfileStats::default(),
             detected_client_configs: Vec::new(),
+            device_sync,
+            detected_cloud_folders: Vec::new(),
+            sync_backups: Vec::new(),
+            sync_conflicts: Vec::new(),
+            device_sync_running: false,
+            device_sync_error: None,
+            sync_encrypt_setup: false,
             plugins: launcher.plugins(),
             accounts: launcher.accounts().list_accounts().unwrap_or_default(),
             java_installations: Vec::new(),
@@ -431,6 +468,37 @@ impl LauncherState {
         } else {
             profile.name.clone().into()
         }
+    }
+
+    /// Turn a logical cross-device vault key into a calm, readable label for the conflict dialog.
+    pub fn sync_entry_label(&self, key: &str) -> SharedString {
+        if key == "launcher/portable_config.json" {
+            return self.t("sync.device_cat_launcher");
+        }
+        if key == "launcher/stores.json" {
+            return self.t("sync.device_cat_stores");
+        }
+        if key == "launcher/playtime.json" {
+            return self.t("sync.device_cat_playtime");
+        }
+        if let Some(name) = key.strip_prefix("launcher/themes/") {
+            return format!("Theme · {name}").into();
+        }
+        if let Some(name) = key.strip_prefix("launcher/skins/") {
+            return format!("Skin · {name}").into();
+        }
+        if let Some(rest) = key.strip_prefix("profiles/") {
+            return format!("{} · {rest}", self.t("sync.profile")).into();
+        }
+        if let Some(rest) = key.strip_prefix("instances/")
+            && let Some((slug, inner)) = rest.split_once('/')
+        {
+            let inst_name =
+                self.instances.iter().find(|i| i.slug == slug).map_or(slug, |i| i.name.as_str());
+            let clean = inner.strip_prefix("custom/").unwrap_or(inner);
+            return format!("{inst_name} · {clean}").into();
+        }
+        key.to_string().into()
     }
 
     // -------------------------------------------------------------------------

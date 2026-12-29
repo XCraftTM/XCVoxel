@@ -33,6 +33,8 @@ pub enum AppError {
     #[error("{0}")]
     Plugin(#[from] xcvoxel_plugin::PluginError),
     #[error("{0}")]
+    Sync(#[from] xcvoxel_sync::SyncError),
+    #[error("{0}")]
     Update(#[from] xcvoxel_update::UpdateError),
     #[error("{0}")]
     Json(#[from] serde_json::Error),

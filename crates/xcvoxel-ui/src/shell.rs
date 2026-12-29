@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -16,12 +16,13 @@ use gpui_kit::{
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use xcvoxel_app::{
-    AppError, AppResult, Assistant, Deletion, LaunchRequest, Launcher, OpenTarget, ShortcutPlace,
-    StartRequest, StoreLinks, in_terminals,
+    AppError, AppResult, Assistant, ConflictChoice, Deletion, DeviceSyncConfig, LaunchRequest,
+    Launcher, OpenTarget, ShortcutPlace, StartRequest, StoreLinks, SyncConflict,
+    generate_passphrase, in_terminals,
 };
 use xcvoxel_core::{
     ContentType, DEFAULT_SYNC_PROFILE_ID, LoaderKind, LocalSyncConfig, SurfaceStyle,
-    ThemeOverrides, ThemeRegistry, UpdateChannel, unix_now,
+    ThemeOverrides, ThemeRegistry, UpdateChannel, normalize_game_path, unix_now,
 };
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -87,6 +88,11 @@ pub struct XcVoxelShell {
     /// Custom color pickers for appearance settings.
     pub accent_picker: Entity<ColorPickerState>,
     pub surface_picker: Entity<ColorPickerState>,
+    /// Inline inputs for zero-dialog cross-device sync setup.
+    pub sync_webdav_url: Entity<InputState>,
+    pub sync_webdav_user: Entity<InputState>,
+    pub sync_webdav_pass: Entity<InputState>,
+    pub sync_passphrase: Entity<InputState>,
     /// Options that apply to all games.
     pub game_options: Entity<GameOptionsView>,
     /// Page that was drawn last, where it is among all that were opened, and the side it came from.
@@ -122,6 +128,18 @@ impl XcVoxelShell {
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(accent_color));
         let surface_picker =
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(surface_color));
+        let sync_webdav_url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://cloud.example.org/dav"));
+        let sync_webdav_user =
+            cx.new(|cx| InputState::new(window, cx).placeholder(state.t("sync.webdav_user")));
+        let sync_webdav_pass = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(state.t("sync.webdav_pass")).masked(true)
+        });
+        let sync_passphrase = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(state.t("sync.passphrase_placeholder"))
+                .masked(true)
+        });
         let (shell, automatic) = (cx.entity(), state.t("settings.window_auto"));
         let game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
 
@@ -179,6 +197,10 @@ impl XcVoxelShell {
             search_input,
             accent_picker,
             surface_picker,
+            sync_webdav_url,
+            sync_webdav_user,
+            sync_webdav_pass,
+            sync_passphrase,
             game_options,
             drawn: None,
             setup_side: 1.0,
@@ -214,6 +236,9 @@ impl XcVoxelShell {
                 && shell.state.update_check == UpdateCheck::NotYet
             {
                 shell.look_for_update(cx);
+            }
+            if shell.state.device_sync.is_configured() && shell.state.device_sync.auto_sync {
+                shell.run_device_sync(false, cx);
             }
         })
         .detach();
@@ -1231,13 +1256,19 @@ impl XcVoxelShell {
                 };
                 let stats = launcher.sync_profile_stats(&active);
                 let detected = launcher.detect_client_configs();
-                (config, active, stats, detected)
+                let device = launcher.device_sync_config();
+                let clouds = launcher.detect_cloud_folders();
+                let backups = launcher.list_sync_backups().unwrap_or_default();
+                (config, active, stats, detected, device, clouds, backups)
             },
-            |shell, (config, active, stats, detected), _| {
+            |shell, (config, active, stats, detected, device, clouds, backups), _| {
                 shell.state.local_sync = config;
                 shell.state.active_sync_profile = active;
                 shell.state.sync_stats = stats;
                 shell.state.detected_client_configs = detected;
+                shell.state.device_sync = device;
+                shell.state.detected_cloud_folders = clouds;
+                shell.state.sync_backups = backups;
             },
         )
         .detach();
@@ -1360,6 +1391,271 @@ impl XcVoxelShell {
             Ok(dir) => crate::views::instance_actions::open_folder(&dir, cx),
             Err(err) => self.state.notify_error("sync.failed", &err),
         }
+    }
+
+    /// Resolve a file or folder picked in the OS dialog into a clean relative path inside
+    /// `minecraft/`. Returns `None` if the picked path is outside every instance's game folder.
+    pub fn relative_game_path_from_picker(
+        &self,
+        picked: &Path,
+        allow_saves: bool,
+        only_instance: Option<&str>,
+    ) -> Option<String> {
+        let picked_canon = std::fs::canonicalize(picked).unwrap_or_else(|_| picked.to_path_buf());
+        for inst in &self.state.instances {
+            if only_instance.is_some_and(|id| inst.id != id) {
+                continue;
+            }
+            let game_dir = self.state.game_dir(inst);
+            let game_canon = std::fs::canonicalize(&game_dir).unwrap_or(game_dir);
+            if let Ok(rel) = picked_canon.strip_prefix(&game_canon)
+                && let Some(rel_str) = rel.to_str()
+            {
+                return normalize_game_path(rel_str, allow_saves);
+            }
+        }
+        None
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-device sync
+    // -------------------------------------------------------------------------
+
+    pub fn edit_device_sync(
+        &mut self,
+        edit: impl FnOnce(&mut DeviceSyncConfig),
+        cx: &mut Context<Self>,
+    ) {
+        edit(&mut self.state.device_sync);
+        if let Err(err) = backend::launcher(cx).save_device_sync_config(&self.state.device_sync) {
+            self.state.notify_error("sync.save_failed", &err);
+        }
+        cx.notify();
+    }
+
+    pub fn fill_generated_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generated = generate_passphrase();
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(generated.clone()));
+        self.sync_passphrase.update(cx, |input, cx| {
+            input.set_value(generated, window, cx);
+        });
+        let title = self.state.t("card.copied");
+        self.state.notify(NoticeKind::Success, title, None);
+        cx.notify();
+    }
+
+    fn current_setup_passphrase(&self, cx: &App) -> Option<String> {
+        let raw = self.sync_passphrase.read(cx).value().trim().to_string();
+        (!raw.is_empty()).then_some(raw)
+    }
+
+    pub fn connect_folder_sync(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.state.device_sync_running {
+            return;
+        }
+        let passphrase = self.current_setup_passphrase(cx);
+        self.state.device_sync_running = true;
+        self.state.device_sync_error = None;
+        let launcher = backend::launcher(cx);
+        backend::run(
+            cx,
+            async move { launcher.connect_folder_sync(path, passphrase).await },
+            |shell, result, cx| {
+                shell.state.device_sync_running = false;
+                match result {
+                    Ok(cfg) => {
+                        shell.state.device_sync = cfg;
+                        shell.state.device_sync_error = None;
+                        shell.run_device_sync(true, cx);
+                    }
+                    Err(err) => shell.handle_device_sync_error(&err),
+                }
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    pub fn connect_webdav_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.device_sync_running {
+            return;
+        }
+        let url = self.sync_webdav_url.read(cx).value().trim().to_string();
+        let user = self.sync_webdav_user.read(cx).value().trim().to_string();
+        let pass = self.sync_webdav_pass.read(cx).value().to_string();
+        if url.is_empty() {
+            self.state.device_sync_error =
+                Some(self.state.t("sync.webdav_url_missing").to_string());
+            cx.notify();
+            return;
+        }
+        let passphrase = self.current_setup_passphrase(cx);
+        self.sync_webdav_pass.update(cx, |input, cx| input.set_value("", window, cx));
+        self.state.device_sync_running = true;
+        self.state.device_sync_error = None;
+        let launcher = backend::launcher(cx);
+        backend::run(
+            cx,
+            async move { launcher.connect_webdav_sync(url, user, pass, passphrase).await },
+            |shell, result, cx| {
+                shell.state.device_sync_running = false;
+                match result {
+                    Ok(cfg) => {
+                        shell.state.device_sync = cfg;
+                        shell.state.device_sync_error = None;
+                        shell.run_device_sync(true, cx);
+                    }
+                    Err(err) => shell.handle_device_sync_error(&err),
+                }
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    pub fn disconnect_device_sync(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = backend::launcher(cx).disconnect_device_sync() {
+            self.state.notify_error("sync.save_failed", &err);
+            return;
+        }
+        self.state.device_sync = backend::launcher(cx).device_sync_config();
+        self.state.sync_conflicts.clear();
+        self.state.device_sync_error = None;
+        self.state.sync_encrypt_setup = false;
+        self.refresh_sync(cx);
+        cx.notify();
+    }
+
+    pub fn run_device_sync(&mut self, show_toast: bool, cx: &mut Context<Self>) {
+        if self.state.device_sync_running || !self.state.device_sync.is_configured() {
+            return;
+        }
+        self.state.device_sync_running = true;
+        self.state.device_sync_error = None;
+        let launcher = backend::launcher(cx);
+        backend::run(
+            cx,
+            async move { launcher.run_device_sync().await },
+            move |shell, result, cx| {
+                shell.state.device_sync_running = false;
+                match result {
+                    Ok(run) => {
+                        shell.state.device_sync = run.config;
+                        shell.state.sync_conflicts = run.conflicts;
+                        shell.state.sync_backups = run.backups;
+                        shell.state.device_sync_error = None;
+                        if run.summary.downloaded > 0
+                            || run.summary.merged > 0
+                            || run.summary.deleted_local > 0
+                        {
+                            shell.reload_after_device_sync(cx);
+                        }
+                        if show_toast {
+                            let title = if run.summary.conflicts > 0 {
+                                shell.state.tn("sync.conflict_pill", run.summary.conflicts)
+                            } else if run.summary.any_change() {
+                                shell.state.t("sync.device_done")
+                            } else {
+                                shell.state.t("sync.device_up_to_date")
+                            };
+                            let kind = if run.summary.conflicts > 0 {
+                                NoticeKind::Info
+                            } else {
+                                NoticeKind::Success
+                            };
+                            shell.state.notify(kind, title, None);
+                        }
+                    }
+                    Err(err) => {
+                        shell.handle_device_sync_error(&err);
+                        if show_toast {
+                            shell.state.notify_error("sync.failed", &err);
+                        }
+                    }
+                }
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    pub fn resolve_sync_conflict(
+        &mut self,
+        conflict: SyncConflict,
+        choice: ConflictChoice,
+        cx: &mut Context<Self>,
+    ) {
+        let key = conflict.key.clone();
+        let launcher = backend::launcher(cx);
+        backend::run(
+            cx,
+            async move { launcher.resolve_device_conflict(conflict, choice).await },
+            move |shell, result, cx| match result {
+                Ok(()) => {
+                    shell.state.sync_conflicts.retain(|c| c.key != key);
+                    shell.reload_after_device_sync(cx);
+                    let title = shell.state.t("sync.conflict_resolved");
+                    shell.state.notify(NoticeKind::Success, title, None);
+                }
+                Err(err) => shell.state.notify_error("sync.failed", &err),
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    pub fn restore_sync_backup(&mut self, backup_id: String, cx: &mut Context<Self>) {
+        backend::run_blocking(
+            cx,
+            move |launcher| launcher.restore_sync_backup(&backup_id),
+            |shell, result, cx| match result {
+                Ok(count) => {
+                    shell.reload_after_device_sync(cx);
+                    let title = shell.state.tn("sync.backup_restored", count);
+                    shell.state.notify(NoticeKind::Success, title, None);
+                }
+                Err(err) => shell.state.notify_error("sync.failed", &err),
+            },
+        )
+        .detach();
+    }
+
+    fn handle_device_sync_error(&mut self, err: &AppError) {
+        let msg = match err {
+            AppError::Sync(sync_err) => {
+                if matches!(
+                    sync_err,
+                    xcvoxel_app::SyncError::EncryptionRequired
+                        | xcvoxel_app::SyncError::WrongPassphrase
+                ) {
+                    self.state.sync_encrypt_setup = true;
+                }
+                match sync_err {
+                    xcvoxel_app::SyncError::EncryptionRequired => {
+                        self.state.t("sync.err_encryption_required").to_string()
+                    }
+                    xcvoxel_app::SyncError::WrongPassphrase => {
+                        self.state.t("sync.err_wrong_passphrase").to_string()
+                    }
+                    xcvoxel_app::SyncError::Unauthorized => {
+                        self.state.t("sync.err_unauthorized").to_string()
+                    }
+                    _ => self.state.explain(err),
+                }
+            }
+            _ => self.state.explain(err),
+        };
+        self.state.device_sync_error = Some(msg);
+    }
+
+    fn reload_after_device_sync(&mut self, cx: &mut Context<Self>) {
+        let launcher = backend::launcher(cx);
+        self.state.config = launcher.config();
+        self.state.reload_themes();
+        self.state.refresh_instances();
+        self.state.refresh_stores();
+        self.state.files_revision += 1;
+        self.refresh_sync(cx);
     }
 
     /// Switch to another base theme. Switching among the bundled XC themes keeps the chosen
@@ -1568,6 +1864,9 @@ impl XcVoxelShell {
                 self.log(id, LogStream::Launcher, closed);
                 self.state.refresh_instances();
                 self.state.files_revision += 1;
+                if self.state.device_sync.is_configured() && self.state.device_sync.auto_sync {
+                    self.run_device_sync(false, cx);
+                }
                 let Some(run) = self.state.runs.get_mut(id) else {
                     return;
                 };

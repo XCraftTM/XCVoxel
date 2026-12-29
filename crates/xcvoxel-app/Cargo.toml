@@ -37,6 +37,7 @@ xcvoxel-pack.workspace = true
 xcvoxel-plugin.workspace = true
 xcvoxel-store.workspace = true
 xcvoxel-store-builtin.workspace = true
+xcvoxel-sync.workspace = true
 xcvoxel-update.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -15,6 +15,7 @@ members = [
     "crates/xcvoxel-plugin",
     "crates/xcvoxel-store",
     "crates/xcvoxel-store-builtin",
+    "crates/xcvoxel-sync",
     "crates/xcvoxel-ui",
     "crates/xcvoxel-update",
     "xtask",
@@ -43,10 +44,13 @@ xcvoxel-pack = { path = "crates/xcvoxel-pack" }
 xcvoxel-plugin = { path = "crates/xcvoxel-plugin" }
 xcvoxel-store = { path = "crates/xcvoxel-store" }
 xcvoxel-store-builtin = { path = "crates/xcvoxel-store-builtin" }
+xcvoxel-sync = { path = "crates/xcvoxel-sync" }
 xcvoxel-update = { path = "crates/xcvoxel-update" }
 
+argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.23"
+chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 directories = "6"
 ed25519-dalek = "3"

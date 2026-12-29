@@ -41,6 +41,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `crates/xcvoxel-store-builtin` | Modrinth, CurseForge, FTB, ATLauncher, Technic, GitHub, `xcstore-v1` |
 | `crates/xcvoxel-plugin` | Sandboxed QuickJS plugins |
 | `crates/xcvoxel-pack` | Reads, installs, updates and exports modpacks, copies instances of other launchers |
+| `crates/xcvoxel-sync` | Cross-device sync vault (content-addressed blobs, optional Argon2id + XChaCha20-Poly1305 E2EE, Sync Folder & WebDAV backends, 3-way merge, rollback backups) |
 | `crates/xcvoxel-update` | Signed releases of the launcher and how each kind of installation is replaced |
 | `crates/xcvoxel-app` | `Launcher`: everything the program can do, one method each |
 | `crates/xcvoxel-cli` | Command line and MCP server |

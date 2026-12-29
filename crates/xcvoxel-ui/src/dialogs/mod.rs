@@ -17,6 +17,7 @@ pub mod prompt;
 pub mod review;
 pub mod server;
 pub mod store;
+pub mod sync_conflict;
 pub mod update;
 pub mod world;
 

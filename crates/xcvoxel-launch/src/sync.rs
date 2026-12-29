@@ -8,8 +8,8 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use xcvoxel_core::{
-    OptionsSyncCategories, SyncProfile, known_client_config, normalize_config_path, safe_join,
-    write_file_atomic,
+    OptionsSyncCategories, SyncProfile, known_client_config, normalize_config_path,
+    normalize_game_path, safe_join, write_file_atomic,
 };
 use xcvoxel_instance::ServerList;
 use xcvoxel_net::{HashAlgorithm, hash_bytes, hash_file};
@@ -174,6 +174,7 @@ pub struct SyncReport {
     pub commands_merged: bool,
     pub packs_linked: usize,
     pub configs_synced: usize,
+    pub custom_files_synced: usize,
 }
 
 impl SyncReport {
@@ -184,6 +185,7 @@ impl SyncReport {
             || self.commands_merged
             || self.packs_linked > 0
             || self.configs_synced > 0
+            || self.custom_files_synced > 0
     }
 }
 
@@ -199,6 +201,8 @@ struct InstanceSyncState {
     hotbar_hash: Option<String>,
     /// SHA-256 of each synced client mod config relative path after the last pull/push.
     config_hashes: BTreeMap<String, String>,
+    /// SHA-256 of each synced custom file relative to `minecraft/` after the last pull/push.
+    custom_file_hashes: BTreeMap<String, String>,
     /// Entry names inside `resourcepacks/` that were linked by sync (so removals stay safe).
     linked_resource_packs: Vec<String>,
     /// Entry names inside `shaderpacks/` that were linked by sync.
@@ -349,6 +353,13 @@ pub fn pull_profile(
         }
     }
 
+    let files_pool = profile_dir.join("files");
+    for rel in &profile.custom_paths {
+        let Some(norm) = normalize_game_path(rel, false) else { continue };
+        report.custom_files_synced +=
+            pull_custom_entry(&files_pool, game_dir, &norm, &mut state.custom_file_hashes)?;
+    }
+
     state.save(instance_dir)?;
     Ok(report)
 }
@@ -438,6 +449,13 @@ pub fn push_profile(
         }
     }
 
+    let files_pool = profile_dir.join("files");
+    for rel in &profile.custom_paths {
+        let Some(norm) = normalize_game_path(rel, false) else { continue };
+        report.custom_files_synced +=
+            push_custom_entry(game_dir, &files_pool, &norm, &mut state.custom_file_hashes)?;
+    }
+
     state.save(instance_dir)?;
     Ok(report)
 }
@@ -508,7 +526,98 @@ pub fn seed_profile_from_instance(
         }
     }
 
+    let files_pool = profile_dir.join("files");
+    let mut ignored = BTreeMap::new();
+    for rel in &profile.custom_paths {
+        let Some(norm) = normalize_game_path(rel, false) else { continue };
+        report.custom_files_synced +=
+            push_custom_entry(game_dir, &files_pool, &norm, &mut ignored)?;
+    }
+
     Ok(report)
+}
+
+fn is_volatile_sync_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "session.lock"
+        || lower == ".ds_store"
+        || lower == "thumbs.db"
+        || lower.ends_with(".tmp")
+}
+
+fn collect_relative_files(base: &Path, rel: &str, out: &mut Vec<String>) -> LaunchResult<()> {
+    let path = safe_join(base, rel)?;
+    if path.is_file() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !is_volatile_sync_file(name)
+        {
+            out.push(rel.to_string());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&path).map_err(LaunchError::io(&path))?.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        if is_volatile_sync_file(&name) {
+            continue;
+        }
+        let child_rel = format!("{rel}/{name}");
+        let child_path = entry.path();
+        if child_path.is_dir() {
+            collect_relative_files(base, &child_rel, out)?;
+        } else if child_path.is_file() {
+            out.push(child_rel);
+        }
+    }
+    Ok(())
+}
+
+fn pull_custom_entry(
+    pool_root: &Path,
+    game_dir: &Path,
+    rel: &str,
+    hashes: &mut BTreeMap<String, String>,
+) -> LaunchResult<usize> {
+    let mut files = Vec::new();
+    collect_relative_files(pool_root, rel, &mut files)?;
+    let mut count = 0usize;
+    for file_rel in files {
+        let src = safe_join(pool_root, &file_rel)?;
+        let dst = safe_join(game_dir, &file_rel)?;
+        if copy_if_different(&src, &dst)? {
+            count += 1;
+        }
+        if let Some(hash) = file_sha256(&dst) {
+            hashes.insert(file_rel, hash);
+        }
+    }
+    Ok(count)
+}
+
+fn push_custom_entry(
+    game_dir: &Path,
+    pool_root: &Path,
+    rel: &str,
+    hashes: &mut BTreeMap<String, String>,
+) -> LaunchResult<usize> {
+    let mut files = Vec::new();
+    collect_relative_files(game_dir, rel, &mut files)?;
+    let mut count = 0usize;
+    for file_rel in files {
+        let src = safe_join(game_dir, &file_rel)?;
+        let dst = safe_join(pool_root, &file_rel)?;
+        let current = file_sha256(&src);
+        let changed = current.as_deref() != hashes.get(&file_rel).map(String::as_str);
+        if (changed || !dst.is_file()) && copy_if_different(&src, &dst)? {
+            count += 1;
+        }
+        if let Some(hash) = current {
+            hashes.insert(file_rel, hash);
+        }
+    }
+    Ok(count)
 }
 
 fn should_receive_mod_config(game_dir: &Path, norm_rel: &str, dst: &Path, is_modded: bool) -> bool {
@@ -963,6 +1072,32 @@ mod tests {
         pull_profile(&profile_dir, &modded_dir, &modded_game, &profile, true, true).unwrap();
         assert!(!modded_game.join("resourcepacks/shared.zip").exists());
         assert!(modded_game.join("resourcepacks/modpack-own.zip").is_file());
+    }
+
+    #[test]
+    fn custom_files_and_folders_sync_across_instances() {
+        let tmp = TempDir::new().expect("temp dir");
+        let profile_dir = tmp.path().join("profile");
+        let inst_a = tmp.path().join("a");
+        let inst_b = tmp.path().join("b");
+        let (game_a, game_b) = (inst_a.join("minecraft"), inst_b.join("minecraft"));
+        fs::create_dir_all(game_a.join("schematics/builds")).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+
+        fs::write(game_a.join("schematics/builds/castle.litematic"), b"blocks").unwrap();
+        fs::write(game_a.join("optionsof.txt"), "ofFogType:3\n").unwrap();
+
+        let mut profile = SyncProfile::default();
+        assert!(profile.set_custom_path("schematics", true));
+        assert!(profile.set_custom_path("optionsof.txt", true));
+
+        let pushed = push_profile(&profile_dir, &inst_a, &game_a, &profile).unwrap();
+        assert_eq!(pushed.custom_files_synced, 2);
+
+        let pulled = pull_profile(&profile_dir, &inst_b, &game_b, &profile, false, true).unwrap();
+        assert_eq!(pulled.custom_files_synced, 2);
+        assert_eq!(fs::read(game_b.join("schematics/builds/castle.litematic")).unwrap(), b"blocks");
+        assert_eq!(fs::read_to_string(game_b.join("optionsof.txt")).unwrap(), "ofFogType:3\n");
     }
 
     #[test]

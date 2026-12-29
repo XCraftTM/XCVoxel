@@ -69,6 +69,10 @@ pub fn title_bar(
             .child(div().flex_1())
             .children(offline(state, cx).map(|pill| arrive("offline-in".into(), pill, cx)))
             .children(
+                sync_conflict_pill(shell, cx)
+                    .map(|pill| arrive("sync-conflict-in".into(), pill, cx)),
+            )
+            .children(
                 activity(shell, cx)
                     .into_iter()
                     .enumerate()
@@ -178,6 +182,23 @@ fn offline(state: &LauncherState, cx: &Context<XcVoxelShell>) -> Option<impl Int
             .tooltip(move |window, cx| Tooltip::new(explanation.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| this.check_connection(cx)))
     })
+}
+
+/// Appears quietly only when cross-device sync detected an unmergeable conflict.
+fn sync_conflict_pill(shell: &XcVoxelShell, cx: &Context<XcVoxelShell>) -> Option<AnyElement> {
+    let state = &shell.state;
+    if state.sync_conflicts.is_empty() {
+        return None;
+    }
+    let p = state.palette;
+    let icon = small_icon(IconName::TriangleAlert).text_color(p.status_warn).into_any_element();
+    let label = state.tn("sync.conflict_pill", state.sync_conflicts.len());
+    let entity = cx.entity();
+    Some(
+        pill("sync-conflict".into(), icon, label, p)
+            .on_click(move |_, window, cx| dialogs::sync_conflict::open(&entity, window, cx))
+            .into_any_element(),
+    )
 }
 
 /// Pills for running games. Empty while nobody plays.

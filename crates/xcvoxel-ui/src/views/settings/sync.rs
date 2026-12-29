@@ -1,5 +1,5 @@
-//! Local cross-instance sync profiles, granular options categories, shared packs, and client
-//! mod config selection.
+//! Sync settings: calm 2-tab layout separating Local Cross-Instance Sync from Cross-Device Sync,
+//! with inline zero-dialog setup and custom file & folder selection.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -7,25 +7,62 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
+use xcvoxel_app::SyncBackendConfig;
 use xcvoxel_core::{
-    DEFAULT_SYNC_PROFILE_ID, KNOWN_CLIENT_CONFIGS, SyncProfile, known_client_config,
-    normalize_config_path,
+    DEFAULT_SYNC_PROFILE_ID, KNOWN_CLIENT_CONFIGS, POPULAR_CUSTOM_PATHS, SyncProfile,
+    known_client_config, normalize_config_path, normalize_game_path,
 };
 
 use crate::components::{
     Disableable as _, MenuItem, badge, button, card, card_row, checkbox, choice, hint, icon_button,
-    section_title, setting_row, small_icon, switch, u,
+    more_button, notice_box, section_title, segmented, setting_row, small_icon, switch, u,
 };
 use crate::dialogs::prompt::{self, Prompt};
-use crate::dialogs::{self, form_body};
+use crate::dialogs::{self, form_body, pick_files, pick_folder};
 use crate::shell::XcVoxelShell;
-use crate::state::LauncherState;
+use crate::state::{LauncherState, NoticeKind, SyncBackendChoice, SyncTab};
+
+const TABS: [(SyncTab, &str); 2] =
+    [(SyncTab::Instances, "sync.tab_instances"), (SyncTab::Devices, "sync.tab_devices")];
+
+const BACKENDS: [(SyncBackendChoice, &str); 2] = [
+    (SyncBackendChoice::Folder, "sync.backend_folder"),
+    (SyncBackendChoice::WebDav, "sync.backend_webdav"),
+];
 
 pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
+    let state = &shell.state;
+    let p = state.palette;
+    let selected = TABS.iter().position(|(t, _)| *t == state.sync_tab);
+    let tabs = segmented(
+        "sync-tabs",
+        TABS.map(|(_, key)| state.t(key)),
+        selected,
+        p,
+        cx.listener(|this, ix: &usize, _, cx| {
+            this.state.sync_tab = TABS[*ix].0;
+            cx.notify();
+        }),
+    );
+
+    let body = match state.sync_tab {
+        SyncTab::Instances => render_local_sync(shell, cx),
+        SyncTab::Devices => render_device_sync(shell, cx),
+    };
+
+    v_flex().gap(u(20.0)).child(div().flex().child(tabs)).child(body).into_any_element()
+}
+
+// =============================================================================
+// Tab 1: Between instances (Local)
+// =============================================================================
+
+fn render_local_sync(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
     let state = &shell.state;
     let p = state.palette;
     let cfg = &state.local_sync;
@@ -37,7 +74,6 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
     let is_default_profile = profile.id == DEFAULT_SYNC_PROFILE_ID;
     let entity = cx.entity();
 
-    // Master enable switch (with first-time seed onboarding when enabling on a blank profile).
     let has_instances = !state.instances.is_empty();
     let has_data = stats.has_any_data();
     let enable_profile_id = cfg.default_profile.clone();
@@ -56,7 +92,6 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
             }
         }));
 
-    // Profile picker + create + delete controls.
     let profile_ids: Vec<String> = cfg.profiles.iter().map(|p| p.id.clone()).collect();
     let profile_labels: Vec<SharedString> =
         cfg.profiles.iter().map(|p| state.sync_profile_label(p)).collect();
@@ -113,10 +148,8 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
 
     let profile_controls =
         h_flex().gap(u(6.0)).child(picker).child(new_profile).children(delete_profile);
-
     let summary_text = profile_summary(state);
 
-    // Import from instance + Apply now buttons.
     let for_seed = entity.clone();
     let seed_id = profile.id.clone();
     let seed_btn = button("sync-seed")
@@ -160,13 +193,658 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
         .child(section_title(state.t("sync.mod_configs_title"), p))
         .child(mod_configs_card(state, &profile, cx));
 
+    let pid_add = profile.id.clone();
+    let pid_rem = profile.id.clone();
+    let custom_section = v_flex()
+        .gap(u(12.0))
+        .child(section_title(state.t("sync.custom_paths_title"), p))
+        .child(custom_paths_card(
+            "local-custom",
+            state,
+            &profile.custom_paths,
+            false,
+            state.t("sync.custom_paths_hint"),
+            cx.entity(),
+            move |shell, path, cx| {
+                let pid = pid_add.clone();
+                shell.edit_local_sync(
+                    move |cfg| {
+                        if let Some(prof) = cfg.profile_mut(&pid) {
+                            prof.set_custom_path(&path, true);
+                        }
+                    },
+                    cx,
+                );
+            },
+            move |shell, path, cx| {
+                let pid = pid_rem.clone();
+                shell.edit_local_sync(
+                    move |cfg| {
+                        if let Some(prof) = cfg.profile_mut(&pid) {
+                            prof.set_custom_path(&path, false);
+                        }
+                    },
+                    cx,
+                );
+            },
+        ));
+
     v_flex()
         .gap(u(20.0))
         .child(overview)
         .child(options_section)
         .child(mod_configs_section)
+        .child(custom_section)
         .into_any_element()
 }
+
+// =============================================================================
+// Tab 2: Between devices (Cross-Device)
+// =============================================================================
+
+fn render_device_sync(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
+    let state = &shell.state;
+    if !state.device_sync.is_configured() {
+        return render_device_setup(shell, cx);
+    }
+    let p = state.palette;
+    let cfg = &state.device_sync;
+    let running = state.device_sync_running;
+    let entity = cx.entity();
+
+    let target_label: SharedString = match &cfg.backend {
+        Some(SyncBackendConfig::Folder { path }) => {
+            format!("{} · {}", state.t("sync.backend_folder"), path.display()).into()
+        }
+        Some(SyncBackendConfig::WebDav { url, .. }) => {
+            let short = url.trim_start_matches("https://").trim_start_matches("http://");
+            format!("{} · {short}", state.t("sync.backend_webdav")).into()
+        }
+        None => SharedString::default(),
+    };
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(at) = cfg.last_synced_at {
+        meta_parts
+            .push(state.tf("sync.last_synced", &[("time", &state.relative_time(at))]).to_string());
+    } else {
+        meta_parts.push(state.t("sync.never_synced").to_string());
+    }
+    let other_count = cfg.known_devices.len();
+    if other_count > 0 {
+        let names: Vec<&str> = cfg.known_devices.iter().map(|d| d.name.as_str()).collect();
+        meta_parts.push(names.join(", "));
+    }
+    let status_sub: SharedString = meta_parts.join(" · ").into();
+
+    let sync_now = button("device-sync-now")
+        .primary()
+        .label(state.t("sync.device_sync_now"))
+        .loading(running)
+        .disabled(running)
+        .on_click(cx.listener(|this, _, _, cx| this.run_device_sync(true, cx)));
+
+    let for_menu = entity.clone();
+    let rename_label = state.t("sync.rename_device");
+    let disconnect_label = state.t("sync.disconnect");
+    let current_name = cfg.device_name.clone();
+    let more = more_button("device-sync-more", state).dropdown_menu(move |menu, _, _| {
+        let for_rename = for_menu.clone();
+        let for_disc = for_menu.clone();
+        let name_val = current_name.clone();
+        menu.item(MenuItem::new(rename_label.clone()).icon(small_icon(IconName::Pencil)).on_click(
+            move |_, window, cx| {
+                open_rename_device_dialog(&for_rename, name_val.clone(), window, cx)
+            },
+        ))
+        .separator()
+        .item(
+            MenuItem::new(disconnect_label.clone()).icon(small_icon(IconName::Unlink)).on_click(
+                move |_, _, cx| {
+                    for_disc.update(cx, |shell, cx| shell.disconnect_device_sync(cx));
+                },
+            ),
+        )
+    });
+
+    let title_row = h_flex()
+        .min_w_0()
+        .w_full()
+        .gap(u(8.0))
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .truncate()
+                .text_size(u(14.0))
+                .child(target_label),
+        )
+        .when(cfg.encrypted, |row| {
+            row.child(badge(state.t("sync.encrypted_badge"), p.accent_aqua).flex_none())
+        });
+
+    let status_row = card_row(p)
+        .justify_between()
+        .gap(u(16.0))
+        .child(v_flex().flex_1().min_w_0().gap(u(2.0)).child(title_row).child(hint(status_sub, p)))
+        .child(h_flex().flex_none().gap(u(8.0)).child(sync_now).child(more));
+
+    let conflict_banner = (!state.sync_conflicts.is_empty()).then(|| {
+        let for_resolve = entity.clone();
+        let solve = button("open-conflicts")
+            .label(state.t("sync.conflict_resolve"))
+            .on_click(move |_, window, cx| dialogs::sync_conflict::open(&for_resolve, window, cx));
+        let body = v_flex()
+            .gap(u(2.0))
+            .child(state.tn("sync.conflict_pill", state.sync_conflicts.len()))
+            .child(hint(state.t("sync.conflict_intro"), p));
+        div().px(u(14.0)).pb(u(12.0)).child(notice_box(
+            IconName::TriangleAlert,
+            p.status_warn,
+            body,
+            Some(solve.into_any_element()),
+            p,
+        ))
+    });
+
+    let error_banner = state.device_sync_error.as_ref().map(|err| {
+        div().px(u(14.0)).pb(u(12.0)).child(notice_box(
+            IconName::CircleAlert,
+            p.status_danger,
+            err.clone(),
+            None,
+            p,
+        ))
+    });
+
+    let backups_row = (!state.sync_backups.is_empty()).then(|| {
+        let backups = state.sync_backups.clone();
+        let labels: Vec<SharedString> = backups
+            .iter()
+            .map(|b| {
+                format!(
+                    "{} · {}",
+                    state.relative_time(b.created_at),
+                    state.tn("sync.backup_files", b.file_count)
+                )
+                .into()
+            })
+            .collect();
+        let for_restore = entity.clone();
+        let restore_btn = choice(
+            "sync-restore-backup",
+            labels,
+            None,
+            state.t("sync.backup_restore"),
+            move |ix, window, cx| {
+                if let Some(backup) = backups.get(ix) {
+                    let shell = for_restore.clone();
+                    let id = backup.id.clone();
+                    let (title, body, ok, cancel) = {
+                        let s = &shell.read(cx).state;
+                        (
+                            s.t("sync.backup_restore_title"),
+                            s.t("sync.backup_restore_body"),
+                            s.t("sync.backup_restore"),
+                            s.t("action.cancel"),
+                        )
+                    };
+                    dialogs::confirm_harmless(
+                        title,
+                        body,
+                        ok,
+                        cancel,
+                        move |_, cx| {
+                            shell.update(cx, |shell, cx| shell.restore_sync_backup(id.clone(), cx));
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        setting_row(
+            state.t("sync.backups"),
+            Some(state.tn("sync.backups_count", state.sync_backups.len())),
+            restore_btn,
+            p,
+        )
+    });
+
+    let status_card = card(p)
+        .child(status_row)
+        .children(conflict_banner)
+        .children(error_banner)
+        .children(backups_row);
+
+    let dev_toggle = |id: &'static str,
+                      title_key: &'static str,
+                      hint_key: &'static str,
+                      checked: bool,
+                      mutate: fn(&mut xcvoxel_app::DeviceSyncConfig, bool),
+                      cx: &mut Context<XcVoxelShell>| {
+        let control = switch(id).accessibility_label(state.t(title_key)).checked(checked).on_click(
+            cx.listener(move |this, on: &bool, _, cx| {
+                let on = *on;
+                this.edit_device_sync(move |cfg| mutate(cfg, on), cx);
+            }),
+        );
+        setting_row(state.t(title_key), Some(state.t(hint_key)), control, p)
+    };
+
+    let categories =
+        v_flex().gap(u(12.0)).child(section_title(state.t("sync.device_what"), p)).child(
+            card(p)
+                .child(dev_toggle(
+                    "dev-auto",
+                    "sync.device_auto",
+                    "sync.device_auto_hint",
+                    cfg.auto_sync,
+                    |c, on| c.auto_sync = on,
+                    cx,
+                ))
+                .child(dev_toggle(
+                    "dev-launcher",
+                    "sync.device_cat_launcher",
+                    "sync.device_cat_launcher_hint",
+                    cfg.categories.launcher,
+                    |c, on| c.categories.launcher = on,
+                    cx,
+                ))
+                .child(dev_toggle(
+                    "dev-stores",
+                    "sync.device_cat_stores",
+                    "sync.device_cat_stores_hint",
+                    cfg.categories.stores_and_plugins,
+                    |c, on| c.categories.stores_and_plugins = on,
+                    cx,
+                ))
+                .child(dev_toggle(
+                    "dev-profiles",
+                    "sync.device_cat_profiles",
+                    "sync.device_cat_profiles_hint",
+                    cfg.categories.profiles,
+                    |c, on| c.categories.profiles = on,
+                    cx,
+                ))
+                .child(dev_toggle(
+                    "dev-instances",
+                    "sync.device_cat_instances",
+                    "sync.device_cat_instances_hint",
+                    cfg.categories.instances,
+                    |c, on| c.categories.instances = on,
+                    cx,
+                ))
+                .child(dev_toggle(
+                    "dev-playtime",
+                    "sync.device_cat_playtime",
+                    "sync.device_cat_playtime_hint",
+                    cfg.categories.playtime,
+                    |c, on| c.categories.playtime = on,
+                    cx,
+                )),
+        );
+
+    let custom_section = v_flex()
+        .gap(u(12.0))
+        .child(section_title(state.t("sync.custom_paths_title"), p))
+        .child(custom_paths_card(
+            "device-custom",
+            state,
+            &cfg.custom_paths,
+            true,
+            state.t("sync.device_custom_hint"),
+            entity,
+            |shell, path, cx| {
+                shell.edit_device_sync(
+                    move |cfg| {
+                        cfg.set_custom_path(&path, true);
+                    },
+                    cx,
+                );
+            },
+            |shell, path, cx| {
+                shell.edit_device_sync(
+                    move |cfg| {
+                        cfg.set_custom_path(&path, false);
+                    },
+                    cx,
+                );
+            },
+        ));
+
+    v_flex()
+        .gap(u(20.0))
+        .child(status_card)
+        .child(categories)
+        .child(custom_section)
+        .into_any_element()
+}
+
+/// Calm, zero-dialog inline setup for Cross-Device Sync (1-click Folder or inline WebDAV).
+fn render_device_setup(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
+    let state = &shell.state;
+    let p = state.palette;
+    let running = state.device_sync_running;
+    let selected = BACKENDS.iter().position(|(b, _)| *b == state.sync_backend_choice);
+    let backend_pick = segmented(
+        "sync-backend-choice",
+        BACKENDS.map(|(_, key)| state.t(key)),
+        selected,
+        p,
+        cx.listener(|this, ix: &usize, _, cx| {
+            this.state.sync_backend_choice = BACKENDS[*ix].0;
+            this.state.device_sync_error = None;
+            cx.notify();
+        }),
+    );
+
+    let backend_body: AnyElement = match state.sync_backend_choice {
+        SyncBackendChoice::Folder => {
+            let entity = cx.entity();
+            let pick_other = button("sync-pick-folder")
+                .label(state.t("sync.pick_folder"))
+                .disabled(running)
+                .on_click(move |_, window, cx| {
+                    let shell = entity.clone();
+                    pick_folder(window, cx, move |folder, _, cx| {
+                        shell.update(cx, |shell, cx| shell.connect_folder_sync(folder, cx));
+                    });
+                });
+            let detected_buttons: Vec<AnyElement> = state
+                .detected_cloud_folders
+                .iter()
+                .enumerate()
+                .map(|(ix, cloud)| {
+                    let target = cloud.target.clone();
+                    let label = state.tf("sync.use_cloud", &[("name", &cloud.label)]);
+                    button(SharedString::from(format!("sync-cloud-{ix}")))
+                        .primary()
+                        .label(label)
+                        .loading(running)
+                        .disabled(running)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connect_folder_sync(target.clone(), cx);
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            let controls =
+                h_flex().flex_wrap().gap(u(8.0)).children(detected_buttons).child(pick_other);
+            card_row(p)
+                .flex_col()
+                .items_start()
+                .gap(u(12.0))
+                .child(hint(state.t("sync.folder_hint"), p))
+                .child(controls)
+                .into_any_element()
+        }
+        SyncBackendChoice::WebDav => v_flex()
+            .child(setting_row(
+                state.t("sync.webdav_url"),
+                None,
+                div().w(u(320.0)).child(
+                    Input::new(&shell.sync_webdav_url).aria_label(state.t("sync.webdav_url")),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                state.t("sync.webdav_user"),
+                None,
+                div().w(u(320.0)).child(
+                    Input::new(&shell.sync_webdav_user).aria_label(state.t("sync.webdav_user")),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                state.t("sync.webdav_pass"),
+                Some(state.t("sync.webdav_pass_hint")),
+                div().w(u(320.0)).child(
+                    Input::new(&shell.sync_webdav_pass)
+                        .mask_toggle()
+                        .aria_label(state.t("sync.webdav_pass")),
+                ),
+                p,
+            ))
+            .into_any_element(),
+    };
+
+    let encrypt_switch = switch("sync-encrypt-toggle")
+        .accessibility_label(state.t("sync.encrypt"))
+        .checked(state.sync_encrypt_setup)
+        .on_click(cx.listener(|this, on: &bool, _, cx| {
+            this.state.sync_encrypt_setup = *on;
+            cx.notify();
+        }));
+
+    let passphrase_row = state.sync_encrypt_setup.then(|| {
+        let generate =
+            button("sync-gen-pass").ghost().label(state.t("sync.passphrase_generate")).on_click(
+                cx.listener(|this, _, window, cx| this.fill_generated_passphrase(window, cx)),
+            );
+        setting_row(
+            state.t("sync.passphrase"),
+            Some(state.t("sync.passphrase_hint")),
+            h_flex().gap(u(8.0)).child(generate).child(
+                div().w(u(240.0)).child(
+                    Input::new(&shell.sync_passphrase)
+                        .mask_toggle()
+                        .aria_label(state.t("sync.passphrase")),
+                ),
+            ),
+            p,
+        )
+    });
+
+    let webdav_connect = (state.sync_backend_choice == SyncBackendChoice::WebDav).then(|| {
+        let connect = button("sync-connect-webdav")
+            .primary()
+            .label(state.t("sync.connect"))
+            .loading(running)
+            .disabled(running)
+            .on_click(cx.listener(|this, _, window, cx| this.connect_webdav_sync(window, cx)));
+        card_row(p).justify_end().child(connect)
+    });
+
+    let error_banner = state.device_sync_error.as_ref().map(|err| {
+        div().px(u(14.0)).pb(u(12.0)).child(notice_box(
+            IconName::CircleAlert,
+            p.status_danger,
+            err.clone(),
+            None,
+            p,
+        ))
+    });
+
+    card(p)
+        .child(setting_row(
+            state.t("sync.device_setup_title"),
+            Some(state.t("sync.device_setup_hint")),
+            backend_pick,
+            p,
+        ))
+        .child(backend_body)
+        .child(setting_row(
+            state.t("sync.encrypt"),
+            Some(state.t("sync.encrypt_hint")),
+            encrypt_switch,
+            p,
+        ))
+        .children(passphrase_row)
+        .children(webdav_connect)
+        .children(error_banner)
+        .into_any_element()
+}
+
+// =============================================================================
+// Shared Custom Files & Folders Card (used on both tabs!)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn custom_paths_card(
+    id_prefix: &'static str,
+    state: &LauncherState,
+    paths: &[String],
+    allow_saves: bool,
+    explanation: SharedString,
+    entity: Entity<XcVoxelShell>,
+    on_add: impl Fn(&mut XcVoxelShell, String, &mut Context<XcVoxelShell>) + Clone + 'static,
+    on_remove: impl Fn(&mut XcVoxelShell, String, &mut Context<XcVoxelShell>) + Clone + 'static,
+) -> AnyElement {
+    let p = state.palette;
+    let current_paths = paths.to_vec();
+
+    // Quick preset picker (Litematica Schematics, Xaero's Waypoints, Screenshots, etc.)
+    let for_preset = entity.clone();
+    let add_preset = on_add.clone();
+    let rem_preset = on_remove.clone();
+    let presets_btn = button(SharedString::from(format!("{id_prefix}-presets")))
+        .label(state.t("sync.custom_presets"))
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, _, _| {
+            for (rel, label) in POPULAR_CUSTOM_PATHS {
+                let is_on = current_paths.iter().any(|p| p.eq_ignore_ascii_case(rel));
+                let shell = for_preset.clone();
+                let add = add_preset.clone();
+                let rem = rem_preset.clone();
+                let rel_str = (*rel).to_string();
+                menu = menu.item(MenuItem::new(*label).checked(is_on).on_click(move |_, _, cx| {
+                    let path = rel_str.clone();
+                    shell.update(cx, |shell, cx| {
+                        if is_on {
+                            rem(shell, path, cx);
+                        } else {
+                            add(shell, path, cx);
+                        }
+                    });
+                }));
+            }
+            menu
+        });
+
+    // Add via native OS folder picker, file picker, or manual path prompt.
+    let for_add = entity.clone();
+    let add_cb = on_add.clone();
+    let pick_folder_label = state.t("sync.pick_custom_folder");
+    let pick_file_label = state.t("sync.pick_custom_file");
+    let type_path_label = state.t("sync.type_custom_path");
+    let add_btn = button(SharedString::from(format!("{id_prefix}-add")))
+        .icon(small_icon(IconName::Plus))
+        .label(state.t("action.add"))
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            let s_folder = for_add.clone();
+            let cb_folder = add_cb.clone();
+            let s_file = for_add.clone();
+            let cb_file = add_cb.clone();
+            let s_type = for_add.clone();
+            let cb_type = add_cb.clone();
+            menu.item(
+                MenuItem::new(pick_folder_label.clone())
+                    .icon(small_icon(IconName::Folder))
+                    .on_click(move |_, window, cx| {
+                        let shell = s_folder.clone();
+                        let cb = cb_folder.clone();
+                        pick_folder(window, cx, move |picked, _, cx| {
+                            shell.update(cx, |shell, cx| {
+                                if let Some(rel) =
+                                    shell.relative_game_path_from_picker(&picked, allow_saves, None)
+                                {
+                                    cb(shell, rel, cx);
+                                } else {
+                                    let title = shell.state.t("sync.pick_inside_instance");
+                                    shell.state.notify(NoticeKind::Info, title, None);
+                                }
+                            });
+                        });
+                    }),
+            )
+            .item(
+                MenuItem::new(pick_file_label.clone())
+                    .icon(small_icon(IconName::FileText))
+                    .on_click(move |_, window, cx| {
+                        let shell = s_file.clone();
+                        let cb = cb_file.clone();
+                        pick_files(false, window, cx, move |mut picked, _, cx| {
+                            if let Some(file) = picked.pop() {
+                                shell.update(cx, |shell, cx| {
+                                    if let Some(rel) = shell.relative_game_path_from_picker(
+                                        &file,
+                                        allow_saves,
+                                        None,
+                                    ) {
+                                        cb(shell, rel, cx);
+                                    } else {
+                                        let title = shell.state.t("sync.pick_inside_instance");
+                                        shell.state.notify(NoticeKind::Info, title, None);
+                                    }
+                                });
+                            }
+                        });
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new(type_path_label.clone()).icon(small_icon(IconName::Pencil)).on_click(
+                    move |_, window, cx| {
+                        open_add_custom_path_dialog(
+                            &s_type,
+                            allow_saves,
+                            cb_type.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                ),
+            )
+        });
+
+    let header = card_row(p)
+        .justify_between()
+        .gap(u(16.0))
+        .child(hint(explanation, p).flex_1().min_w_0())
+        .child(h_flex().flex_none().gap(u(8.0)).child(presets_btn).child(add_btn));
+
+    let rows: Vec<AnyElement> = paths
+        .iter()
+        .enumerate()
+        .map(|(ix, rel)| {
+            let shell = entity.clone();
+            let rem = on_remove.clone();
+            let rel_clone = rel.clone();
+            let pretty = POPULAR_CUSTOM_PATHS
+                .iter()
+                .find(|(p, _)| p.eq_ignore_ascii_case(rel))
+                .map(|(_, name)| (*name).to_string());
+            let (title, sub) = match pretty {
+                Some(name) => (SharedString::from(name), Some(SharedString::from(rel.clone()))),
+                None => (SharedString::from(rel.clone()), None),
+            };
+            let remove = icon_button(
+                SharedString::from(format!("{id_prefix}-rem-{ix}")),
+                state.t("action.remove"),
+                IconName::X,
+                p,
+            )
+            .on_click(move |_, _, cx| {
+                let path = rel_clone.clone();
+                shell.update(cx, |shell, cx| rem(shell, path, cx));
+            });
+            setting_row(title, sub, remove, p).into_any_element()
+        })
+        .collect();
+
+    let empty =
+        rows.is_empty().then(|| card_row(p).child(hint(state.t("sync.custom_paths_empty"), p)));
+
+    card(p).child(header).children(rows).children(empty).into_any_element()
+}
+
+// =============================================================================
+// Local Sync Helpers & Minimal Dialogs
+// =============================================================================
 
 fn profile_summary(state: &LauncherState) -> SharedString {
     let stats = &state.sync_stats;
@@ -341,7 +1019,6 @@ fn mod_configs_card(
     let entity = cx.entity();
     let pid = profile.id.clone();
 
-    // Dropdown menu listing all curated client mods so any of them can be toggled in 1 click.
     let for_known = entity.clone();
     let pid_known = pid.clone();
     let enabled_paths = profile.mod_configs.clone();
@@ -395,7 +1072,6 @@ fn mod_configs_card(
         .child(hint(state.t("sync.mod_configs_hint"), p).flex_1().min_w_0())
         .child(h_flex().flex_none().gap(u(8.0)).child(choose_mod).child(add_custom));
 
-    // Visible rows: every curated mod found in the user's instances OR currently enabled.
     let mut rows: Vec<AnyElement> = Vec::new();
     for detected in &state.detected_client_configs {
         let is_enabled = detected.paths.iter().all(|path| profile.has_mod_config(path));
@@ -442,7 +1118,6 @@ fn mod_configs_card(
         );
     }
 
-    // Custom user-added config paths (not in KNOWN_CLIENT_CONFIGS).
     for (ix, rel) in profile.mod_configs.iter().enumerate() {
         if known_client_config(rel).is_some() {
             continue;
@@ -476,7 +1151,7 @@ fn mod_configs_card(
     let empty =
         rows.is_empty().then(|| card_row(p).child(hint(state.t("sync.mod_configs_empty"), p)));
 
-    card(p).child(header).children(rows).children(empty)
+    card(p).child(header).children(rows).children(empty).into_any_element()
 }
 
 fn open_new_profile_dialog(shell: &Entity<XcVoxelShell>, window: &mut Window, cx: &mut App) {
@@ -496,6 +1171,38 @@ fn open_new_profile_dialog(shell: &Entity<XcVoxelShell>, window: &mut Window, cx
         prompt_cfg,
         move |name, _, cx| {
             target.update(cx, |shell, cx| shell.create_sync_profile(name, cx));
+            Ok(())
+        },
+        window,
+        cx,
+    );
+}
+
+fn open_rename_device_dialog(
+    shell: &Entity<XcVoxelShell>,
+    current: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let prompt_cfg = {
+        let s = &shell.read(cx).state;
+        Prompt {
+            title: s.t("sync.rename_device"),
+            placeholder: s.t("sync.rename_device"),
+            value: current.into(),
+            confirm: s.t("action.save"),
+            ..Prompt::default()
+        }
+    };
+    let target = shell.clone();
+    prompt::open(
+        shell,
+        prompt_cfg,
+        move |name, _, cx| {
+            let name = name.to_string();
+            target.update(cx, |shell, cx| {
+                shell.edit_device_sync(move |cfg| cfg.device_name = name, cx);
+            });
             Ok(())
         },
         window,
@@ -548,6 +1255,44 @@ fn open_add_config_dialog(
     );
 }
 
+fn open_add_custom_path_dialog(
+    shell: &Entity<XcVoxelShell>,
+    allow_saves: bool,
+    on_add: impl Fn(&mut XcVoxelShell, String, &mut Context<XcVoxelShell>) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (prompt_cfg, invalid_msg) = {
+        let s = &shell.read(cx).state;
+        (
+            Prompt {
+                title: s.t("sync.add_custom_title"),
+                explanation: Some(s.t("sync.add_custom_hint")),
+                placeholder: "schematics".into(),
+                confirm: s.t("action.add"),
+                ..Prompt::default()
+            },
+            s.t("sync.add_custom_invalid"),
+        )
+    };
+    let target = shell.clone();
+    let on_add = Rc::new(on_add);
+    prompt::open(
+        shell,
+        prompt_cfg,
+        move |raw, _, cx| {
+            let Some(norm) = normalize_game_path(raw, allow_saves) else {
+                return Err(invalid_msg.clone());
+            };
+            let cb = on_add.clone();
+            target.update(cx, |shell, cx| cb(shell, norm, cx));
+            Ok(())
+        },
+        window,
+        cx,
+    );
+}
+
 fn open_seed_dialog(
     shell: &Entity<XcVoxelShell>,
     profile_id: String,
@@ -564,7 +1309,6 @@ fn open_seed_dialog(
                 (inst.id.clone(), inst.name.clone().into(), inst.last_played_at.unwrap_or(0))
             })
             .collect();
-        // Most recently played instance is the most likely baseline.
         list.sort_by_key(|a| std::cmp::Reverse(a.2));
         let has_packs = s
             .local_sync

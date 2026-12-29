@@ -136,12 +136,57 @@ pub const KNOWN_CLIENT_CONFIGS: &[KnownClientConfig] = &[
     },
 ];
 
+/// Popular custom files and folders inside `minecraft/` that players often want to sync.
+pub const POPULAR_CUSTOM_PATHS: &[(&str, &str)] = &[
+    ("schematics", "Litematica Schematics"),
+    ("XaeroWaypoints", "Xaero's Waypoints"),
+    ("XaeroWorldMap", "Xaero's World Map"),
+    ("journeymap", "JourneyMap"),
+    ("optionsof.txt", "OptiFine Options"),
+    ("optionsshaders.txt", "OptiFine Shaders"),
+    ("screenshots", "Screenshots"),
+];
+
 /// Look up catalog metadata for a normalized relative config path.
 pub fn known_client_config(rel_path: &str) -> Option<&'static KnownClientConfig> {
     let lower = rel_path.to_ascii_lowercase();
     KNOWN_CLIENT_CONFIGS
         .iter()
         .find(|entry| entry.paths.iter().any(|p| p.eq_ignore_ascii_case(&lower)))
+}
+
+/// Normalize and validate a relative path inside an instance's `minecraft/` folder (file or
+/// directory). Rejects traversal (`..`), absolute paths, and volatile lock/runtime folders.
+pub fn normalize_game_path(raw: &str, allow_saves: bool) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let trimmed = trimmed.strip_prefix("minecraft/").unwrap_or(&trimmed);
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str()?.trim();
+                if s.is_empty() {
+                    return None;
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let first = parts.first()?.to_ascii_lowercase();
+    let blocked = ["logs", "crash-reports", "mods", "natives", "libraries", "assets", ".index"];
+    if blocked.contains(&first.as_str()) || (!allow_saves && first == "saves") {
+        return None;
+    }
+    if parts.last().is_some_and(|last| last.eq_ignore_ascii_case("session.lock")) {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 /// Normalize and validate a relative path under `config/`.
@@ -216,6 +261,10 @@ pub struct SyncProfile {
     /// Normalized relative paths under `config/` synced into matching modded instances.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mod_configs: Vec<String>,
+    /// Custom relative files or folders inside `minecraft/` (e.g. `schematics`, `XaeroWaypoints`,
+    /// `optionsof.txt`) synced across instances using this profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_paths: Vec<String>,
 }
 
 impl Default for SyncProfile {
@@ -229,6 +278,7 @@ impl Default for SyncProfile {
             resource_packs: false,
             shader_packs: false,
             mod_configs: Vec::new(),
+            custom_paths: Vec::new(),
         }
     }
 }
@@ -253,6 +303,25 @@ impl SyncProfile {
             }
         } else {
             self.mod_configs.retain(|existing| !existing.eq_ignore_ascii_case(&norm));
+        }
+        true
+    }
+
+    pub fn has_custom_path(&self, rel_path: &str) -> bool {
+        self.custom_paths.iter().any(|existing| existing.eq_ignore_ascii_case(rel_path))
+    }
+
+    pub fn set_custom_path(&mut self, raw_path: &str, enabled: bool) -> bool {
+        let Some(norm) = normalize_game_path(raw_path, false) else {
+            return false;
+        };
+        if enabled {
+            if !self.has_custom_path(&norm) {
+                self.custom_paths.push(norm);
+                self.custom_paths.sort();
+            }
+        } else {
+            self.custom_paths.retain(|existing| !existing.eq_ignore_ascii_case(&norm));
         }
         true
     }
@@ -388,7 +457,7 @@ pub enum InstanceSyncMode {
 }
 
 /// Per-instance sync settings persisted in `instance.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InstanceSyncConfig {
     pub mode: InstanceSyncMode,
@@ -411,6 +480,43 @@ pub struct InstanceSyncConfig {
     pub exclude_packs: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_mod_configs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_custom_paths: bool,
+    /// Whether this instance is included in cross-device sync (default: true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub device_sync: bool,
+    /// Extra files or folders inside this instance's `minecraft/` synced across devices
+    /// (for example `saves/Survival`, `schematics`, `screenshots`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_custom_paths: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for InstanceSyncConfig {
+    fn default() -> Self {
+        Self {
+            mode: InstanceSyncMode::Default,
+            profile: None,
+            exclude_controls: false,
+            exclude_audio: false,
+            exclude_interface_and_chat: false,
+            exclude_video: false,
+            exclude_servers: false,
+            exclude_hotbar_and_commands: false,
+            exclude_packs: false,
+            exclude_mod_configs: false,
+            exclude_custom_paths: false,
+            device_sync: true,
+            device_custom_paths: Vec::new(),
+        }
+    }
 }
 
 impl InstanceSyncConfig {
@@ -427,6 +533,22 @@ impl InstanceSyncConfig {
             || self.exclude_hotbar_and_commands
             || self.exclude_packs
             || self.exclude_mod_configs
+            || self.exclude_custom_paths
+    }
+
+    pub fn set_device_custom_path(&mut self, raw_path: &str, enabled: bool) -> bool {
+        let Some(norm) = normalize_game_path(raw_path, true) else {
+            return false;
+        };
+        if enabled {
+            if !self.device_custom_paths.iter().any(|p| p.eq_ignore_ascii_case(&norm)) {
+                self.device_custom_paths.push(norm);
+                self.device_custom_paths.sort();
+            }
+        } else {
+            self.device_custom_paths.retain(|p| !p.eq_ignore_ascii_case(&norm));
+        }
+        true
     }
 
     /// Return a copy of `profile` with this instance's opt-outs applied.
@@ -456,6 +578,9 @@ impl InstanceSyncConfig {
         }
         if self.exclude_mod_configs {
             effective.mod_configs.clear();
+        }
+        if self.exclude_custom_paths {
+            effective.custom_paths.clear();
         }
         effective
     }
