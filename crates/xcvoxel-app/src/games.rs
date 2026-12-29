@@ -10,11 +10,10 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 use xcvoxel_auth::AuthError;
-use xcvoxel_core::{InstanceRecord, safe_join};
+use xcvoxel_core::{InstanceRecord, LoaderKind};
 use xcvoxel_launch::{
     LaunchEvent, PrepareConfig, PreparedLaunch, QuickPlay, RunningInstanceHandle, client_file,
-    install_dev_build, prepare_instance, pull_shared_files, push_shared_files,
-    start_prepared_instance,
+    install_dev_build, prepare_instance, pull_profile, push_profile, start_prepared_instance,
 };
 use xcvoxel_net::DownloadProgress;
 
@@ -153,13 +152,10 @@ impl Launcher {
         }
 
         let settings = self.settings(&inst)?;
-        let group_dir = match settings.sync_group.as_deref().filter(|name| !name.is_empty()) {
-            Some(name) => Some(safe_join(&self.paths().sync_dir(), &folder_name(name))?),
-            None => None,
-        };
+        let sync_target = self.resolve_instance_sync(&settings)?;
         let mut started = false;
         let prepared = tokio::select! {
-            prepared = self.prepare(&inst, &request, &settings, group_dir.clone(), &on_event) => prepared?,
+            prepared = self.prepare(&inst, &request, &settings, sync_target.clone(), &on_event) => prepared?,
             _ = &mut cancelled => return Err(AppError::Cancelled),
         };
         let config = self.config();
@@ -197,10 +193,13 @@ impl Launcher {
                     if let Err(err) = saved {
                         warn!(%err, "could not save the play time");
                     }
-                    if let Some(group_dir) = group_dir.clone().filter(|_| started) {
+                    if let Some((profile_dir, profile)) = sync_target.clone().filter(|_| started) {
+                        let instance_dir = self.instance_dir(&inst);
                         let game_dir = self.game_dir(&inst);
-                        let pushed =
-                            blocking(move || Ok(push_shared_files(&group_dir, &game_dir)?)).await;
+                        let pushed = blocking(move || {
+                            Ok(push_profile(&profile_dir, &instance_dir, &game_dir, &profile)?)
+                        })
+                        .await;
                         if let Err(err) = pushed {
                             warn!(%err, "could not share the game's settings");
                         }
@@ -253,17 +252,27 @@ impl Launcher {
         inst: &InstanceRecord,
         request: &LaunchRequest,
         settings: &xcvoxel_instance::InstanceSettings,
-        group_dir: Option<std::path::PathBuf>,
+        sync_target: Option<(PathBuf, xcvoxel_core::SyncProfile)>,
         on_event: &E,
     ) -> AppResult<PreparedLaunch>
     where
         E: Fn(LaunchEvent) + Send + Sync + Clone + 'static,
     {
+        let instance_dir = self.instance_dir(inst);
         let game_dir = self.game_dir(inst);
+        let is_modded = inst.loader != LoaderKind::Vanilla;
+        let use_hardlinks = self.config().use_hardlinks;
         let project = settings.dev_project.clone();
         blocking(move || {
-            if let Some(group_dir) = group_dir {
-                pull_shared_files(&group_dir, &game_dir)?;
+            if let Some((profile_dir, profile)) = sync_target {
+                pull_profile(
+                    &profile_dir,
+                    &instance_dir,
+                    &game_dir,
+                    &profile,
+                    is_modded,
+                    use_hardlinks,
+                )?;
             }
             if let Some(project) = project {
                 install_dev_build(&project, &game_dir)?;
@@ -288,15 +297,6 @@ impl Launcher {
         .await?;
         Ok(prepared)
     }
-}
-
-/// Group names are free text; the folder is not.
-fn folder_name(group: &str) -> String {
-    let hash = xcvoxel_net::hash_bytes(
-        group.trim().to_lowercase().as_bytes(),
-        xcvoxel_net::HashAlgorithm::Sha1,
-    );
-    hash[..16].to_string()
 }
 
 #[cfg(test)]

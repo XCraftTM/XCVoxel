@@ -9,21 +9,24 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, SharedString, Subscription, Window, div};
-use xcvoxel_core::{GraphicsBackend, InstanceRecord, LoaderKind, McVersion};
+use xcvoxel_core::{
+    DEFAULT_SYNC_PROFILE_ID, GraphicsBackend, InstanceRecord, InstanceSyncConfig, InstanceSyncMode,
+    LoaderKind, McVersion,
+};
 use xcvoxel_instance::{Component, InstanceSettings};
 
 use self::version::Builds;
 use super::game_options::{GameOptionsView, GameSection};
 use crate::backend;
 use crate::components::{
-    Disableable as _, button, card, icon_button, icon_plate, input_row, section_entry,
-    section_list, section_title, segmented, setting_row, u,
+    Disableable as _, button, card, choice, icon_button, icon_plate, input_row, section_entry,
+    section_list, section_title, segmented, setting_row, switch, u,
 };
 use crate::dialogs::new_instance::category_choice;
 use crate::dialogs::{self, pick_folder};
 use crate::reorder::Reorder;
 use crate::shell::XcVoxelShell;
-use crate::state::LauncherState;
+use crate::state::{LauncherState, Page, SettingsSection};
 use crate::views::instance_actions::open_folder;
 
 pub const GRAPHICS_OPTIONS: [(GraphicsBackend, &str); 3] = [
@@ -38,15 +41,23 @@ enum Section {
     Version,
     Game,
     Java,
+    Sync,
     Advanced,
 }
 
-const SECTIONS: [(Section, &str, IconName); 5] = [
+const SECTIONS: [(Section, &str, IconName); 6] = [
     (Section::General, "instance.general", IconName::SlidersHorizontal),
     (Section::Version, "instance.version", IconName::Boxes),
     (Section::Game, "settings.game", IconName::Gamepad2),
     (Section::Java, "settings.java", IconName::Coffee),
+    (Section::Sync, "settings.sync", IconName::RefreshCw),
     (Section::Advanced, "instance.advanced", IconName::Terminal),
+];
+
+const SYNC_MODES: [(InstanceSyncMode, &str); 3] = [
+    (InstanceSyncMode::Default, "sync.instance_mode_default"),
+    (InstanceSyncMode::Profile, "sync.instance_mode_profile"),
+    (InstanceSyncMode::Off, "sync.instance_mode_off"),
 ];
 
 pub struct SettingsTab {
@@ -56,13 +67,12 @@ pub struct SettingsTab {
     settings: InstanceSettings,
     seen: u64,
     name: Entity<InputState>,
-    sync_group: Entity<InputState>,
     notes: Entity<TextareaState>,
     options: Entity<GameOptionsView>,
     components: Vec<Component>,
     order: Reorder,
     builds: Builds,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 2],
 }
 
 impl SettingsTab {
@@ -80,12 +90,8 @@ impl SettingsTab {
         let settings = settings.unwrap_or_default();
         let components = inst.as_ref().and_then(|inst| backend::launcher(cx).components(inst).ok());
         let components = components.unwrap_or_default();
-        let texts = [
-            inst.map(|inst| inst.name).unwrap_or_default(),
-            settings.sync_group.clone().unwrap_or_default(),
-        ];
-        let [name, sync_group] =
-            texts.map(|text| cx.new(|cx| InputState::new(window, cx).default_value(text)));
+        let name_text = inst.map(|inst| inst.name).unwrap_or_default();
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(name_text));
         let notes =
             cx.new(|cx| TextareaState::new(window, cx).default_value(settings.notes.clone()));
         // Written while the user types, so nothing is lost when the tab closes.
@@ -96,7 +102,6 @@ impl SettingsTab {
         };
         let subscriptions = [
             cx.subscribe(&name, move |this, _, event, cx| save(this, event, cx)),
-            cx.subscribe(&sync_group, move |this, _, event, cx| save(this, event, cx)),
             cx.subscribe(&notes, move |this, _, event, cx| save(this, event, cx)),
         ];
         let (handle, instance) = (shell.clone(), Some(id.clone()));
@@ -108,7 +113,6 @@ impl SettingsTab {
             settings,
             seen,
             name,
-            sync_group,
             notes,
             options,
             components,
@@ -144,9 +148,7 @@ impl SettingsTab {
     }
 
     fn save_fields(&mut self, cx: &mut Context<Self>) {
-        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let (name, group) = (text(&self.name), text(&self.sync_group));
-        let group = Some(group).filter(|name| !name.is_empty());
+        let name = self.name.read(cx).value().trim().to_string();
         let state = &self.shell.read(cx).state;
         if state.instance(&self.id).is_some_and(|inst| inst.name != name) {
             let id = self.id.clone();
@@ -156,9 +158,21 @@ impl SettingsTab {
             });
         }
         let notes = self.notes.read(cx).value().trim_end().to_string();
-        if (&group, &notes) != (&self.settings.sync_group, &self.settings.notes) {
-            self.edit(|settings| (settings.sync_group, settings.notes) = (group, notes), cx);
+        if notes != self.settings.notes {
+            self.edit(|settings| settings.notes = notes, cx);
         }
+    }
+
+    fn edit_sync(&mut self, change: impl FnOnce(&mut InstanceSyncConfig), cx: &mut Context<Self>) {
+        let mut current = self.settings.effective_sync();
+        change(&mut current);
+        self.edit(
+            |settings| {
+                settings.sync = current;
+                settings.sync_group = None;
+            },
+            cx,
+        );
     }
 
     // ---- Sections ---------------------------------------------------------------------------
@@ -250,12 +264,196 @@ impl SettingsTab {
         self.options.clone().into_any_element()
     }
 
+    fn sync_section(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
+        let p = state.palette;
+        let cfg = &state.local_sync;
+        let eff = self.settings.effective_sync();
+        let selected_mode = SYNC_MODES.iter().position(|(m, _)| *m == eff.mode);
+        let default_pid = cfg.default_profile.clone();
+        let mode_control = segmented(
+            "inst-sync-mode",
+            SYNC_MODES.map(|(_, key)| state.t(key)),
+            selected_mode,
+            p,
+            cx.listener(move |this, ix: &usize, _, cx| {
+                let mode = SYNC_MODES[*ix].0;
+                let fallback = default_pid.clone();
+                this.edit_sync(
+                    |sync| {
+                        sync.mode = mode;
+                        if mode == InstanceSyncMode::Profile && sync.profile.is_none() {
+                            sync.profile = Some(fallback);
+                        }
+                    },
+                    cx,
+                );
+            }),
+        );
+
+        let active_profile = match eff.mode {
+            InstanceSyncMode::Off => None,
+            InstanceSyncMode::Default if cfg.enabled => {
+                cfg.profile(&cfg.default_profile).or_else(|| cfg.profile(DEFAULT_SYNC_PROFILE_ID))
+            }
+            InstanceSyncMode::Default => None,
+            InstanceSyncMode::Profile => eff.profile.as_deref().and_then(|id| cfg.profile(id)),
+        };
+
+        let status: SharedString = match (eff.mode, active_profile) {
+            (InstanceSyncMode::Off, _) => state.t("sync.instance_status_off"),
+            (_, Some(profile)) => {
+                let label = state.sync_profile_label(profile);
+                state.tf("sync.instance_status_active", &[("profile", &label)])
+            }
+            (InstanceSyncMode::Default, None) => state.t("sync.instance_status_disabled"),
+            (InstanceSyncMode::Profile, None) => state.t("sync.instance_status_off"),
+        };
+
+        let profile_row = (eff.mode == InstanceSyncMode::Profile).then(|| {
+            let ids: Vec<String> = cfg.profiles.iter().map(|prof| prof.id.clone()).collect();
+            let labels: Vec<SharedString> =
+                cfg.profiles.iter().map(|prof| state.sync_profile_label(prof)).collect();
+            let current_id = eff.profile.as_deref().unwrap_or(DEFAULT_SYNC_PROFILE_ID);
+            let selected = ids.iter().position(|id| id == current_id);
+            let this = cx.entity();
+            let picker = choice(
+                "inst-sync-profile",
+                labels,
+                selected,
+                state.t("sync.default_profile"),
+                move |ix, _, cx| {
+                    if let Some(id) = ids.get(ix).cloned() {
+                        this.update(cx, |this, cx| {
+                            this.edit_sync(|sync| sync.profile = Some(id), cx);
+                        });
+                    }
+                },
+            );
+            setting_row(state.t("sync.profile"), None, picker, p)
+        });
+
+        let for_open = self.shell.clone();
+        let open_global = button("open-sync-settings")
+            .ghost()
+            .label(state.t("sync.open_settings"))
+            .on_click(move |_, _, cx| {
+                for_open.update(cx, |shell, cx| {
+                    shell.open_page(Page::Settings(SettingsSection::Sync), cx);
+                });
+            });
+        let for_now = self.shell.clone();
+        let inst_id = self.id.clone();
+        let running = state.is_active(&self.id);
+        let sync_now = active_profile.is_some().then(|| {
+            button("inst-sync-now")
+                .label(state.t("sync.instance_sync_now"))
+                .disabled(running)
+                .on_click(move |_, _, cx| {
+                    let id = inst_id.clone();
+                    for_now.update(cx, |shell, cx| shell.sync_instance_now(id, cx));
+                })
+        });
+        let footer_actions = h_flex().gap(u(8.0)).child(open_global).children(sync_now);
+
+        let main_card = card(p)
+            .child(setting_row(state.t("sync.instance_mode"), Some(status), mode_control, p))
+            .children(profile_row)
+            .child(setting_row(state.t("sync.instance_actions"), None, footer_actions, p));
+
+        let overrides = active_profile.and_then(|profile| {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            let mut add = |enabled_in_profile: bool,
+                           id: &'static str,
+                           key: &'static str,
+                           excluded: bool,
+                           mutate: fn(&mut InstanceSyncConfig, bool)| {
+                if !enabled_in_profile {
+                    return;
+                }
+                let sw = switch(id).accessibility_label(state.t(key)).checked(excluded).on_click(
+                    cx.listener(move |this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.edit_sync(|sync| mutate(sync, on), cx);
+                    }),
+                );
+                rows.push(setting_row(state.t(key), None, sw, p).into_any_element());
+            };
+            add(
+                profile.options.controls,
+                "excl-controls",
+                "sync.exclude_controls",
+                eff.exclude_controls,
+                |s, v| s.exclude_controls = v,
+            );
+            add(
+                profile.options.audio,
+                "excl-audio",
+                "sync.exclude_audio",
+                eff.exclude_audio,
+                |s, v| s.exclude_audio = v,
+            );
+            add(
+                profile.options.interface_and_chat,
+                "excl-interface",
+                "sync.exclude_interface",
+                eff.exclude_interface_and_chat,
+                |s, v| s.exclude_interface_and_chat = v,
+            );
+            add(
+                profile.options.video,
+                "excl-video",
+                "sync.exclude_video",
+                eff.exclude_video,
+                |s, v| s.exclude_video = v,
+            );
+            add(
+                profile.servers,
+                "excl-servers",
+                "sync.exclude_servers",
+                eff.exclude_servers,
+                |s, v| s.exclude_servers = v,
+            );
+            add(
+                profile.hotbar_and_commands,
+                "excl-hotbar",
+                "sync.exclude_hotbar",
+                eff.exclude_hotbar_and_commands,
+                |s, v| s.exclude_hotbar_and_commands = v,
+            );
+            add(
+                profile.resource_packs || profile.shader_packs,
+                "excl-packs",
+                "sync.exclude_packs",
+                eff.exclude_packs,
+                |s, v| s.exclude_packs = v,
+            );
+            add(
+                !profile.mod_configs.is_empty(),
+                "excl-mod-configs",
+                "sync.exclude_mod_configs",
+                eff.exclude_mod_configs,
+                |s, v| s.exclude_mod_configs = v,
+            );
+            (!rows.is_empty()).then(|| {
+                v_flex()
+                    .gap(u(12.0))
+                    .child(section_title(state.t("sync.instance_overrides_title"), p))
+                    .child(card(p).children(rows))
+            })
+        });
+
+        v_flex().gap(u(20.0)).child(main_card).children(overrides).into_any_element()
+    }
+
     fn advanced(
         &self,
         state: &LauncherState,
         inst: &InstanceRecord,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        if inst.loader == LoaderKind::Vanilla {
+            return None;
+        }
         let p = state.palette;
         let project = self.settings.dev_project.as_ref();
         let dev_project = {
@@ -283,24 +481,16 @@ impl SettingsTab {
             Some(folder) => folder.display().to_string().into(),
             None => state.t("instance.dev_project_hint"),
         };
-        let sharing = card(p)
-            .child(input_row(
-                state.t("instance.sync_group"),
-                state.t("instance.sync_group_hint"),
-                &self.sync_group,
-                320.0,
-                p,
-            ))
-            .when(inst.loader != LoaderKind::Vanilla, |el| {
-                el.child(setting_row(
+        Some(
+            card(p)
+                .child(setting_row(
                     state.t("instance.dev_project"),
                     Some(project_hint),
                     dev_project,
                     p,
                 ))
-            });
-
-        sharing.into_any_element()
+                .into_any_element(),
+        )
     }
 }
 
@@ -316,7 +506,7 @@ impl Render for SettingsTab {
             Section::Java => Some(self.game_options(GameSection::Java, cx)),
             Section::Game => Some(self.game_options(GameSection::Game, cx)),
             Section::Advanced => Some(self.game_options(GameSection::Advanced, cx)),
-            Section::General | Section::Version => None,
+            Section::General | Section::Version | Section::Sync => None,
         };
         let state = &self.shell.read(cx).state;
         let p = state.palette;
@@ -337,10 +527,11 @@ impl Render for SettingsTab {
             Section::General => self.general(state, inst),
             Section::Version => self.version(state, inst, cx),
             Section::Java | Section::Game => v_flex().children(options).into_any_element(),
+            Section::Sync => self.sync_section(state, cx),
             Section::Advanced => v_flex()
                 .gap(u(20.0))
                 .children(options)
-                .child(self.advanced(state, inst, cx))
+                .children(self.advanced(state, inst, cx))
                 .into_any_element(),
         };
         let id = SECTIONS.iter().find(|(s, ..)| *s == self.section).map_or("", |(_, key, _)| key);

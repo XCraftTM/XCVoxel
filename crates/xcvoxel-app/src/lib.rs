@@ -28,6 +28,7 @@ pub mod single;
 pub mod skins;
 pub mod storage;
 pub mod stores;
+pub mod sync;
 pub mod system;
 mod unfinished;
 
@@ -51,4 +52,6 @@ pub use self_update::{NewVersion, VERSION, current_build, display_version};
 pub use shortcuts::ShortcutPlace;
 pub use skins::SavedSkin;
 pub use storage::Removable;
+pub use sync::{DetectedClientConfig, SyncProfileStats};
+pub use xcvoxel_launch::SyncReport;
 pub use xcvoxel_update::{CurrentBuild, Restart, StagedUpdate};

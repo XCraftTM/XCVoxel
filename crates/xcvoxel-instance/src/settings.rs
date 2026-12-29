@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use xcvoxel_core::{CoreError, OwnOptions, safe_join, write_file_atomic};
+use xcvoxel_core::{
+    CoreError, InstanceSyncConfig, InstanceSyncMode, OwnOptions, profile_slug, safe_join,
+    write_file_atomic,
+};
 
 use crate::error::InstanceResult;
 
@@ -20,8 +23,12 @@ pub struct InstanceSettings {
     pub notes: String,
     /// LWJGL version that replaces the one Minecraft ships with.
     pub lwjgl_version: Option<String>,
-    /// Instances with the same group name share options and server list.
+    /// Legacy free-text group name kept for backwards compatibility with older `instance.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_group: Option<String>,
+    /// Local cross-instance sync participation and per-instance overrides.
+    #[serde(default, skip_serializing_if = "InstanceSyncConfig::is_default")]
+    pub sync: InstanceSyncConfig,
     /// Folder of a Gradle project whose newest JAR is copied into `mods` before each start.
     pub dev_project: Option<PathBuf>,
     /// Modpack this instance was installed from.
@@ -73,6 +80,21 @@ impl InstanceSettings {
     /// Path of a custom patch file. Rejects names that leave the `patches` folder.
     pub fn patch_path(instance_dir: &Path, file: &str) -> InstanceResult<PathBuf> {
         Ok(safe_join(&instance_dir.join(PATCHES_DIR), file)?)
+    }
+
+    /// Resolved sync configuration, seamlessly migrating legacy `sync_group` values.
+    pub fn effective_sync(&self) -> InstanceSyncConfig {
+        if self.sync.mode == InstanceSyncMode::Default
+            && self.sync.profile.is_none()
+            && let Some(group) = self.sync_group.as_deref().map(str::trim).filter(|g| !g.is_empty())
+        {
+            return InstanceSyncConfig {
+                mode: InstanceSyncMode::Profile,
+                profile: Some(profile_slug(group)),
+                ..self.sync.clone()
+            };
+        }
+        self.sync.clone()
     }
 }
 

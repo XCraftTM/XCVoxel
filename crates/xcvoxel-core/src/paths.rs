@@ -114,9 +114,14 @@ impl LauncherPaths {
         self.root.join("skins")
     }
 
-    /// Options and server lists shared by the instances of a sync group.
+    /// Options, server lists and shared packs for local sync profiles.
     pub fn sync_dir(&self) -> PathBuf {
         self.root.join("sync")
+    }
+
+    /// Profile definitions for local cross-instance sync (`sync/profiles.toml`).
+    pub fn sync_config_file(&self) -> PathBuf {
+        self.sync_dir().join("profiles.toml")
     }
 
     pub fn instances_dir(&self) -> PathBuf {

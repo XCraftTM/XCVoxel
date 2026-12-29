@@ -20,7 +20,8 @@ use xcvoxel_app::{
     StartRequest, StoreLinks, in_terminals,
 };
 use xcvoxel_core::{
-    ContentType, LoaderKind, SurfaceStyle, ThemeOverrides, ThemeRegistry, UpdateChannel, unix_now,
+    ContentType, DEFAULT_SYNC_PROFILE_ID, LoaderKind, LocalSyncConfig, SurfaceStyle,
+    ThemeOverrides, ThemeRegistry, UpdateChannel, unix_now,
 };
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -343,6 +344,9 @@ impl XcVoxelShell {
         }
         if page == Page::Settings(SettingsSection::Assistants) {
             self.read_assistants(cx);
+        }
+        if page == Page::Settings(SettingsSection::Sync) {
+            self.refresh_sync(cx);
         }
         self.recording = None;
         self.state.navigate(page);
@@ -1208,6 +1212,154 @@ impl XcVoxelShell {
             self.state.auth_error = Some(err.to_string());
         }
         self.accounts_changed(cx);
+    }
+
+    // -------------------------------------------------------------------------
+    // Local cross-instance sync
+    // -------------------------------------------------------------------------
+
+    pub fn refresh_sync(&mut self, cx: &mut Context<Self>) {
+        let selected = self.state.active_sync_profile.clone();
+        backend::run_blocking(
+            cx,
+            move |launcher| {
+                let config = launcher.local_sync_config();
+                let active = if config.profile(&selected).is_some() {
+                    selected
+                } else {
+                    config.default_profile.clone()
+                };
+                let stats = launcher.sync_profile_stats(&active);
+                let detected = launcher.detect_client_configs();
+                (config, active, stats, detected)
+            },
+            |shell, (config, active, stats, detected), _| {
+                shell.state.local_sync = config;
+                shell.state.active_sync_profile = active;
+                shell.state.sync_stats = stats;
+                shell.state.detected_client_configs = detected;
+            },
+        )
+        .detach();
+    }
+
+    pub fn edit_local_sync(
+        &mut self,
+        edit: impl FnOnce(&mut LocalSyncConfig),
+        cx: &mut Context<Self>,
+    ) {
+        edit(&mut self.state.local_sync);
+        self.state.local_sync.ensure_valid();
+        if self.state.local_sync.profile(&self.state.active_sync_profile).is_none() {
+            self.state.active_sync_profile = self.state.local_sync.default_profile.clone();
+        }
+        if let Err(err) = backend::launcher(cx).save_local_sync_config(&self.state.local_sync) {
+            self.state.notify_error("sync.save_failed", &err);
+        }
+        self.refresh_sync(cx);
+        cx.notify();
+    }
+
+    pub fn select_sync_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        if self.state.active_sync_profile == profile_id {
+            return;
+        }
+        self.state.active_sync_profile = profile_id;
+        self.refresh_sync(cx);
+        cx.notify();
+    }
+
+    pub fn create_sync_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let id = self.state.local_sync.add_profile(name).id.clone();
+        self.state.active_sync_profile = id;
+        if let Err(err) = backend::launcher(cx).save_local_sync_config(&self.state.local_sync) {
+            self.state.notify_error("sync.save_failed", &err);
+        }
+        self.refresh_sync(cx);
+        cx.notify();
+    }
+
+    pub fn delete_sync_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        backend::run_blocking(
+            cx,
+            move |launcher| launcher.delete_sync_profile(&profile_id),
+            |shell, result, cx| {
+                if let Err(err) = result {
+                    shell.state.notify_error("sync.save_failed", &err);
+                    return;
+                }
+                shell.state.active_sync_profile = DEFAULT_SYNC_PROFILE_ID.to_string();
+                shell.state.files_revision += 1;
+                shell.refresh_sync(cx);
+            },
+        )
+        .detach();
+    }
+
+    pub fn seed_sync_profile(
+        &mut self,
+        profile_id: String,
+        instance_id: String,
+        include_packs: bool,
+        cx: &mut Context<Self>,
+    ) {
+        backend::run_blocking(
+            cx,
+            move |launcher| launcher.seed_sync_profile(&profile_id, &instance_id, include_packs),
+            |shell, result, cx| match result {
+                Ok(_) => {
+                    let title = shell.state.t("sync.seeded");
+                    shell.state.notify(NoticeKind::Success, title, None);
+                    shell.refresh_sync(cx);
+                }
+                Err(err) => shell.state.notify_error("sync.failed", &err),
+            },
+        )
+        .detach();
+    }
+
+    pub fn apply_sync_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        backend::run_blocking(
+            cx,
+            move |launcher| launcher.sync_profile_to_instances(&profile_id),
+            |shell, result, cx| match result {
+                Ok(0) => {
+                    let title = shell.state.t("sync.applied_none");
+                    shell.state.notify(NoticeKind::Info, title, None);
+                }
+                Ok(count) => {
+                    let title = shell.state.tn("sync.applied", count);
+                    shell.state.notify(NoticeKind::Success, title, None);
+                    shell.state.files_revision += 1;
+                    shell.refresh_sync(cx);
+                }
+                Err(err) => shell.state.notify_error("sync.failed", &err),
+            },
+        )
+        .detach();
+    }
+
+    pub fn sync_instance_now(&mut self, instance_id: String, cx: &mut Context<Self>) {
+        backend::run_blocking(
+            cx,
+            move |launcher| launcher.sync_instance_now(&instance_id),
+            |shell, result, _| match result {
+                Ok(_) => {
+                    let title = shell.state.t("sync.instance_done");
+                    shell.state.notify(NoticeKind::Success, title, None);
+                    shell.state.files_revision += 1;
+                }
+                Err(err) => shell.state.notify_error("sync.failed", &err),
+            },
+        )
+        .detach();
+    }
+
+    pub fn open_shared_packs(&mut self, profile_id: String, shaders: bool, cx: &mut Context<Self>) {
+        match backend::launcher(cx).shared_packs_dir(&profile_id, shaders) {
+            Ok(dir) => crate::views::instance_actions::open_folder(&dir, cx),
+            Err(err) => self.state.notify_error("sync.failed", &err),
+        }
     }
 
     /// Switch to another base theme. Switching among the bundled XC themes keeps the chosen

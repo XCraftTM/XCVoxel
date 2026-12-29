@@ -113,6 +113,57 @@ impl ServerList {
             self.entries.insert(to.min(self.entries.len()), entry);
         }
     }
+
+    /// Normalized lowercase addresses of all visible server entries.
+    pub fn visible_addresses(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.hidden)
+            .map(|entry| entry.address.trim().to_ascii_lowercase())
+            .filter(|addr| !addr.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Merge entries from `incoming` by server address while removing any address listed in
+    /// `tombstones`. Hidden direct-connect entries on `self` are left untouched.
+    ///
+    /// Returns `true` if `self.entries` changed.
+    pub fn merge_from(&mut self, incoming: &ServerList, tombstones: &[String]) -> bool {
+        let is_deleted = |address: &str| {
+            let key = address.trim().to_ascii_lowercase();
+            tombstones.iter().any(|t| t.eq_ignore_ascii_case(&key))
+        };
+        let before = self.entries.clone();
+        self.entries.retain(|entry| entry.hidden || !is_deleted(&entry.address));
+
+        for entry in &incoming.entries {
+            if entry.hidden || is_deleted(&entry.address) {
+                continue;
+            }
+            let key = entry.address.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self
+                .entries
+                .iter_mut()
+                .find(|e| !e.hidden && e.address.trim().eq_ignore_ascii_case(&key))
+            {
+                existing.name = entry.name.clone();
+                if entry.icon.is_some() {
+                    existing.icon = entry.icon.clone();
+                }
+                existing.accept_textures = entry.accept_textures;
+            } else {
+                self.entries.push(entry.clone());
+            }
+        }
+        self.entries != before
+    }
 }
 
 #[cfg(test)]

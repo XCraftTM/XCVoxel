@@ -4,14 +4,15 @@ use std::path::PathBuf;
 use gpui_kit::SharedString;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
-    AppError, AppResult, Assistant, CulpritSearch, IN_USE, Launcher, NewInstance, NewVersion,
-    Removable, StagedUpdate, StoreLinks, current_build,
+    AppError, AppResult, Assistant, CulpritSearch, DetectedClientConfig, IN_USE, Launcher,
+    NewInstance, NewVersion, Removable, StagedUpdate, StoreLinks, SyncProfileStats, current_build,
 };
 use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE, NO_PLAYER_NAME};
 use xcvoxel_core::{
-    ContentType, DEFAULT_GROUP_NAME, GameOptions, GraphicsBackend, InstanceGroupRecord,
-    InstanceRecord, LauncherConfig, LauncherPaths, LocaleRegistry, StoreConfigRecord,
-    ThemeManifest, ThemeRegistry, UpdateChannel, local_time, unix_now,
+    ContentType, DEFAULT_GROUP_NAME, DEFAULT_SYNC_PROFILE_ID, GameOptions, GraphicsBackend,
+    InstanceGroupRecord, InstanceRecord, LauncherConfig, LauncherPaths, LocalSyncConfig,
+    LocaleRegistry, StoreConfigRecord, SyncProfile, ThemeManifest, ThemeRegistry, UpdateChannel,
+    local_time, unix_now,
 };
 use xcvoxel_db::DbResult;
 use xcvoxel_instance::{ContentKind, InstanceSettings};
@@ -85,6 +86,7 @@ pub enum SettingsSection {
     Stores,
     Plugins,
     Assistants,
+    Sync,
     Storage,
     Accounts,
     About,
@@ -287,6 +289,11 @@ pub struct LauncherState {
     pub in_terminals: Option<bool>,
     /// Space that can be freed. `None` while it is counted.
     pub removable: Option<Removable>,
+    /// Local cross-instance sync profiles and stats for the currently shown profile.
+    pub local_sync: LocalSyncConfig,
+    pub active_sync_profile: String,
+    pub sync_stats: SyncProfileStats,
+    pub detected_client_configs: Vec<DetectedClientConfig>,
     pub plugins: Vec<InstalledPlugin>,
     pub accounts: Vec<AccountRecord>,
     pub java_installations: Vec<JavaInstallation>,
@@ -345,6 +352,8 @@ impl LauncherState {
     /// State without a library.
     pub fn empty(launcher: Launcher) -> Self {
         let config = launcher.config();
+        let local_sync = launcher.local_sync_config();
+        let active_sync_profile = local_sync.default_profile.clone();
         let (themes, locales) = appearance_files(&launcher);
         let palette = XcPalette::from_manifest(
             &themes.get(&config.theme_id).with_overrides(&config.theme_colors),
@@ -365,6 +374,10 @@ impl LauncherState {
             assistants: Vec::new(),
             in_terminals: None,
             removable: None,
+            local_sync,
+            active_sync_profile,
+            sync_stats: SyncProfileStats::default(),
+            detected_client_configs: Vec::new(),
             plugins: launcher.plugins(),
             accounts: launcher.accounts().list_accounts().unwrap_or_default(),
             java_installations: Vec::new(),
@@ -409,6 +422,15 @@ impl LauncherState {
     pub fn reload_themes(&mut self) {
         let (themes, _) = appearance_files(&self.launcher);
         self.themes = themes;
+    }
+
+    /// Display name of a local sync profile (uses localized "Default" for the built-in profile).
+    pub fn sync_profile_label(&self, profile: &SyncProfile) -> SharedString {
+        if profile.id == DEFAULT_SYNC_PROFILE_ID && profile.name.is_empty() {
+            self.t("sync.default_profile")
+        } else {
+            profile.name.clone().into()
+        }
     }
 
     // -------------------------------------------------------------------------

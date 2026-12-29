@@ -9,6 +9,7 @@ pub mod model;
 pub mod options;
 pub mod parallel;
 pub mod paths;
+pub mod sync;
 pub mod theme;
 pub mod time;
 pub mod version;
@@ -33,6 +34,11 @@ pub use options::{
 pub use parallel::in_parallel;
 pub use paths::{
     LauncherPaths, clean_file_name, is_flatpak, safe_join, user_data_dir, write_file_atomic,
+};
+pub use sync::{
+    DEFAULT_SYNC_PROFILE_ID, InstanceSyncConfig, InstanceSyncMode, KNOWN_CLIENT_CONFIGS,
+    KnownClientConfig, LocalSyncConfig, OptionsSyncCategories, SyncProfile, known_client_config,
+    normalize_config_path, profile_slug,
 };
 pub use theme::{
     ACCENT_PRESETS, RgbaColor, SURFACE_PRESETS, ThemeColors, ThemeManifest, ThemeRegistry,

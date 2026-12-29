@@ -145,6 +145,7 @@ impl Launcher {
         fs::create_dir_all(&game_dir).map_err(AppError::io(&game_dir))?;
         self.adjust_folders(&record);
         self.save_record(&record)?;
+        let _ = self.sync_instance_now(&record.id);
         Ok(record)
     }
 

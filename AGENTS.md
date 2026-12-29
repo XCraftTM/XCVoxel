@@ -35,7 +35,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `crates/xcvoxel-meta` | Metadata of Minecraft and all mod loaders, installers of Forge and NeoForge, rules, launch profiles |
 | `crates/xcvoxel-java` | Finds Java and installs it from Mojang or Adoptium |
 | `crates/xcvoxel-auth` | Microsoft sign-in, ownership of the game, profile and skins, keyring |
-| `crates/xcvoxel-launch` | Prepares and starts games, watches the process, explains crashes, sync groups |
+| `crates/xcvoxel-launch` | Prepares and starts games, watches the process, explains crashes, local sync profiles |
 | `crates/xcvoxel-instance` | What is in an instance: mods and their metadata, content index, components, worlds, servers, screenshots, logs, `instance.toml` |
 | `crates/xcvoxel-store` | `StoreProvider`, registry and combined search, dependencies, updates, installing content |
 | `crates/xcvoxel-store-builtin` | Modrinth, CurseForge, FTB, ATLauncher, Technic, GitHub, `xcstore-v1` |
