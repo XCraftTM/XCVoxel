@@ -338,7 +338,17 @@ impl SettingsTab {
                             this.change_loader(loader, Some(version.clone()), cx);
                         }))
                 });
-                row(icon, name, detail, p).children(update).child(change("action.change"))
+                let change_loader = {
+                    let (shell, id, builds) =
+                        (self.shell.clone(), self.id.clone(), self.builds.loader.clone());
+                    button((element_name(part), 0_usize))
+                        .label(state.t("action.change"))
+                        .disabled(is_blocked)
+                        .on_click(move |_, window, cx| {
+                            change_version::open_loader(&shell, &id, builds.clone(), window, cx);
+                        })
+                };
+                row(icon, name, detail, p).children(update).child(change_loader)
             }
         };
         let more = more_button((element_name(part), 2_usize), state).disabled(is_blocked);
