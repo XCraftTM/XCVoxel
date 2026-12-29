@@ -2,7 +2,9 @@
 
 All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2026-12-29
 
 The first public release of XCVoxel (`0.1.0`).
 
