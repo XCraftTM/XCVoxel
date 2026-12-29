@@ -4,6 +4,12 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
+### Fixed & Improved
+- Remember the main window's maximized state and last non-maximized size across restarts and system tray restores. Window dimensions are only recorded and restored while not maximized, preventing oversized restore issues.
+- Terminate running `xcvoxel` and `xcvoxel-cli` (including MCP server) processes before replacing or uninstalling files in the Windows NSIS installer/uninstaller and the built-in self-updater (Windows portable, macOS `.app`, Linux AppImage), while keeping running Minecraft games untouched.
+
 ## [0.1.0] - 2026-12-29
 
 The first public release of XCVoxel (`0.1.0`).
