@@ -219,6 +219,8 @@ impl Disableable for Checkbox {}
 pub struct MenuItem {
     label: SharedString,
     icon: Option<Icon>,
+    leading: Option<Box<dyn Fn() -> AnyElement>>,
+    height: Option<f32>,
     color: Option<Hsla>,
     checked: bool,
     disabled: bool,
@@ -227,6 +229,11 @@ pub struct MenuItem {
 
 type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
+/// Minimum width of a popup menu, scaled with the interface size.
+pub fn menu_width(px_at_normal: f32, window: &Window) -> Pixels {
+    u(px_at_normal).to_pixels(window.rem_size())
+}
+
 impl MenuItem {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self { label: label.into(), ..Self::default() }
@@ -234,6 +241,16 @@ impl MenuItem {
 
     pub fn icon(self, icon: impl Into<Icon>) -> Self {
         Self { icon: Some(icon.into()), ..self }
+    }
+
+    /// Custom leading visual inside the entry (for example a player head or aligned icon box).
+    pub fn leading(self, build: impl Fn() -> AnyElement + 'static) -> Self {
+        Self { leading: Some(Box::new(build)), ..self }
+    }
+
+    /// Row height at normal interface size (defaults to 34px).
+    pub fn height(self, px_at_normal: f32) -> Self {
+        Self { height: Some(px_at_normal), ..self }
     }
 
     pub fn checked(self, checked: bool) -> Self {
@@ -256,18 +273,26 @@ impl MenuItem {
 
 impl From<MenuItem> for PopupMenuItem {
     fn from(item: MenuItem) -> Self {
-        let MenuItem { label, icon, color, checked, disabled, on_click } = item;
+        let MenuItem { label, icon, leading, height, color, checked, disabled, on_click } = item;
         let shown = label.clone();
         let color = color.filter(|_| !disabled);
         let icon = icon.map(|icon| icon.when_some(color, |icon, color| icon.text_color(color)));
+        let has_leading = leading.is_some();
+        let row_height = height.unwrap_or(if has_leading { 38.0 } else { 34.0 });
         let entry = PopupMenuItem::element(move |_, _| {
-            // Reaches over the icon and the padding of the entry.
-            let hand = div().absolute().inset_0().left(rems(-1.75)).right(rems(-0.5));
+            // Reaches over the icon, padding and checkmark of the entry.
+            let hand = div().absolute().inset_0().left(rems(-2.25)).right(rems(-2.25));
             h_flex()
                 .flex_1()
-                .h(rems(1.625))
+                .h(u(row_height))
+                .when(has_leading, |el| el.pl(u(4.0)))
+                .pr(u(10.0))
+                .gap(u(10.0))
+                .text_size(u(14.5))
+                .when(checked && has_leading, |el| el.font_weight(FontWeight::MEDIUM))
                 .when_some(color, |el, color| el.text_color(color))
-                .child(shown.clone())
+                .children(leading.as_ref().map(|build| build()))
+                .child(div().min_w_0().truncate().child(shown.clone()))
                 .when(!disabled, |el| el.child(hand.cursor_pointer()))
         });
         entry
@@ -297,8 +322,9 @@ impl Menu {
     /// Open the menu behind a button, usually a [`more_button`]. It starts at the given corner.
     pub fn behind(&self, button: Button, corner: Anchor) -> AnyElement {
         let build = self.0.clone();
-        let menu = button
-            .dropdown_menu_with_anchor(corner, move |menu, window, cx| build(menu, window, cx));
+        let menu = button.dropdown_menu_with_anchor(corner, move |menu, window, cx| {
+            build(menu.min_w(menu_width(216.0, window)), window, cx)
+        });
         menu.into_any_element()
     }
 
@@ -307,7 +333,9 @@ impl Menu {
     where
         E: InteractiveElement + ParentElement + Styled,
     {
-        element.context_menu(move |menu, window, cx| (self.0)(menu, window, cx))
+        element.context_menu(move |menu, window, cx| {
+            (self.0)(menu.min_w(menu_width(216.0, window)), window, cx)
+        })
     }
 }
 
@@ -688,8 +716,11 @@ pub fn choice(
     button(id)
         .label(label.unwrap_or_else(|| placeholder.into()))
         .dropdown_caret(true)
-        .dropdown_menu(move |menu, _, _| {
-            let menu = menu.scrollable(options.len() > 12).max_h(px(380.0));
+        .dropdown_menu(move |menu, window, _| {
+            let menu = menu
+                .min_w(menu_width(180.0, window))
+                .scrollable(options.len() > 12)
+                .max_h(menu_width(420.0, window));
             options.iter().enumerate().fold(menu, |menu, (ix, option)| {
                 let on_pick = on_pick.clone();
                 menu.item(

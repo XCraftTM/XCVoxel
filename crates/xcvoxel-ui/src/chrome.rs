@@ -17,7 +17,7 @@ use xcvoxel_core::ContentType;
 use crate::assets::logo;
 use crate::components::{
     HoverUnless as _, MenuItem, Pressable, account_head, button, dot, icon_button, icon_plate,
-    icon_surface, pressable, small_icon, u,
+    icon_surface, menu_width, pressable, small_icon, u,
 };
 use crate::dialogs;
 use crate::motion;
@@ -433,11 +433,7 @@ fn account_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
             .into_any_element();
     };
 
-    let accounts: Vec<(String, SharedString, bool)> = state
-        .accounts
-        .iter()
-        .map(|a| (a.id.clone(), a.username.clone().into(), a.id == active.id))
-        .collect();
+    let accounts: Vec<_> = state.accounts.iter().map(|a| (a.clone(), a.id == active.id)).collect();
     let (add, manage) = (state.t("accounts.add"), state.t("accounts.manage"));
     let entity = cx.entity();
 
@@ -449,14 +445,23 @@ fn account_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
         .accessibility_label(active.username.clone())
         .tooltip(active.username.clone())
         .child(account_head(active, 32.0, p))
-        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-            let mut menu = menu.min_w(px(200.0));
-            for (id, name, is_active) in accounts.clone() {
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, _| {
+            let mut menu =
+                menu.min_w(menu_width(256.0, window)).check_side(gpui_kit::component::Side::Right);
+            for (account, is_active) in accounts.clone() {
                 let entity = entity.clone();
-                menu =
-                    menu.item(MenuItem::new(name).checked(is_active).on_click(move |_, _, cx| {
-                        entity.update(cx, |shell, cx| shell.use_account(&id, cx))
-                    }));
+                let id = account.id.clone();
+                let name: SharedString = account.username.clone().into();
+                let head_account = account.clone();
+                menu = menu.item(
+                    MenuItem::new(name)
+                        .height(42.0)
+                        .checked(is_active)
+                        .leading(move || account_head(&head_account, 26.0, p).into_any_element())
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |shell, cx| shell.use_account(&id, cx))
+                        }),
+                );
             }
             let open = |label: &SharedString, icon, signs_in: bool| {
                 let entity = entity.clone();
@@ -467,7 +472,16 @@ fn account_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
                     }
                 };
                 MenuItem::new(label.clone())
-                    .icon(small_icon(icon))
+                    .height(36.0)
+                    .leading(move || {
+                        h_flex()
+                            .flex_none()
+                            .size(u(26.0))
+                            .justify_center()
+                            .text_color(p.text_secondary)
+                            .child(Icon::new(icon).size(u(17.0)))
+                            .into_any_element()
+                    })
                     .on_click(move |_, _, cx| entity.update(cx, open))
             };
             menu.separator().item(open(&add, IconName::UserPlus, true)).item(open(
