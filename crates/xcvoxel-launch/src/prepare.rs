@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 use xcvoxel_core::{
     GameOptions, InstanceRecord, JavaOptions, LauncherConfig, LauncherPaths, LoaderKind, McVersion,
-    safe_join, write_file_atomic,
+    ProxyConfig, ProxyKind, safe_join, write_file_atomic,
 };
 use xcvoxel_instance::InstanceSettings;
 use xcvoxel_java::{JavaInstallation, ensure_java_runtime, probe_java_executable};
@@ -75,6 +75,8 @@ pub struct PrepareConfig {
     pub launcher: LauncherConfig,
     pub paths: LauncherPaths,
     pub quick_play: Option<QuickPlay>,
+    /// Optional proxy password read from OS Keyring when `launcher.proxy.apply_to_minecraft` is true.
+    pub proxy_password: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +98,10 @@ pub struct PreparedLaunch {
     pub classpath: Vec<PathBuf>,
     /// Complete `-javaagent` arguments.
     pub agent_args: Vec<String>,
+    /// JVM proxy arguments (`-Dhttp.proxyHost=...`, `-DsocksProxyHost=...`, etc.).
+    pub proxy_args: Vec<String>,
+    /// Secrets embedded in JVM args (such as proxy passwords) that must never appear in logs.
+    pub secrets: Vec<String>,
     pub log_config_arg: Option<String>,
     pub options: GameOptions,
     pub quick_play: Option<QuickPlay>,
@@ -292,6 +298,9 @@ where
         None => None,
     };
 
+    let (proxy_args, secrets) =
+        build_proxy_args(&cfg.launcher.proxy, cfg.proxy_password.as_deref());
+
     Ok(PreparedLaunch {
         options,
         instance: cfg.instance.clone(),
@@ -307,9 +316,65 @@ where
         profile,
         classpath: plan.classpath,
         agent_args,
+        proxy_args,
+        secrets,
         log_config_arg,
         quick_play: cfg.quick_play.clone(),
     })
+}
+
+/// Build JVM `-D` flags for the configured launcher proxy when `apply_to_minecraft` is enabled.
+/// Returns `(args, secrets)` where `secrets` lists values that must be redacted from log previews.
+pub(crate) fn build_proxy_args(
+    proxy: &ProxyConfig,
+    password: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    if !proxy.apply_to_minecraft {
+        return (Vec::new(), Vec::new());
+    }
+    let mut args = Vec::new();
+    let mut secrets = Vec::new();
+    match proxy.kind {
+        ProxyKind::None => {}
+        ProxyKind::System => {
+            args.push("-Djava.net.useSystemProxies=true".to_string());
+        }
+        ProxyKind::Http => {
+            let host = proxy.clean_host();
+            if !host.is_empty() && proxy.port > 0 {
+                args.push(format!("-Dhttp.proxyHost={host}"));
+                args.push(format!("-Dhttp.proxyPort={}", proxy.port));
+                args.push(format!("-Dhttps.proxyHost={host}"));
+                args.push(format!("-Dhttps.proxyPort={}", proxy.port));
+                let user = proxy.username.trim();
+                if !user.is_empty() {
+                    args.push(format!("-Dhttp.proxyUser={user}"));
+                    args.push(format!("-Dhttps.proxyUser={user}"));
+                    if let Some(pass) = password.filter(|p| !p.is_empty()) {
+                        args.push(format!("-Dhttp.proxyPassword={pass}"));
+                        args.push(format!("-Dhttps.proxyPassword={pass}"));
+                        secrets.push(pass.to_string());
+                    }
+                }
+            }
+        }
+        ProxyKind::Socks5 => {
+            let host = proxy.clean_host();
+            if !host.is_empty() && proxy.port > 0 {
+                args.push(format!("-DsocksProxyHost={host}"));
+                args.push(format!("-DsocksProxyPort={}", proxy.port));
+                let user = proxy.username.trim();
+                if !user.is_empty() {
+                    args.push(format!("-Djava.net.socks.username={user}"));
+                    if let Some(pass) = password.filter(|p| !p.is_empty()) {
+                        args.push(format!("-Djava.net.socks.password={pass}"));
+                        secrets.push(pass.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (args, secrets)
 }
 
 /// Apply the instance's mod loader, or `own` instead of its published profile. Without a chosen

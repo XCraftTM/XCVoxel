@@ -2,7 +2,7 @@
 
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Bounds, ClipboardItem, Context, Pixels, Window, black, canvas, div, fill, point, px, size,
@@ -18,7 +18,36 @@ use crate::state::LauncherState;
 
 pub fn sign_in(state: &LauncherState, cx: &mut Context<XcVoxelShell>) -> impl IntoElement + use<> {
     let p = state.palette;
-    let microsoft = if state.auth_in_progress {
+    let browser_waiting = state.auth_in_progress && state.device_code_prompt.is_none();
+    let microsoft = if browser_waiting {
+        let reopen = state.auth_browser_url.clone().map(|url| {
+            button("reopen-browser-auth")
+                .small()
+                .ghost()
+                .label(state.t("accounts.open_browser_again"))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        });
+        h_flex()
+            .flex_wrap()
+            .gap(u(10.0))
+            .child(Spinner::new())
+            .child(hint(state.t("accounts.waiting_browser"), p))
+            .children(reopen)
+            .child(
+                button("switch-to-code")
+                    .small()
+                    .ghost()
+                    .label(state.t("accounts.use_code_instead"))
+                    .needs_internet(state)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_microsoft_login(cx))),
+            )
+            .child(
+                button("cancel-microsoft")
+                    .label(state.t("action.cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_microsoft_login(cx))),
+            )
+            .into_any_element()
+    } else if state.auth_in_progress {
         h_flex()
             .gap(u(12.0))
             .child(Spinner::new())
@@ -30,24 +59,49 @@ pub fn sign_in(state: &LauncherState, cx: &mut Context<XcVoxelShell>) -> impl In
             )
             .into_any_element()
     } else {
-        button("add-microsoft")
-            .primary()
-            .label(state.t("accounts.sign_in"))
-            .needs_internet(state)
-            .on_click(cx.listener(|this, _, _, cx| this.start_microsoft_login(cx)))
+        h_flex()
+            .gap(u(8.0))
+            .child(
+                button("add-microsoft")
+                    .primary()
+                    .label(state.t("accounts.sign_in"))
+                    .needs_internet(state)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_browser_microsoft_login(cx))),
+            )
+            .child(
+                button("add-microsoft-code")
+                    .label(state.t("accounts.sign_in_code"))
+                    .needs_internet(state)
+                    .on_click(cx.listener(|this, _, _, cx| this.start_microsoft_login(cx))),
+            )
             .into_any_element()
     };
 
+    let suggest_code = state.auth_suggest_code && !state.auth_in_progress;
     v_flex()
         .w_full()
         .gap(u(20.0))
         .children(state.auth_error.clone().map(|error| {
-            let error = div()
+            let error = v_flex()
+                .gap(u(10.0))
                 .px(u(16.0))
                 .py(u(12.0))
                 .rounded(p.radius_md)
                 .bg(p.status_danger.alpha(0.12))
-                .child(error);
+                .child(error)
+                .when(suggest_code, |el| {
+                    el.child(
+                        h_flex().child(
+                            button("fallback-code")
+                                .small()
+                                .label(state.t("accounts.use_code_instead"))
+                                .needs_internet(state)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.start_microsoft_login(cx)),
+                                ),
+                        ),
+                    )
+                });
             motion::enter(error, "auth-error", (0.0, -10.0), cx)
         }))
         .children(state.device_code_prompt.as_ref().map(|code| {

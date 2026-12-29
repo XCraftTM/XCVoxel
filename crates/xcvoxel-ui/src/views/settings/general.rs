@@ -3,14 +3,15 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Anchor, AnyElement, Context, Entity, Hsla, SharedString, div, px};
 use xcvoxel_core::{
-    ACCENT_PRESETS, Motion, SURFACE_PRESETS, SurfaceStyle, ThemeManifest, ThemeOverrides,
-    ThemeRegistry, UiDensity,
+    ACCENT_PRESETS, Motion, ProxyKind, SURFACE_PRESETS, SurfaceStyle, ThemeManifest,
+    ThemeOverrides, ThemeRegistry, UiDensity,
 };
 
 use crate::backend;
@@ -69,6 +70,13 @@ const SURFACE_KEYS: [&str; 8] = [
 ];
 
 const PARALLEL_DOWNLOADS: [u8; 4] = [8, 16, 32, 64];
+
+const PROXY_KINDS: [(ProxyKind, &str); 4] = [
+    (ProxyKind::System, "proxy.system"),
+    (ProxyKind::None, "proxy.none"),
+    (ProxyKind::Http, "proxy.http"),
+    (ProxyKind::Socks5, "proxy.socks5"),
+];
 
 pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {
     let state = &shell.state;
@@ -634,7 +642,125 @@ pub fn game_options(
             state.palette,
         ))
     });
-    v_flex().gap(u(28.0)).child(shell.game_options.clone()).children(graphics).into_any_element()
+    let proxy = (section == GameSection::Advanced).then(|| proxy_section(shell, cx));
+    v_flex()
+        .gap(u(28.0))
+        .child(shell.game_options.clone())
+        .children(graphics)
+        .children(proxy)
+        .into_any_element()
+}
+
+fn proxy_section(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement + use<> {
+    let state = &shell.state;
+    let p = state.palette;
+    let kind = state.config.proxy.kind;
+    let is_manual = state.config.proxy.is_manual();
+
+    let mode_control = segmented(
+        "proxy-kind",
+        PROXY_KINDS.map(|(_, key)| state.t(key)),
+        PROXY_KINDS.iter().position(|(k, _)| *k == kind),
+        p,
+        cx.listener(|this, ix: &usize, _, cx| {
+            this.set_proxy_kind(PROXY_KINDS[*ix].0, cx);
+        }),
+    );
+
+    let host_port_row = is_manual.then(|| {
+        setting_row(
+            state.t("proxy.host"),
+            None,
+            h_flex()
+                .gap(u(8.0))
+                .child(div().w(u(220.0)).child(Input::new(&shell.proxy_host)))
+                .child(
+                    div()
+                        .w(u(96.0))
+                        .child(Input::new(&shell.proxy_port).aria_label(state.t("proxy.port"))),
+                ),
+            p,
+        )
+    });
+
+    let user_row = is_manual.then(|| {
+        setting_row(
+            state.t("proxy.username"),
+            Some(state.t("proxy.username_hint")),
+            div().w(u(240.0)).child(Input::new(&shell.proxy_user)),
+            p,
+        )
+    });
+
+    let pass_row = is_manual.then(|| {
+        let hint_key =
+            if state.proxy_has_password { "proxy.password_saved" } else { "proxy.password_hint" };
+        let clear = state.proxy_has_password.then(|| {
+            button("clear-proxy-pass")
+                .small()
+                .ghost()
+                .label(state.t("proxy.password_clear"))
+                .on_click(cx.listener(|this, _, window, cx| this.clear_proxy_password(window, cx)))
+        });
+        setting_row(
+            state.t("proxy.password"),
+            Some(state.t(hint_key)),
+            h_flex()
+                .gap(u(8.0))
+                .child(div().w(u(220.0)).child(Input::new(&shell.proxy_pass).mask_toggle()))
+                .children(clear),
+            p,
+        )
+    });
+
+    let apply_mc_row = (kind != ProxyKind::None).then(|| {
+        setting_row(
+            state.t("proxy.apply_minecraft"),
+            Some(state.t("proxy.apply_minecraft_hint")),
+            switch("proxy-minecraft")
+                .accessibility_label(state.t("proxy.apply_minecraft"))
+                .checked(state.config.proxy.apply_to_minecraft)
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    this.set_proxy_apply_to_minecraft(*on, cx);
+                })),
+            p,
+        )
+    });
+
+    let actions_row = is_manual.then(|| {
+        let test_label =
+            if state.proxy_testing { state.t("proxy.testing") } else { state.t("proxy.test") };
+        card_row(p)
+            .justify_end()
+            .gap(u(8.0))
+            .child(
+                button("test-proxy")
+                    .label(test_label)
+                    .disabled(state.proxy_testing)
+                    .on_click(cx.listener(|this, _, _, cx| this.test_proxy(cx))),
+            )
+            .child(
+                button("save-proxy")
+                    .primary()
+                    .label(state.t("action.save"))
+                    .on_click(cx.listener(|this, _, window, cx| this.save_proxy(window, cx))),
+            )
+    });
+
+    v_flex().gap(u(12.0)).child(section_title(state.t("proxy.title"), p)).child(
+        card(p)
+            .child(setting_row(
+                state.t("proxy.mode"),
+                Some(state.t("proxy.mode_hint")),
+                mode_control,
+                p,
+            ))
+            .children(host_port_row)
+            .children(user_row)
+            .children(pass_row)
+            .children(apply_mc_row)
+            .children(actions_row),
+    )
 }
 
 pub fn storage(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElement {

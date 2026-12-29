@@ -8,7 +8,10 @@ use xcvoxel_app::{
     DeviceSyncConfig, IN_USE, Launcher, NewInstance, NewVersion, Removable, StagedUpdate,
     StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats, current_build,
 };
-use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE, NO_PLAYER_NAME};
+use xcvoxel_auth::{
+    APP_NOT_APPROVED, AccountRecord, BROWSER_REDIRECT_UNCONFIGURED, DeviceCodePrompt, NO_LICENSE,
+    NO_PLAYER_NAME,
+};
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, DEFAULT_SYNC_PROFILE_ID, GameOptions, GraphicsBackend,
     InstanceGroupRecord, InstanceRecord, LauncherConfig, LauncherPaths, LoaderKind,
@@ -336,8 +339,12 @@ pub struct LauncherState {
     pub manifest_loading: bool,
 
     pub device_code_prompt: Option<DeviceCodePrompt>,
+    pub auth_browser_url: Option<String>,
+    pub auth_suggest_code: bool,
     pub auth_in_progress: bool,
     pub auth_error: Option<String>,
+    pub proxy_has_password: bool,
+    pub proxy_testing: bool,
     /// Where the setup is, while it [is needed](Self::needs_setup).
     pub setup: SetupStep,
 
@@ -428,8 +435,12 @@ impl LauncherState {
             mojang_manifest: None,
             manifest_loading: true,
             device_code_prompt: None,
+            auth_browser_url: None,
+            auth_suggest_code: false,
             auth_in_progress: false,
             auth_error: None,
+            proxy_has_password: launcher.has_proxy_password(),
+            proxy_testing: false,
             setup,
             update: None,
             update_check: UpdateCheck::NotYet,
@@ -618,6 +629,7 @@ impl LauncherState {
             (APP_NOT_APPROVED, "accounts.not_approved"),
             (NO_LICENSE, "accounts.no_license"),
             (NO_PLAYER_NAME, "accounts.no_player_name"),
+            (BROWSER_REDIRECT_UNCONFIGURED, "accounts.browser_redirect_unconfigured"),
         ];
         match known.iter().find(|(message, _)| text.ends_with(message)) {
             Some((_, key)) => self.t(key).to_string(),

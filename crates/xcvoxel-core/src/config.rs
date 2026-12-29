@@ -164,6 +164,83 @@ pub enum UpdateChannel {
     Nightly,
 }
 
+/// Network proxy mode for launcher requests (and optionally launched Minecraft processes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyKind {
+    /// Follow OS / environment proxy configuration.
+    #[default]
+    System,
+    /// Connect directly without any proxy.
+    None,
+    /// Route traffic through an HTTP/HTTPS proxy.
+    Http,
+    /// Route traffic (including DNS) through a SOCKS5 proxy.
+    Socks5,
+}
+
+/// Network proxy configuration persisted in `config.toml`.
+///
+/// The optional proxy password is NEVER stored here — it lives exclusively in the OS keyring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// Also pass matching JVM proxy flags to launched Minecraft processes.
+    pub apply_to_minecraft: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            kind: ProxyKind::System,
+            host: String::new(),
+            port: 8080,
+            username: String::new(),
+            apply_to_minecraft: false,
+        }
+    }
+}
+
+impl ProxyConfig {
+    /// Clean host name without scheme prefixes or surrounding whitespace.
+    pub fn clean_host(&self) -> &str {
+        let trimmed = self.host.trim();
+        for prefix in ["http://", "https://", "socks5h://", "socks5://", "socks://"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                return rest.trim_end_matches('/');
+            }
+        }
+        trimmed.trim_end_matches('/')
+    }
+
+    /// Whether a manual proxy (`Http` or `Socks5`) is selected.
+    pub fn is_manual(&self) -> bool {
+        matches!(self.kind, ProxyKind::Http | ProxyKind::Socks5)
+    }
+
+    /// Build the proxy URL for manual proxy kinds, or `None` if not manual or incomplete.
+    pub fn endpoint_url(&self) -> Option<String> {
+        let scheme = match self.kind {
+            ProxyKind::Http => "http",
+            ProxyKind::Socks5 => "socks5h",
+            ProxyKind::System | ProxyKind::None => return None,
+        };
+        let host = self.clean_host();
+        if host.is_empty() || self.port == 0 {
+            return None;
+        }
+        if host.contains(':') && !host.starts_with('[') {
+            Some(format!("{scheme}://[{host}]:{}", self.port))
+        } else {
+            Some(format!("{scheme}://{host}:{}", self.port))
+        }
+    }
+}
+
 /// Global persisted launcher preferences (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -186,6 +263,7 @@ pub struct LauncherConfig {
     pub java_paths: BTreeMap<String, PathBuf>,
     pub use_hardlinks: bool,
     pub max_concurrent_downloads: u8,
+    pub proxy: ProxyConfig,
     /// Folder that is watched for files the user downloads in the browser. `None` for the
     /// system's download folder.
     pub download_folder: Option<PathBuf>,
@@ -220,6 +298,7 @@ impl Default for LauncherConfig {
             java_paths: BTreeMap::new(),
             use_hardlinks: true,
             max_concurrent_downloads: 32,
+            proxy: ProxyConfig::default(),
             download_folder: None,
             look_for_updates: true,
             auto_download_updates: true,
@@ -294,5 +373,27 @@ mod tests {
         fs::write(&path, "default_max_memory_mb = 8192\ndefault_jvm_args = \"\"").expect("old");
         let old = LauncherConfig::load_or_default(&path).expect("old");
         assert_eq!(old.game.memory.max_mb, 8192);
+    }
+
+    #[test]
+    fn proxy_config_builds_clean_endpoints() {
+        let http = ProxyConfig {
+            kind: ProxyKind::Http,
+            host: "http://proxy.example.org/".into(),
+            port: 3128,
+            ..ProxyConfig::default()
+        };
+        assert_eq!(http.endpoint_url().as_deref(), Some("http://proxy.example.org:3128"));
+
+        let socks = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "socks5://::1".into(),
+            port: 1080,
+            ..ProxyConfig::default()
+        };
+        assert_eq!(socks.endpoint_url().as_deref(), Some("socks5h://[::1]:1080"));
+
+        let empty = ProxyConfig { kind: ProxyKind::Http, host: " ".into(), port: 8080, ..http };
+        assert_eq!(empty.endpoint_url(), None);
     }
 }

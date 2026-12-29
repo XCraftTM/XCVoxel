@@ -124,6 +124,7 @@ pub fn build_command_args(prepared: &PreparedLaunch, auth: &LaunchAuth) -> Vec<S
     args.push("-Dlog4j2.formatMsgNoLookups=true".to_string());
     args.extend(["-Dstdout.encoding=UTF-8".to_string(), "-Dstderr.encoding=UTF-8".to_string()]);
     args.extend(prepared.home_dir.as_deref().map(|home| format!("-Duser.home={}", text(home))));
+    args.extend(prepared.proxy_args.iter().cloned());
     args.extend(prepared.log_config_arg.clone());
     args.extend(prepared.agent_args.iter().cloned());
     args.extend(
@@ -169,7 +170,12 @@ pub fn build_command_args(prepared: &PreparedLaunch, auth: &LaunchAuth) -> Vec<S
     args
 }
 
-fn redact_command_preview(program: &str, args: &[String], access_token: &str) -> String {
+fn redact_command_preview(
+    program: &str,
+    args: &[String],
+    access_token: &str,
+    extra_secrets: &[String],
+) -> String {
     let mut parts = Vec::with_capacity(args.len() + 1);
     parts.push(program.to_string());
     let mut redact_next = false;
@@ -180,10 +186,24 @@ fn redact_command_preview(program: &str, args: &[String], access_token: &str) ->
         } else if arg == "--accessToken" {
             redact_next = true;
             parts.push(arg.clone());
-        } else if access_token.len() > 1 && arg.contains(access_token) {
-            parts.push(arg.replace(access_token, "***"));
+        } else if let Some(prefix) =
+            ["-Dhttp.proxyPassword=", "-Dhttps.proxyPassword=", "-Djava.net.socks.password="]
+                .into_iter()
+                .find(|prefix| arg.starts_with(prefix))
+        {
+            parts.push(format!("{prefix}***"));
         } else {
-            parts.push(arg.clone());
+            let mut clean = if access_token.len() > 1 && arg.contains(access_token) {
+                arg.replace(access_token, "***")
+            } else {
+                arg.clone()
+            };
+            for secret in extra_secrets {
+                if secret.len() > 1 && clean.contains(secret.as_str()) {
+                    clean = clean.replace(secret.as_str(), "***");
+                }
+            }
+            parts.push(clean);
         }
     }
     parts.join(" ")
@@ -313,7 +333,8 @@ pub async fn start_prepared_instance(
     parts.push(prepared.java.path.to_string_lossy().into_owned());
     parts.extend(wayland_argument(&prepared));
     parts.extend(build_command_args(&prepared, &auth));
-    let preview = redact_command_preview(&parts[0], &parts[1..], &auth.access_token);
+    let preview =
+        redact_command_preview(&parts[0], &parts[1..], &auth.access_token, &prepared.secrets);
 
     let mut command = base_command(&parts, &prepared).expect("a command with a program");
     if let Some(home) = &prepared.home_dir {
@@ -447,13 +468,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redacts_access_token_from_command_preview() {
+    fn redacts_access_token_and_proxy_password_from_command_preview() {
         let secret = "eyJhbGciOiJSUzI1NiJ9.SECRET";
-        let args = ["--username", "Player", "--accessToken", secret, &format!("token:{secret}:1")]
-            .map(str::to_string);
-        let preview = redact_command_preview("java", &args, secret);
+        let args = [
+            "-Dhttp.proxyPassword=myProxyPass",
+            "-Djava.net.socks.password=socksPass",
+            "--username",
+            "Player",
+            "--accessToken",
+            secret,
+            &format!("token:{secret}:1"),
+        ]
+        .map(str::to_string);
+        let preview = redact_command_preview("java", &args, secret, &["myProxyPass".to_string()]);
         assert!(preview.contains("Player") && preview.contains("--accessToken ***"));
+        assert!(preview.contains("-Dhttp.proxyPassword=***"));
+        assert!(preview.contains("-Djava.net.socks.password=***"));
         assert!(!preview.contains("SECRET"));
+        assert!(!preview.contains("myProxyPass"));
+        assert!(!preview.contains("socksPass"));
     }
 
     #[test]
@@ -467,5 +500,54 @@ mod tests {
             ["backup", "--from", "C:/My Games/saves", "a; rm -rf"]
         );
         assert!(parse_user_command("  ", &variables).is_empty());
+    }
+
+    #[test]
+    fn proxy_jvm_args_cover_http_socks_system_and_disabled() {
+        use crate::prepare::build_proxy_args;
+        use xcvoxel_core::{ProxyConfig, ProxyKind};
+
+        let off = ProxyConfig {
+            kind: ProxyKind::Http,
+            host: "proxy.local".into(),
+            port: 8080,
+            apply_to_minecraft: false,
+            ..ProxyConfig::default()
+        };
+        assert!(build_proxy_args(&off, Some("secret")).0.is_empty());
+
+        let http = ProxyConfig {
+            kind: ProxyKind::Http,
+            host: "proxy.local".into(),
+            port: 8080,
+            username: "alice".into(),
+            apply_to_minecraft: true,
+        };
+        let (args, secrets) = build_proxy_args(&http, Some("s3cr3t"));
+        assert!(args.contains(&"-Dhttp.proxyHost=proxy.local".to_string()));
+        assert!(args.contains(&"-Dhttps.proxyPort=8080".to_string()));
+        assert!(args.contains(&"-Dhttp.proxyUser=alice".to_string()));
+        assert!(args.contains(&"-Dhttps.proxyPassword=s3cr3t".to_string()));
+        assert_eq!(secrets, vec!["s3cr3t".to_string()]);
+
+        let socks = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: "bob".into(),
+            apply_to_minecraft: true,
+        };
+        let (args, secrets) = build_proxy_args(&socks, Some("pw"));
+        assert!(args.contains(&"-DsocksProxyHost=127.0.0.1".to_string()));
+        assert!(args.contains(&"-DsocksProxyPort=1080".to_string()));
+        assert!(args.contains(&"-Djava.net.socks.username=bob".to_string()));
+        assert!(args.contains(&"-Djava.net.socks.password=pw".to_string()));
+        assert_eq!(secrets, vec!["pw".to_string()]);
+
+        let sys = ProxyConfig { kind: ProxyKind::System, apply_to_minecraft: true, ..off };
+        assert_eq!(
+            build_proxy_args(&sys, None).0,
+            vec!["-Djava.net.useSystemProxies=true".to_string()]
+        );
     }
 }

@@ -159,10 +159,9 @@ impl Launcher {
             _ = &mut cancelled => return Err(AppError::Cancelled),
         };
         let config = self.config();
-        let auth = self
-            .accounts()
-            .resolve_launch_auth(self.net().raw_client(), request.account_id.as_deref())
-            .await?;
+        let http = self.net().raw_client();
+        let auth =
+            self.accounts().resolve_launch_auth(&http, request.account_id.as_deref()).await?;
         let (tx, mut events) = mpsc::unbounded_channel();
         let handle = tokio::select! {
             handle = start_prepared_instance(prepared, auth, tx) => handle?,
@@ -280,12 +279,19 @@ impl Launcher {
             Ok(())
         })
         .await?;
+        let launcher_cfg = self.config();
+        let proxy_password = if launcher_cfg.proxy.apply_to_minecraft {
+            self.proxy_password().ok().flatten()
+        } else {
+            None
+        };
         let config = PrepareConfig {
             instance: inst.clone(),
             settings: settings.clone(),
-            launcher: self.config(),
+            launcher: launcher_cfg,
             paths: self.paths().clone(),
             quick_play: request.quick_play.clone(),
+            proxy_password,
         };
         let progress = on_event.clone();
         let prepared = prepare_instance(

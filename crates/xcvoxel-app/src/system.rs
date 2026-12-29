@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use xcvoxel_auth::{
-    AccountRecord, DeviceCodePrompt, complete_minecraft_auth, msa_client_id, poll_device_code,
-    start_device_code,
+    AccountRecord, BrowserCallbackPage, DeviceCodePrompt, complete_minecraft_auth, msa_client_id,
+    poll_device_code, start_browser_auth, start_device_code,
 };
 use xcvoxel_core::GameOptions;
 use xcvoxel_instance::settings::split_command_line;
@@ -75,17 +75,35 @@ impl Launcher {
         if output.status.success() { Ok(said) } else { Err(AppError::Other(said)) }
     }
 
-    /// Sign in with Microsoft. `on_code` gets the code the user has to enter on their website.
+    /// Sign in with Microsoft via device code. `on_code` gets the code the user enters on
+    /// Microsoft's page.
     pub async fn sign_in(
         &self,
         on_code: impl FnOnce(DeviceCodePrompt) + Send,
     ) -> AppResult<AccountRecord> {
         let http = self.net().raw_client();
         let client_id = msa_client_id();
-        let prompt = start_device_code(http, client_id).await?;
+        let prompt = start_device_code(&http, client_id).await?;
         on_code(prompt.clone());
-        let tokens = poll_device_code(http, client_id, &prompt).await?;
-        let account = complete_minecraft_auth(http, &tokens.access_token).await?;
+        let tokens = poll_device_code(&http, client_id, &prompt).await?;
+        let account = complete_minecraft_auth(&http, &tokens.access_token).await?;
+        let refresh_token = tokens.refresh_token.as_deref();
+        Ok(self.accounts().save_microsoft_account(&account, refresh_token)?)
+    }
+
+    /// Sign in with Microsoft directly in the system browser via RFC 8252 OAuth2 PKCE on
+    /// `http://localhost:<port>`. `on_url` receives the authorization URL to open in the browser.
+    pub async fn sign_in_browser(
+        &self,
+        page: BrowserCallbackPage,
+        on_url: impl FnOnce(String) + Send,
+    ) -> AppResult<AccountRecord> {
+        let http = self.net().raw_client();
+        let client_id = msa_client_id();
+        let listener = start_browser_auth(client_id).await?;
+        on_url(listener.authorize_url().to_string());
+        let tokens = listener.complete(&http, client_id, &page).await?;
+        let account = complete_minecraft_auth(&http, &tokens.access_token).await?;
         let refresh_token = tokens.refresh_token.as_deref();
         Ok(self.accounts().save_microsoft_account(&account, refresh_token)?)
     }

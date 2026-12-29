@@ -20,9 +20,10 @@ use xcvoxel_app::{
     Launcher, OpenTarget, ShortcutPlace, StartRequest, StoreLinks, SyncConflict,
     generate_passphrase, in_terminals,
 };
+use xcvoxel_auth::{AuthError, BrowserCallbackPage};
 use xcvoxel_core::{
-    ContentType, DEFAULT_SYNC_PROFILE_ID, LoaderKind, LocalSyncConfig, SurfaceStyle,
-    ThemeOverrides, ThemeRegistry, UpdateChannel, normalize_game_path, unix_now,
+    ContentType, DEFAULT_SYNC_PROFILE_ID, LoaderKind, LocalSyncConfig, ProxyConfig, ProxyKind,
+    SurfaceStyle, ThemeOverrides, ThemeRegistry, UpdateChannel, normalize_game_path, unix_now,
 };
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -93,6 +94,11 @@ pub struct XcVoxelShell {
     pub sync_webdav_user: Entity<InputState>,
     pub sync_webdav_pass: Entity<InputState>,
     pub sync_passphrase: Entity<InputState>,
+    /// Inputs for global network proxy settings.
+    pub proxy_host: Entity<InputState>,
+    pub proxy_port: Entity<InputState>,
+    pub proxy_user: Entity<InputState>,
+    pub proxy_pass: Entity<InputState>,
     /// Options that apply to all games.
     pub game_options: Entity<GameOptionsView>,
     /// Page that was drawn last, where it is among all that were opened, and the side it came from.
@@ -139,6 +145,24 @@ impl XcVoxelShell {
             InputState::new(window, cx)
                 .placeholder(state.t("sync.passphrase_placeholder"))
                 .masked(true)
+        });
+        let proxy_host = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(state.t("proxy.host_placeholder"))
+                .default_value(state.config.proxy.host.clone())
+        });
+        let proxy_port = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("8080")
+                .default_value(state.config.proxy.port.to_string())
+        });
+        let proxy_user = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(state.t("proxy.username"))
+                .default_value(state.config.proxy.username.clone())
+        });
+        let proxy_pass = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(state.t("proxy.password")).masked(true)
         });
         let (shell, automatic) = (cx.entity(), state.t("settings.window_auto"));
         let game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
@@ -201,6 +225,10 @@ impl XcVoxelShell {
             sync_webdav_user,
             sync_webdav_pass,
             sync_passphrase,
+            proxy_host,
+            proxy_port,
+            proxy_user,
+            proxy_pass,
             game_options,
             drawn: None,
             setup_side: 1.0,
@@ -1199,9 +1227,70 @@ impl XcVoxelShell {
         cx.notify();
     }
 
-    pub fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
+    pub fn start_browser_microsoft_login(&mut self, cx: &mut Context<Self>) {
+        self.cancel_microsoft_login(cx);
         self.state.auth_in_progress = true;
         self.state.auth_error = None;
+        self.state.auth_suggest_code = false;
+        self.state.auth_browser_url = None;
+        self.state.device_code_prompt = None;
+        let page = BrowserCallbackPage {
+            ok_title: self.state.t("accounts.callback_ok_title").to_string(),
+            ok_body: self.state.t("accounts.callback_ok_body").to_string(),
+            err_title: self.state.t("accounts.callback_err_title").to_string(),
+            err_body: self.state.t("accounts.callback_err_body").to_string(),
+        };
+        let launcher = backend::launcher(cx);
+        let (tx, url_rx) = tokio::sync::oneshot::channel();
+        let login = backend::start(cx, async move {
+            launcher
+                .sign_in_browser(page, move |url| {
+                    let _ = tx.send(url);
+                })
+                .await
+        });
+        self.login = Some(cx.spawn(async move |this, cx| {
+            if let Ok(url) = url_rx.await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.auth_browser_url = Some(url.clone());
+                    cx.open_url(&url);
+                    cx.notify();
+                });
+            }
+            let result = login.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.cancel_microsoft_login(cx);
+                match result {
+                    Ok(account) => {
+                        shell.accounts_changed(cx);
+                        cx.defer(main_window::hand_out);
+                        let name = [("name", account.username.as_str())];
+                        let title = shell.state.tf("notice.signed_in", &name);
+                        shell.state.notify(NoticeKind::Success, title, None);
+                    }
+                    Err(err) => {
+                        shell.state.auth_suggest_code = matches!(
+                            err,
+                            AppError::Auth(
+                                AuthError::BrowserRedirectNotConfigured
+                                    | AuthError::BrowserSignInTimeout
+                                    | AuthError::BrowserSignInFailed(_)
+                            )
+                        );
+                        shell.state.auth_error = Some(shell.state.explain(&err));
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
+        self.cancel_microsoft_login(cx);
+        self.state.auth_in_progress = true;
+        self.state.auth_error = None;
+        self.state.auth_suggest_code = false;
+        self.state.auth_browser_url = None;
         self.state.device_code_prompt = None;
         let launcher = backend::launcher(cx);
         let (tx, code) = tokio::sync::oneshot::channel();
@@ -1241,11 +1330,128 @@ impl XcVoxelShell {
 
     pub fn cancel_microsoft_login(&mut self, cx: &mut Context<Self>) {
         self.state.auth_in_progress = false;
+        self.state.auth_browser_url = None;
         self.state.device_code_prompt = None;
         // Not dropped right away, because this may be running inside of that task.
         if let Some(login) = self.login.take() {
             cx.defer(move |_| drop(login));
         }
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Network proxy
+    // -------------------------------------------------------------------------
+
+    fn read_proxy_form(&self, cx: &Context<Self>) -> Result<(ProxyConfig, Option<String>), String> {
+        let kind = self.state.config.proxy.kind;
+        let host = self.proxy_host.read(cx).value().trim().to_string();
+        let port_raw = self.proxy_port.read(cx).value().trim().to_string();
+        let port = if matches!(kind, ProxyKind::Http | ProxyKind::Socks5) {
+            port_raw
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| self.state.t("proxy.invalid_port").to_string())?
+        } else {
+            port_raw.parse::<u16>().unwrap_or(self.state.config.proxy.port.max(1))
+        };
+        let username = self.proxy_user.read(cx).value().trim().to_string();
+        let typed_pass = self.proxy_pass.read(cx).value().to_string();
+        let password = (!typed_pass.is_empty()).then_some(typed_pass);
+        let cfg = ProxyConfig {
+            kind,
+            host,
+            port,
+            username,
+            apply_to_minecraft: self.state.config.proxy.apply_to_minecraft,
+        };
+        Ok((cfg, password))
+    }
+
+    pub fn set_proxy_kind(&mut self, kind: ProxyKind, cx: &mut Context<Self>) {
+        self.state.config.proxy.kind = kind;
+        if !kind.eq(&ProxyKind::Http) && !kind.eq(&ProxyKind::Socks5) {
+            let proxy = self.state.config.proxy.clone();
+            if self.state.check(backend::launcher(cx).set_proxy(proxy, None)).is_some() {
+                self.state.config.proxy.kind = kind;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_proxy_apply_to_minecraft(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.state.config.proxy.apply_to_minecraft = on;
+        self.state.save_config();
+        cx.notify();
+    }
+
+    pub fn save_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (proxy, password) = match self.read_proxy_form(cx) {
+            Ok(v) => v,
+            Err(msg) => {
+                let title = self.state.t("notice.save_failed");
+                self.state.notify(NoticeKind::Error, title, Some(msg));
+                cx.notify();
+                return;
+            }
+        };
+        let launcher = backend::launcher(cx);
+        if self.state.check(launcher.set_proxy(proxy.clone(), password.as_deref())).is_some() {
+            self.state.config.proxy = proxy;
+            self.state.proxy_has_password = launcher.has_proxy_password();
+            if password.is_some() {
+                self.proxy_pass.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            let title = self.state.t("proxy.saved");
+            self.state.notify(NoticeKind::Success, title, None);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_proxy_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let launcher = backend::launcher(cx);
+        let proxy = self.state.config.proxy.clone();
+        if self.state.check(launcher.set_proxy(proxy, Some(""))).is_some() {
+            self.state.proxy_has_password = false;
+            self.proxy_pass.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn test_proxy(&mut self, cx: &mut Context<Self>) {
+        if self.state.proxy_testing {
+            return;
+        }
+        let (proxy, password) = match self.read_proxy_form(cx) {
+            Ok(v) => v,
+            Err(msg) => {
+                let title = self.state.t("proxy.test_failed");
+                self.state.notify(NoticeKind::Error, title, Some(msg));
+                cx.notify();
+                return;
+            }
+        };
+        self.state.proxy_testing = true;
+        let launcher = backend::launcher(cx);
+        backend::run(
+            cx,
+            async move { launcher.test_proxy(proxy, password.as_deref()).await },
+            |shell: &mut Self, result, cx| {
+                shell.state.proxy_testing = false;
+                match result {
+                    Ok(()) => {
+                        let title = shell.state.t("proxy.test_ok");
+                        shell.state.notify(NoticeKind::Success, title, None);
+                    }
+                    Err(err) => {
+                        shell.state.notify_error("proxy.test_failed", &err);
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
         cx.notify();
     }
 

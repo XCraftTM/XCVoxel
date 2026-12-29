@@ -5,6 +5,7 @@ pub type AuthResult<T> = Result<T, AuthError>;
 pub const APP_NOT_APPROVED: &str = "Microsoft accepted the sign-in, but Mojang has not approved this launcher's client ID yet (aka.ms/mce-reviewappid)";
 pub const NO_LICENSE: &str = "this Microsoft account does not own Minecraft: Java Edition";
 pub const NO_PLAYER_NAME: &str = "this account owns Minecraft: Java Edition, but has no player name yet; choose one on minecraft.net";
+pub const BROWSER_REDIRECT_UNCONFIGURED: &str = "browser sign-in is not enabled on this Microsoft app registration yet (missing http://localhost redirect URI); use the code or QR sign-in instead";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -22,6 +23,15 @@ pub enum AuthError {
 
     #[error("Microsoft sign-in was declined by the user")]
     DeviceCodeDeclined,
+
+    #[error("{BROWSER_REDIRECT_UNCONFIGURED}")]
+    BrowserRedirectNotConfigured,
+
+    #[error("browser sign-in timed out before Microsoft redirected back")]
+    BrowserSignInTimeout,
+
+    #[error("browser sign-in failed: {0}")]
+    BrowserSignInFailed(String),
 
     #[error("Xbox Live error ({code}): {message}")]
     XboxLive { code: u64, message: String },

@@ -1,14 +1,23 @@
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use url::Url;
 use uuid::Uuid;
 
 use crate::error::{AuthError, AuthResult};
 
+const MSA_AUTHORIZE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 const MSA_DEVICE_CODE_URL: &str =
     "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const MSA_TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+const BROWSER_AUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const MC_XBOX_LOGIN_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
@@ -59,6 +68,301 @@ pub struct CompletedMinecraftAuth {
     pub mc_access_token: String,
     pub mc_expires_in: i64,
     pub skin_url: Option<String>,
+}
+
+/// Localized texts rendered in the browser tab after Microsoft redirects back to localhost.
+#[derive(Debug, Clone)]
+pub struct BrowserCallbackPage {
+    pub ok_title: String,
+    pub ok_body: String,
+    pub err_title: String,
+    pub err_body: String,
+}
+
+impl Default for BrowserCallbackPage {
+    fn default() -> Self {
+        Self {
+            ok_title: "Signed in to XCVoxel".into(),
+            ok_body: "You can close this tab and return to XCVoxel.".into(),
+            err_title: "Sign-in did not finish".into(),
+            err_body: "Return to XCVoxel for details or try signing in with a code.".into(),
+        }
+    }
+}
+
+/// Active RFC 8252 loopback listener waiting for Microsoft OAuth2 PKCE callback on `localhost`.
+pub struct BrowserAuthListener {
+    authorize_url: String,
+    redirect_uri: String,
+    listener: TcpListener,
+    state: String,
+    code_verifier: String,
+}
+
+impl BrowserAuthListener {
+    pub fn authorize_url(&self) -> &str {
+        &self.authorize_url
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// Wait for the browser callback, verify CSRF `state`, and exchange the authorization code
+    /// using PKCE for Microsoft OAuth2 tokens.
+    pub async fn complete(
+        self,
+        http: &reqwest::Client,
+        client_id: &str,
+        page: &BrowserCallbackPage,
+    ) -> AuthResult<MsaTokenResponse> {
+        let redirect_uri = self.redirect_uri.clone();
+        let code_verifier = self.code_verifier.clone();
+        let code = self.wait_for_code(page).await?;
+        exchange_authorization_code_at(
+            http,
+            MSA_TOKEN_URL,
+            client_id,
+            &code,
+            &redirect_uri,
+            &code_verifier,
+        )
+        .await
+    }
+
+    async fn wait_for_code(self, page: &BrowserCallbackPage) -> AuthResult<String> {
+        let deadline = tokio::time::Instant::now() + BROWSER_AUTH_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AuthError::BrowserSignInTimeout);
+            }
+            let (mut stream, _) = tokio::time::timeout(remaining, self.listener.accept())
+                .await
+                .map_err(|_| AuthError::BrowserSignInTimeout)?
+                .map_err(|err| AuthError::BrowserSignInFailed(err.to_string()))?;
+
+            let Some(target) = read_http_target(&mut stream).await else {
+                continue;
+            };
+            // Ignore browser background probes like `/favicon.ico`.
+            if target.starts_with("/favicon") {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+                continue;
+            }
+            let Ok(parsed) = Url::parse(&format!("http://localhost{target}")) else {
+                let _ =
+                    write_html_response(&mut stream, 400, &page.err_title, &page.err_body, false)
+                        .await;
+                continue;
+            };
+
+            let mut code: Option<String> = None;
+            let mut state: Option<String> = None;
+            let mut error: Option<String> = None;
+            let mut error_description: Option<String> = None;
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error" => error = Some(v.into_owned()),
+                    "error_description" => error_description = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+
+            if let Some(err_code) = error {
+                let detail = error_description.as_deref().unwrap_or(&err_code);
+                let _ =
+                    write_html_response(&mut stream, 200, &page.err_title, &page.err_body, false)
+                        .await;
+                return Err(classify_oauth_callback_error(&err_code, detail));
+            }
+
+            if state.as_deref() != Some(self.state.as_str()) {
+                let _ =
+                    write_html_response(&mut stream, 400, &page.err_title, &page.err_body, false)
+                        .await;
+                return Err(AuthError::BrowserSignInFailed(
+                    "OAuth state verification failed".into(),
+                ));
+            }
+
+            if let Some(code) = code.filter(|c| !c.is_empty()) {
+                let _ = write_html_response(&mut stream, 200, &page.ok_title, &page.ok_body, true)
+                    .await;
+                return Ok(code);
+            }
+
+            let _ =
+                write_html_response(&mut stream, 400, &page.err_title, &page.err_body, false).await;
+        }
+    }
+}
+
+/// Start Microsoft OAuth2 PKCE loopback authentication on an ephemeral `127.0.0.1` port.
+pub async fn start_browser_auth(client_id: &str) -> AuthResult<BrowserAuthListener> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| AuthError::BrowserSignInFailed(err.to_string()))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| AuthError::BrowserSignInFailed(err.to_string()))?
+        .port();
+    let redirect_uri = format!("http://localhost:{port}");
+
+    let mut verifier_bytes = [0u8; 32];
+    getrandom::fill(&mut verifier_bytes)
+        .map_err(|err| AuthError::BrowserSignInFailed(err.to_string()))?;
+    let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+
+    let mut state_bytes = [0u8; 16];
+    getrandom::fill(&mut state_bytes)
+        .map_err(|err| AuthError::BrowserSignInFailed(err.to_string()))?;
+    let state = URL_SAFE_NO_PAD.encode(state_bytes);
+
+    let authorize_url = Url::parse_with_params(
+        MSA_AUTHORIZE_URL,
+        &[
+            ("client_id", client_id),
+            ("response_type", "code"),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("response_mode", "query"),
+            ("scope", MSA_SCOPE),
+            ("code_challenge", code_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", state.as_str()),
+            ("prompt", "select_account"),
+        ],
+    )
+    .map_err(|err| AuthError::BrowserSignInFailed(err.to_string()))?
+    .to_string();
+
+    Ok(BrowserAuthListener { authorize_url, redirect_uri, listener, state, code_verifier })
+}
+
+async fn exchange_authorization_code_at(
+    http: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> AuthResult<MsaTokenResponse> {
+    let resp = http
+        .post(token_url)
+        .form(&[
+            ("client_id", client_id),
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", code_verifier),
+            ("scope", MSA_SCOPE),
+        ])
+        .send()
+        .await?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp.json().await?);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if looks_like_redirect_unconfigured(&body) {
+        return Err(AuthError::BrowserRedirectNotConfigured);
+    }
+    Err(AuthError::HttpStatus { status: status.as_u16(), body })
+}
+
+fn classify_oauth_callback_error(error: &str, description: &str) -> AuthError {
+    if matches!(error, "access_denied" | "authorization_declined") {
+        return AuthError::DeviceCodeDeclined;
+    }
+    if looks_like_redirect_unconfigured(description) || looks_like_redirect_unconfigured(error) {
+        return AuthError::BrowserRedirectNotConfigured;
+    }
+    AuthError::BrowserSignInFailed(if description.is_empty() {
+        error.to_string()
+    } else {
+        description.to_string()
+    })
+}
+
+fn looks_like_redirect_unconfigured(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("aadsts50011")
+        || lower.contains("aadsts7000218")
+        || lower.contains("reply url")
+        || (lower.contains("redirect")
+            && (lower.contains("mismatch") || lower.contains("not match")))
+}
+
+async fn read_http_target(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let read_result = tokio::time::timeout(Duration::from_secs(5), async {
+        while buf.len() < MAX_CALLBACK_REQUEST_BYTES {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
+                break;
+            }
+        }
+        Some(())
+    })
+    .await
+    .ok()
+    .flatten();
+    read_result?;
+    let text = String::from_utf8_lossy(&buf);
+    let first_line = text.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    if !method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    parts.next().map(str::to_string)
+}
+
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+async fn write_html_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    title: &str,
+    body: &str,
+    ok: bool,
+) -> std::io::Result<()> {
+    let accent = if ok { "#00D8F0" } else { "#F2647E" };
+    let title = escape_html(title);
+    let body = escape_html(body);
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title>\
+         <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;\
+         background:#0A111A;color:#E9F2FA;font:16px/1.5 -apple-system,Segoe UI,sans-serif;}}\
+         .card{{max-width:440px;padding:32px;border-radius:12px;background:#192638;\
+         border:1px solid rgba(156,200,232,.18);text-align:center;}}\
+         h1{{margin:0 0 10px;font-size:20px;color:{accent};}}p{{margin:0;color:#A9BBCD;}}</style>\
+         </head><body><div class=\"card\"><h1>{title}</h1><p>{body}</p></div></body></html>"
+    );
+    let reason = if status == 200 { "OK" } else { "Bad Request" };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.shutdown().await
 }
 
 /// Begin Microsoft OAuth2 Device Code authentication.
@@ -396,5 +700,75 @@ mod tests {
             let licenses: McLicenses = serde_json::from_str(&answer).expect("answer");
             assert_eq!(licenses.include_java_edition(), owned, "{items}");
         }
+    }
+
+    #[tokio::test]
+    async fn browser_pkce_loopback_skips_favicon_and_verifies_state() {
+        let listener = start_browser_auth("test-client").await.expect("start listener");
+        let auth_url = Url::parse(listener.authorize_url()).expect("authorize url");
+        let params: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+        let state = params.get("state").expect("state").clone();
+        let redirect = listener.redirect_uri().to_string();
+
+        let page = BrowserCallbackPage::default();
+        let wait_task = tokio::spawn(async move { listener.wait_for_code(&page).await });
+
+        let http = reqwest::Client::new();
+        // Browser favicon probe must be ignored cleanly.
+        let fav = http.get(format!("{redirect}/favicon.ico")).send().await.expect("favicon");
+        assert_eq!(fav.status(), 404);
+
+        // Real callback with matching state succeeds and renders HTML.
+        let ok = http
+            .get(format!("{redirect}/?code=AUTH_CODE_123&state={state}"))
+            .send()
+            .await
+            .expect("callback");
+        assert_eq!(ok.status(), 200);
+        let html = ok.text().await.expect("html");
+        assert!(html.contains("XCVoxel"));
+
+        let code = wait_task.await.expect("join").expect("code");
+        assert_eq!(code, "AUTH_CODE_123");
+    }
+
+    #[tokio::test]
+    async fn browser_pkce_detects_missing_entra_redirect_uri() {
+        let listener = start_browser_auth("test-client").await.expect("start listener");
+        let redirect = listener.redirect_uri().to_string();
+        let page = BrowserCallbackPage::default();
+        let wait_task = tokio::spawn(async move { listener.wait_for_code(&page).await });
+
+        let http = reqwest::Client::new();
+        let _ = http
+            .get(format!(
+                "{redirect}/?error=invalid_request&error_description=AADSTS50011%3A+The+redirect+URI+does+not+match"
+            ))
+            .send()
+            .await
+            .expect("callback");
+
+        let err = wait_task.await.expect("join").unwrap_err();
+        assert!(matches!(err, AuthError::BrowserRedirectNotConfigured));
+    }
+
+    #[tokio::test]
+    async fn browser_pkce_rejects_mismatched_state() {
+        let listener = start_browser_auth("test-client").await.expect("start listener");
+        let redirect = listener.redirect_uri().to_string();
+        let page = BrowserCallbackPage::default();
+        let wait_task = tokio::spawn(async move { listener.wait_for_code(&page).await });
+
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!("{redirect}/?code=EVIL&state=wrong-state"))
+            .send()
+            .await
+            .expect("callback");
+        assert_eq!(resp.status(), 400);
+
+        let err = wait_task.await.expect("join").unwrap_err();
+        assert!(matches!(err, AuthError::BrowserSignInFailed(_)));
     }
 }

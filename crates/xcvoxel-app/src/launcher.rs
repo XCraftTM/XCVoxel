@@ -5,9 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use tracing::warn;
 use xcvoxel_auth::{AccountManager, OsKeyringVault, SecretVault};
 use xcvoxel_core::{
-    LauncherConfig, LauncherPaths, LocaleRegistry, ThemeManifest, clean_file_name, safe_join,
+    LauncherConfig, LauncherPaths, LocaleRegistry, ProxyConfig, ThemeManifest, clean_file_name,
+    safe_join,
 };
 use xcvoxel_db::Database;
 use xcvoxel_instance::ContentScanner;
@@ -16,6 +18,8 @@ use xcvoxel_net::NetClient;
 use crate::error::AppResult;
 use crate::games::Game;
 use crate::stores::StoreSet;
+
+const PROXY_PASSWORD_KEY: &str = "proxy_password";
 
 /// Cheap to clone; all clones share the same state.
 #[derive(Clone)]
@@ -67,6 +71,10 @@ impl Launcher {
             Some(paths.database_file()),
             config.use_hardlinks,
         )?;
+        let proxy_password = vault.get_secret(PROXY_PASSWORD_KEY).ok().flatten();
+        if let Err(err) = net.apply_proxy(&config.proxy, proxy_password.as_deref()) {
+            warn!(%err, "saved proxy configuration could not be applied; falling back to system proxy");
+        }
         let launcher = Self {
             inner: Arc::new(Inner {
                 accounts: AccountManager::with_vault(paths.accounts_file(), vault.clone()),
@@ -108,6 +116,61 @@ impl Launcher {
     pub fn save_config(&self, config: &LauncherConfig) -> AppResult<()> {
         *self.inner.config.write().unwrap_or_else(PoisonError::into_inner) = config.clone();
         Ok(config.save(&self.inner.paths.config_file())?)
+    }
+
+    /// Read the optional proxy password stored in the OS keyring.
+    pub fn proxy_password(&self) -> AppResult<Option<String>> {
+        Ok(self.inner.vault.get_secret(PROXY_PASSWORD_KEY)?)
+    }
+
+    /// Whether a proxy password is saved in the OS keyring.
+    pub fn has_proxy_password(&self) -> bool {
+        self.inner
+            .vault
+            .get_secret(PROXY_PASSWORD_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Save and immediately apply updated network proxy settings.
+    ///
+    /// Pass `password = Some("")` to remove any stored password, `Some(secret)` to save a new one
+    /// into the OS keyring, or `None` to keep whatever password is currently stored.
+    pub fn set_proxy(&self, proxy: ProxyConfig, password: Option<&str>) -> AppResult<()> {
+        let effective_password = match password {
+            Some("") => {
+                let _ = self.inner.vault.delete_secret(PROXY_PASSWORD_KEY);
+                None
+            }
+            Some(raw) => Some(raw.to_string()),
+            None => self.proxy_password()?,
+        };
+        // Validate & rebuild live HTTP clients BEFORE persisting config/keyring.
+        self.inner.net.apply_proxy(&proxy, effective_password.as_deref())?;
+        if let Some(raw) = password
+            && !raw.is_empty()
+        {
+            self.inner.vault.set_secret(PROXY_PASSWORD_KEY, raw)?;
+        }
+        let mut config = self.config();
+        config.proxy = proxy;
+        self.save_config(&config)
+    }
+
+    /// Test connectivity through `proxy` without modifying the launcher's active settings.
+    pub async fn test_proxy(&self, proxy: ProxyConfig, password: Option<&str>) -> AppResult<()> {
+        let effective_password = match password {
+            Some("") => None,
+            Some(raw) => Some(raw.to_string()),
+            None => self.proxy_password()?,
+        };
+        let probe = NetClient::for_proxy_test(&proxy, effective_password.as_deref())?;
+        if probe.check_connection().await {
+            Ok(())
+        } else {
+            Err(crate::AppError::Net(xcvoxel_net::NetError::Offline))
+        }
     }
 
     /// Save a custom theme manifest into the user's `themes/` directory.

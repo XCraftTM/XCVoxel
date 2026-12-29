@@ -69,6 +69,7 @@ async fn launch(loader: LoaderKind, mc_version: &str, loader_marker: &str) -> Ve
         launcher: LauncherConfig::default(),
         paths,
         quick_play: None,
+        proxy_password: None,
     };
     let prepared = prepare_instance(
         &net,

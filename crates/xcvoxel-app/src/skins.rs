@@ -137,13 +137,14 @@ impl Launcher {
 
     async fn player_token(&self) -> AppResult<String> {
         let http = self.net().raw_client();
-        let auth = self.accounts().resolve_launch_auth(http, None).await?;
+        let auth = self.accounts().resolve_launch_auth(&http, None).await?;
         Ok(auth.access_token)
     }
 
     /// Skins and capes of the active Microsoft account.
     pub async fn player_profile(&self) -> AppResult<PlayerProfile> {
-        let profile = fetch_profile(self.net().raw_client(), &self.player_token().await?).await?;
+        let http = self.net().raw_client();
+        let profile = fetch_profile(&http, &self.player_token().await?).await?;
         self.remember_skin(&profile)?;
         Ok(profile)
     }
@@ -164,7 +165,8 @@ impl Launcher {
 
     async fn upload(&self, png: Vec<u8>, slim: bool) -> AppResult<PlayerProfile> {
         let token = self.player_token().await?;
-        let profile = upload_skin(self.net().raw_client(), &token, png, slim).await?;
+        let http = self.net().raw_client();
+        let profile = upload_skin(&http, &token, png, slim).await?;
         self.remember_skin(&profile)?;
         Ok(profile)
     }
@@ -180,7 +182,8 @@ impl Launcher {
 
     pub async fn wear_cape(&self, cape_id: Option<&str>) -> AppResult<PlayerProfile> {
         let token = self.player_token().await?;
-        Ok(set_cape(self.net().raw_client(), &token, cape_id).await?)
+        let http = self.net().raw_client();
+        Ok(set_cape(&http, &token, cape_id).await?)
     }
 }
 

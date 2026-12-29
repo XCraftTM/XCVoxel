@@ -18,6 +18,7 @@ static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         // Session tokens in every form the game prints them.
         (r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]*)?", "***"),
         (r"(?i)(--(?:accessToken|session|clientId|xuid)[= ])\S+", "$1***"),
+        (r"(?i)(-D(?:https?\.proxyPassword|java\.net\.socks\.password)=)\S+", "$1***"),
         (r"(?i)(token:)[^\s:)]+(:?)", "$1***$2"),
         // Home folders contain the user's name.
         (r"(?i)([a-z]:[\\/]+users[\\/]+)[^\\/\r\n]+", "$1***"),

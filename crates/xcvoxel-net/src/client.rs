@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -14,7 +14,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 use url::Url;
-use xcvoxel_core::unix_now;
+use xcvoxel_core::{ProxyConfig, ProxyKind, unix_now};
 use xcvoxel_db::{Database, HttpCacheEntry};
 
 use crate::cas::CasStore;
@@ -101,13 +101,67 @@ pub struct DownloadProgress {
     pub current_label: String,
 }
 
-/// Shared async HTTP/2 client with retries, rate limiting, SQLite cache, and CAS blob caching.
-#[derive(Clone)]
-pub struct NetClient {
+struct HttpClients {
     http: reqwest::Client,
     /// Used for requests with extra headers: redirects are followed by hand so credentials
     /// never leave the host they belong to.
     http_manual: reqwest::Client,
+}
+
+fn build_http_clients(proxy: &ProxyConfig, password: Option<&str>) -> NetResult<HttpClients> {
+    let make_proxy = || -> NetResult<Option<reqwest::Proxy>> {
+        match proxy.kind {
+            ProxyKind::System | ProxyKind::None => Ok(None),
+            ProxyKind::Http | ProxyKind::Socks5 => {
+                let Some(endpoint) = proxy.endpoint_url() else {
+                    return Err(NetError::InvalidUrl(
+                        "proxy host and port are required".to_string(),
+                    ));
+                };
+                let mut built = reqwest::Proxy::all(&endpoint)
+                    .map_err(|_| NetError::InvalidUrl(endpoint.clone()))?;
+                let user = proxy.username.trim();
+                if !user.is_empty() {
+                    built = built.basic_auth(user, password.unwrap_or(""));
+                }
+                Ok(Some(built))
+            }
+        }
+    };
+
+    let apply = |mut b: reqwest::ClientBuilder| -> NetResult<reqwest::ClientBuilder> {
+        match proxy.kind {
+            ProxyKind::System => {}
+            ProxyKind::None => {
+                b = b.no_proxy();
+            }
+            ProxyKind::Http | ProxyKind::Socks5 => {
+                if let Some(p) = make_proxy()? {
+                    b = b.proxy(p);
+                }
+            }
+        }
+        Ok(b)
+    };
+
+    let base = || {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(12)
+    };
+    let http = apply(base())?.build().map_err(NetError::ClientInit)?;
+    let http_manual = apply(base().redirect(reqwest::redirect::Policy::none()))?
+        .build()
+        .map_err(NetError::ClientInit)?;
+    Ok(HttpClients { http, http_manual })
+}
+
+/// Shared async HTTP/2 client with retries, rate limiting, SQLite cache, and CAS blob caching.
+#[derive(Clone)]
+pub struct NetClient {
+    clients: Arc<RwLock<HttpClients>>,
     rate_limiter: Arc<HostRateLimiter>,
     cas: Option<CasStore>,
     cache_db_path: Option<PathBuf>,
@@ -127,22 +181,10 @@ impl NetClient {
         cache_db_path: Option<PathBuf>,
         use_hardlinks: bool,
     ) -> NetResult<Self> {
-        let builder = || {
-            reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .connect_timeout(Duration::from_secs(15))
-                .read_timeout(Duration::from_secs(60))
-                .pool_max_idle_per_host(12)
-        };
-        let http = builder().build().map_err(NetError::ClientInit)?;
-        let http_manual = builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(NetError::ClientInit)?;
+        let clients = build_http_clients(&ProxyConfig::default(), None)?;
 
         Ok(Self {
-            http,
-            http_manual,
+            clients: Arc::new(RwLock::new(clients)),
             rate_limiter: Arc::new(HostRateLimiter::new()),
             cas: cas_dir.map(CasStore::new),
             cache_db_path,
@@ -151,6 +193,30 @@ impl NetClient {
             online: Arc::new(watch::Sender::new(true)),
             connection_check: CONNECTION_CHECK.to_string(),
         })
+    }
+
+    /// Build a lightweight client configured with `proxy`, useful for connectivity tests without
+    /// altering the active launcher client.
+    pub fn for_proxy_test(proxy: &ProxyConfig, password: Option<&str>) -> NetResult<Self> {
+        let clients = build_http_clients(proxy, password)?;
+        Ok(Self {
+            clients: Arc::new(RwLock::new(clients)),
+            rate_limiter: Arc::new(HostRateLimiter::new()),
+            cas: None,
+            cache_db_path: None,
+            cache_db: Arc::new(Mutex::new(None)),
+            use_hardlinks: false,
+            online: Arc::new(watch::Sender::new(true)),
+            connection_check: CONNECTION_CHECK.to_string(),
+        })
+    }
+
+    /// Rebuild the underlying HTTP clients with updated proxy settings. Takes effect immediately
+    /// for all subsequent requests without restarting the launcher.
+    pub fn apply_proxy(&self, proxy: &ProxyConfig, password: Option<&str>) -> NetResult<()> {
+        let updated = build_http_clients(proxy, password)?;
+        *self.clients.write().unwrap_or_else(PoisonError::into_inner) = updated;
+        Ok(())
     }
 
     /// Use another address to find out whether there is a connection.
@@ -170,7 +236,8 @@ impl NetClient {
 
     /// Find out whether the internet can be reached.
     pub async fn check_connection(&self) -> bool {
-        let request = self.http.head(&self.connection_check).timeout(CONNECTION_TIMEOUT);
+        let http = self.raw_client();
+        let request = http.head(&self.connection_check).timeout(CONNECTION_TIMEOUT);
         let is_online = request.send().await.is_ok();
         self.set_online(is_online);
         is_online
@@ -193,8 +260,12 @@ impl NetClient {
         }
     }
 
-    pub fn raw_client(&self) -> &reqwest::Client {
-        &self.http
+    pub fn raw_client(&self) -> reqwest::Client {
+        self.clients.read().unwrap_or_else(PoisonError::into_inner).http.clone()
+    }
+
+    fn manual_client(&self) -> reqwest::Client {
+        self.clients.read().unwrap_or_else(PoisonError::into_inner).http_manual.clone()
     }
 
     /// Content-addressable blob store shared by all downloads.
@@ -716,7 +787,7 @@ impl NetClient {
             && body.is_none()
             && method == Method::GET
             && allow_redirect.is_none();
-        let client = if plain { &self.http } else { &self.http_manual };
+        let client = if plain { self.raw_client() } else { self.manual_client() };
 
         for _ in 0..=MAX_REDIRECTS {
             self.rate_limiter.acquire(current.host_str().unwrap_or_default()).await;
