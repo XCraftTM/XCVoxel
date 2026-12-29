@@ -31,7 +31,7 @@ use gpui_kit::QuitMode;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use xcvoxel_app::single::{Claim, Incoming, claim};
-use xcvoxel_app::{AppResult, Launcher, Restart, StartRequest, VERSION};
+use xcvoxel_app::{AppResult, Launcher, Restart, StartRequest, display_version};
 use xcvoxel_core::LauncherPaths;
 
 use crate::assets::{XcVoxelAssets, register_fonts};
@@ -107,7 +107,7 @@ fn run(start: Instant) -> AppResult<()> {
 
     let launcher = Launcher::open(paths)?;
     let mut state = LauncherState::new(launcher.clone())?;
-    state.notice_update(VERSION);
+    state.notice_update(&display_version());
     let active_theme = state.active_theme();
     info!(
         data_root = %state.paths().root().display(),

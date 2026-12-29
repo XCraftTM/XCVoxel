@@ -153,6 +153,15 @@ impl ThemeOverrides {
     }
 }
 
+/// Which kind of launcher releases to follow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Nightly,
+}
+
 /// Global persisted launcher preferences (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,6 +189,10 @@ pub struct LauncherConfig {
     pub download_folder: Option<PathBuf>,
     /// Look for a new version of the launcher when it starts.
     pub look_for_updates: bool,
+    /// Download available updates in the background and offer a one-click restart.
+    pub auto_download_updates: bool,
+    /// Release channel chosen by the user. `None` follows the channel this build came from.
+    pub update_channel: Option<UpdateChannel>,
     /// Launcher version that ran last, to notice an update.
     pub last_version: String,
     /// Keyboard shortcuts the user changed, by action. Empty for none.
@@ -207,6 +220,8 @@ impl Default for LauncherConfig {
             max_concurrent_downloads: 32,
             download_folder: None,
             look_for_updates: true,
+            auto_download_updates: true,
+            update_channel: None,
             last_version: String::new(),
             keys: BTreeMap::new(),
         }

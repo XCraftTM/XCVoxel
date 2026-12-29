@@ -50,6 +50,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !endif
 
 Var IsPassive
+Var IsUpdate
 
 ; ---------------------------------------------------------------------------
 ; Pages
@@ -208,19 +209,27 @@ Function .onInit
   ${IfNot} ${Errors}
     StrCpy $IsPassive 1
   ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $IsUpdate 1
+  ${EndIf}
 
-  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
-  ${If} $0 != ""
-    nsis_tauri_utils::SemverCompare "${VERSION}" $0
-    Pop $1
-    ${If} $1 == -1
-      ${If} $IsPassive == 1
+  ; Verified self-updates (including Nightly <-> Stable channel switches) pass /UPDATE.
+  ${If} $IsUpdate != 1
+    ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+    ${If} $0 != ""
+      nsis_tauri_utils::SemverCompare "${VERSION}" $0
+      Pop $1
+      ${If} $1 == -1
+        ${If} $IsPassive == 1
+          SetErrorLevel 3
+          Quit
+        ${EndIf}
+        MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(newerInstalled)" /SD IDNO IDYES +3
         SetErrorLevel 3
         Quit
       ${EndIf}
-      MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(newerInstalled)" /SD IDNO IDYES +3
-      SetErrorLevel 3
-      Quit
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -304,7 +313,11 @@ Function .onInstSuccess
     ClearErrors
     ${GetOptions} $0 "/R" $1
     ${IfNot} ${Errors}
-      Exec '"$INSTDIR\${PROGRAM}"'
+      ${If} $IsUpdate == 1
+        Exec '"$INSTDIR\${PROGRAM}" --updated'
+      ${Else}
+        Exec '"$INSTDIR\${PROGRAM}"'
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 FunctionEnd

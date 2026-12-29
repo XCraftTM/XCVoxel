@@ -5,13 +5,13 @@ use gpui_kit::SharedString;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
     AppError, AppResult, Assistant, CulpritSearch, IN_USE, Launcher, NewInstance, NewVersion,
-    Removable, Restart, StoreLinks,
+    Removable, StagedUpdate, StoreLinks, current_build,
 };
 use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE, NO_PLAYER_NAME};
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, GameOptions, GraphicsBackend, InstanceGroupRecord,
     InstanceRecord, LauncherConfig, LauncherPaths, LocaleRegistry, StoreConfigRecord,
-    ThemeManifest, ThemeRegistry, local_time, unix_now,
+    ThemeManifest, ThemeRegistry, UpdateChannel, local_time, unix_now,
 };
 use xcvoxel_db::DbResult;
 use xcvoxel_instance::{ContentKind, InstanceSettings};
@@ -127,6 +127,10 @@ pub enum TaskKind {
     Deletion {
         id: u64,
         name: String,
+    },
+    /// Downloading an update of the launcher itself.
+    Update {
+        version: String,
     },
 }
 
@@ -299,8 +303,10 @@ pub struct LauncherState {
     /// New version of the launcher.
     pub update: Option<NewVersion>,
     pub update_check: UpdateCheck,
-    /// Set once the new version is in place.
-    pub restart: Option<Restart>,
+    /// Verified update package waiting on disk until the user clicks "Restart to update".
+    pub staged_update: Option<StagedUpdate>,
+    /// Version whose background auto-download already failed once, to avoid retry loops.
+    pub failed_auto_update: Option<String>,
 
     pub tasks: Vec<ActiveTask>,
     pub finished_tasks: Vec<FinishedTask>,
@@ -370,7 +376,8 @@ impl LauncherState {
             setup,
             update: None,
             update_check: UpdateCheck::NotYet,
-            restart: None,
+            staged_update: None,
+            failed_auto_update: None,
             tasks: Vec::new(),
             finished_tasks: Vec::new(),
             runs: HashMap::new(),
@@ -965,12 +972,26 @@ impl LauncherState {
         self.tasks.iter().any(|task| task.kind == TaskKind::Java { major })
     }
 
+    pub fn launcher_update_task(&self) -> Option<&ActiveTask> {
+        self.tasks.iter().find(|task| matches!(task.kind, TaskKind::Update { .. }))
+    }
+
+    pub fn is_downloading_update(&self) -> bool {
+        self.launcher_update_task().is_some()
+    }
+
+    /// Release channel currently followed by the updater.
+    pub fn active_update_channel(&self) -> UpdateChannel {
+        self.config.update_channel.unwrap_or_else(|| current_build().channel)
+    }
+
     pub fn task_title(&self, kind: &TaskKind) -> SharedString {
         match kind {
             TaskKind::Launch { name, .. } => self.tf("downloads.launch", &[("name", name)]),
             TaskKind::Java { major } => self.tf("downloads.java", &[("n", &major.to_string())]),
             TaskKind::Job { title, .. } => title.clone().into(),
             TaskKind::Deletion { name, .. } => self.tf("downloads.delete", &[("name", name)]),
+            TaskKind::Update { version } => self.tf("update.job", &[("version", version)]),
         }
     }
 

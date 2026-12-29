@@ -29,8 +29,11 @@ build yourself do not look for updates, because they do not know a key (see belo
 
 ## Set up updates once
 
-Each release has a file `update.json` that names the version, the packages and their checksums. It
-is signed, and the launcher only accepts releases with the right signature.
+Each release has a file `update.json` that names the channel (`stable` or `nightly`), version,
+commit ID, timestamp, packages and their checksums. It is signed with Ed25519 (`update.json.sig`),
+and the launcher only accepts releases with the right signature. By default, official builds check
+on startup and every 6 hours, download updates automatically in the background, and show a
+**Restart to update** button once verified.
 
 1. Create the key pair: `cargo xtask keygen update.key`
 2. In the settings of the repository on GitHub, open *Secrets and variables → Actions* and add
@@ -39,16 +42,28 @@ is signed, and the launcher only accepts releases with the right signature.
 3. Store `update.key` in a safe place outside of the repository, for example in a password manager.
    Without it, launchers that are already installed cannot get another update.
 
+## Release channels (Stable & Nightly)
+
+- **Stable:** Tagged releases (`v*`) built by [`release.yml`](../.github/workflows/release.yml) and
+  served from `/releases/latest/download/update.json`.
+- **Nightly:** Builds of `main` created by [`nightly.yml`](../.github/workflows/nightly.yml) and
+  published to the rolling `nightly` pre-release at `/releases/download/nightly/update.json`.
+  Nightly versions use SemVer with UTC date and short commit ID:
+  `<base>-nightly.<YYYYMMDD>+<short-sha>` (generated via `cargo xtask nightly-version --commit <sha>`).
+  Scheduled nightly runs stay skipped automatically until `XCVOXEL_UPDATE_KEY` is configured and
+  `main` has commits newer than the current `nightly` tag.
+
+Users can switch between **Stable** and **Nightly** at any time under *Settings → About*.
+
 ## Try it on other systems
 
-Two workflows can be started by hand under *Actions*, for all systems or a list of them:
+Three workflows can be started by hand under *Actions*, for all systems or a list of them:
 
 - **Try** builds the launcher on macOS, Linux and Windows on ARM, uses it, runs all tests and starts
   games. The pictures are kept with the run.
 - **Release** only builds the packages if it was not started by a tag.
-
-While the repository is private, both use up the minutes of the account, and macOS costs ten times as
-much as Linux.
+- **Nightly** builds and (when `XCVOXEL_UPDATE_KEY` is configured) updates the rolling `nightly`
+  pre-release.
 
 ## Publish a version
 

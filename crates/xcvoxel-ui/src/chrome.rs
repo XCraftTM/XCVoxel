@@ -215,23 +215,42 @@ fn activity(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> Vec<AnyElem
     pills
 }
 
-/// Leads to the new version of the launcher, or restarts it once that is in place.
+/// Leads to the new version of the launcher, shows update download progress, or restarts once it
+/// is ready.
 fn new_version(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> Option<AnyElement> {
     let state = &shell.state;
     let p = state.palette;
     let icon = |icon| small_icon(icon).text_color(p.accent_aqua).into_any_element();
-    if state.restart.is_some() {
+    if let Some(staged) = &state.staged_update {
         let label = state.t("update.restart");
-        let restart = pill("restart".into(), icon(IconName::RefreshCw), label, p);
+        let tip = state.tf("update.title", &[("version", &staged.release.version.to_string())]);
+        let restart = pill("restart".into(), icon(IconName::RefreshCw), label, p)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
         return Some(
-            restart.on_click(cx.listener(|this, _, _, cx| this.restart(cx))).into_any_element(),
+            restart
+                .on_click(cx.listener(|this, _, _, cx| this.apply_staged_update(cx)))
+                .into_any_element(),
+        );
+    }
+    if let Some(task) = state.launcher_update_task() {
+        let indicator = progress_circle("update-progress", task.percent());
+        let label = state.t("update.downloading");
+        let tip = state.task_title(&task.kind);
+        let downloading = pill("update-downloading".into(), indicator, label, p)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        return Some(
+            downloading
+                .on_click(cx.listener(|this, _, _, cx| this.show_downloads(true, cx)))
+                .into_any_element(),
         );
     }
     let version = state.update.as_ref()?.release.version.to_string();
     let label = state.tf("update.available", &[("version", &version)]);
+    let tip = state.tf("update.title", &[("version", &version)]);
     let entity = cx.entity();
     Some(
         pill("new-version".into(), icon(IconName::CircleArrowUp), label, p)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(move |_, window, cx| dialogs::update::open(&entity, window, cx))
             .into_any_element(),
     )

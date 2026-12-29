@@ -20,7 +20,7 @@ use xcvoxel_app::{
     StartRequest, StoreLinks, in_terminals,
 };
 use xcvoxel_core::{
-    ContentType, LoaderKind, SurfaceStyle, ThemeOverrides, ThemeRegistry, unix_now,
+    ContentType, LoaderKind, SurfaceStyle, ThemeOverrides, ThemeRegistry, UpdateChannel, unix_now,
 };
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -59,6 +59,8 @@ const OTHER_PROGRAMS: Duration = Duration::from_secs(2);
 const DIALOG_FADES: Duration = Duration::from_millis(300);
 /// Pause before writing slider-driven theme color edits to disk.
 const SAVE_COLOR_DELAY: Duration = Duration::from_millis(250);
+/// How often to look for launcher updates while the window stays open.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 /// Work the user started that goes on when its page is closed.
 struct RunningJob {
@@ -197,6 +199,7 @@ impl XcVoxelShell {
         this.watch_connection(cx);
         this.watch_clock(cx);
         this.watch_other_programs(cx);
+        this.watch_updates(cx);
         this.load_minecraft_versions(cx);
         this.scan_java(cx);
         let clean_up = |launcher: Launcher| {
@@ -205,12 +208,16 @@ impl XcVoxelShell {
             launcher.clean_up_unfinished();
             launcher.clean_up_downloads();
         };
-        backend::run_blocking(cx, clean_up, |_, (), _| {}).detach();
+        backend::run_blocking(cx, clean_up, |shell, (), cx| {
+            if shell.state.config.look_for_updates
+                && shell.state.update_check == UpdateCheck::NotYet
+            {
+                shell.look_for_update(cx);
+            }
+        })
+        .detach();
         this.read_store_links(cx);
         this.draw_missing_pictures(cx);
-        if this.state.config.look_for_updates && this.state.update_check == UpdateCheck::NotYet {
-            this.look_for_update(cx);
-        }
         this
     }
 
@@ -234,7 +241,9 @@ impl XcVoxelShell {
         if self.save_config_soon.take().is_some() {
             self.state.save_config();
         }
-        if self.jobs.is_empty() {
+        let has_user_jobs =
+            self.jobs.iter().any(|job| !matches!(job.kind, TaskKind::Update { .. }));
+        if !has_user_jobs {
             return true;
         }
         let texts = ["close.title", "close.body", "close.confirm", "close.keep"];
@@ -565,7 +574,21 @@ impl XcVoxelShell {
                     backend::start(cx, async move { net.connection_changed(is_online).await })
                 });
                 is_online = change.await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |shell, cx| {
+                        if is_online
+                            && shell.state.config.look_for_updates
+                            && matches!(
+                                shell.state.update_check,
+                                UpdateCheck::NotYet | UpdateCheck::Failed(_)
+                            )
+                        {
+                            shell.look_for_update(cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -850,60 +873,214 @@ impl XcVoxelShell {
     // Updates of the launcher
     // -------------------------------------------------------------------------
 
+    /// Look for launcher updates periodically while the window stays open.
+    fn watch_updates(&self, cx: &mut Context<Self>) {
+        if !backend::launcher(cx).knows_releases() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(UPDATE_CHECK_INTERVAL).await;
+                let alive = this.update(cx, |shell, cx| {
+                    if shell.state.config.look_for_updates
+                        && shell.state.is_online()
+                        && !shell.state.is_downloading_update()
+                    {
+                        shell.look_for_update(cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Look for a newer release on the selected channel, and download it in the background when
+    /// automatic downloads are enabled.
     pub fn look_for_update(&mut self, cx: &mut Context<Self>) {
         let launcher = backend::launcher(cx);
         if !launcher.knows_releases() || self.state.update_check == UpdateCheck::Running {
             return;
         }
+        let channel = self.state.active_update_channel();
         self.state.update_check = UpdateCheck::Running;
-        backend::run(cx, async move { launcher.look_for_update().await }, |shell, result, _| {
-            shell.state.update_check = match result {
-                Ok(new) => {
-                    shell.state.update = new;
-                    UpdateCheck::Done
+        backend::run(
+            cx,
+            async move { launcher.look_for_update(channel).await },
+            move |shell, result, cx| {
+                if shell.state.active_update_channel() != channel {
+                    return;
                 }
-                Err(err) => UpdateCheck::Failed(shell.state.explain(&err)),
-            };
-        })
+                shell.state.update_check = match result {
+                    Ok(Some(new)) => {
+                        let version = new.release.version.to_string();
+                        if shell
+                            .state
+                            .staged_update
+                            .as_ref()
+                            .is_some_and(|staged| staged.release.version != new.release.version)
+                        {
+                            shell.state.staged_update = None;
+                        }
+                        let should_auto = new.can_install
+                            && shell.state.config.look_for_updates
+                            && shell.state.config.auto_download_updates
+                            && shell.state.staged_update.is_none()
+                            && !shell.state.is_downloading_update()
+                            && shell.state.failed_auto_update.as_deref() != Some(version.as_str());
+                        shell.state.update = Some(new);
+                        if should_auto {
+                            shell.download_update(false, cx);
+                        }
+                        UpdateCheck::Done
+                    }
+                    Ok(None) => {
+                        shell.state.update = None;
+                        shell.state.staged_update = None;
+                        UpdateCheck::Done
+                    }
+                    Err(err) => UpdateCheck::Failed(shell.state.explain(&err)),
+                };
+            },
+        )
         .detach();
         cx.notify();
     }
 
-    /// Whether games or jobs would be interrupted if the launcher ended now.
-    pub fn is_busy(&self, cx: &App) -> bool {
-        !self.jobs.is_empty() || backend::launcher(cx).has_games()
+    /// Switch between Stable and Nightly releases and immediately check the new channel.
+    pub fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        if self.state.active_update_channel() == channel {
+            return;
+        }
+        self.jobs.retain(|job| !matches!(job.kind, TaskKind::Update { .. }));
+        self.state.tasks.retain(|task| !matches!(task.kind, TaskKind::Update { .. }));
+        self.state.config.update_channel = Some(channel);
+        self.state.save_config();
+        self.state.update = None;
+        self.state.staged_update = None;
+        self.state.failed_auto_update = None;
+        self.state.update_check = UpdateCheck::NotYet;
+        self.look_for_update(cx);
     }
 
-    pub fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(new) = self.state.update.clone().filter(|_| self.state.restart.is_none()) else {
+    /// Toggle background update downloads. Turning it on immediately downloads a known update.
+    pub fn set_auto_download_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.config.auto_download_updates = enabled;
+        self.state.save_config();
+        if enabled
+            && self.state.update.as_ref().is_some_and(|new| new.can_install)
+            && self.state.staged_update.is_none()
+            && !self.state.is_downloading_update()
+        {
+            self.state.failed_auto_update = None;
+            self.download_update(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether games or user-started jobs would be interrupted if the launcher ended now.
+    pub fn is_busy(&self, cx: &App) -> bool {
+        self.jobs.iter().any(|job| !matches!(job.kind, TaskKind::Update { .. }))
+            || backend::launcher(cx).has_games()
+    }
+
+    /// Download and verify the available update into the staging directory.
+    ///
+    /// When `restart_when_done` is `false` (background auto-download), the launcher stays open and
+    /// offers a one-click "Restart to update" pill once the download completes.
+    pub fn download_update(&mut self, restart_when_done: bool, cx: &mut Context<Self>) {
+        let Some(new) = self.state.update.clone().filter(|new| new.can_install) else {
             return;
         };
+        if let Some(staged) = &self.state.staged_update
+            && staged.release.version == new.release.version
+        {
+            if restart_when_done {
+                self.apply_staged_update(cx);
+            }
+            return;
+        }
+        if self.state.is_downloading_update() {
+            return;
+        }
+
         let version = new.release.version.to_string();
-        let mut job = self.new_job(self.state.tf("update.job", &[("version", &version)]), None);
-        job.error_title = self.state.t("update.failed");
-        self.start_job(
-            job,
-            |launcher, progress| async move {
-                launcher.install_update(&new.release, progress.callback()).await
-            },
-            |shell, restart, _, cx| {
-                shell.state.restart = Some(restart);
-                shell.restart(cx);
-            },
-            window,
-            cx,
-        );
+        let kind = TaskKind::Update { version: version.clone() };
+        self.state.start_task(kind.clone(), Vec::new(), Vec::new());
+        let (progress, updates) = ProgressSender::new();
+        let launcher = backend::launcher(cx);
+        let release = new.release;
+        let work = backend::start(cx, async move {
+            launcher.download_update(&release, progress.callback()).await
+        });
+        cx.spawn({
+            let kind = kind.clone();
+            async move |this, cx| show_progress(this, cx, kind, updates).await
+        })
+        .detach();
+        let task = cx.spawn({
+            let kind = kind.clone();
+            async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.jobs.retain(|job| job.kind != kind);
+                    let error = result.as_ref().err().map(|err| shell.state.explain(err));
+                    shell.state.finish_task(&kind, error.clone().map_or(Ok(()), Err));
+                    match result {
+                        Ok(staged) => {
+                            let still_current =
+                                shell.state.update.as_ref().is_some_and(|new| {
+                                    new.release.version == staged.release.version
+                                });
+                            if still_current {
+                                shell.state.failed_auto_update = None;
+                                shell.state.staged_update = Some(staged);
+                                if restart_when_done {
+                                    shell.apply_staged_update(cx);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if restart_when_done {
+                                let title = shell.state.t("update.failed");
+                                shell.state.notify(NoticeKind::Error, title, error);
+                            } else {
+                                shell.state.failed_auto_update = Some(version);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self.jobs.push(RunningJob { kind, _task: task });
+        cx.notify();
     }
 
-    /// Start the new version, unless something would be interrupted.
-    pub fn restart(&mut self, cx: &mut Context<Self>) {
+    /// Apply a verified staged update and restart the launcher, unless games or jobs are running.
+    pub fn apply_staged_update(&mut self, cx: &mut Context<Self>) {
         if self.is_busy(cx) {
             let [title, body] = ["update.ready", "update.ready_body"].map(|key| self.state.t(key));
             self.state.notify(NoticeKind::Info, title, Some(body.to_string()));
             cx.notify();
-        } else if let Some(restart) = self.state.restart.take() {
-            main_window::restart(restart, cx);
+            return;
         }
+        let Some(staged) = self.state.staged_update.take() else {
+            return;
+        };
+        let launcher = backend::launcher(cx);
+        backend::run(
+            cx,
+            async move { launcher.apply_update(staged).await },
+            move |shell, res, cx| match res {
+                Ok(restart) => main_window::restart(restart, cx),
+                Err(err) => shell.state.notify_error("update.failed", &err),
+            },
+        )
+        .detach();
+        cx.notify();
     }
 
     // -------------------------------------------------------------------------

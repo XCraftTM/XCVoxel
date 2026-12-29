@@ -8,7 +8,7 @@ use std::{fs, io};
 use tempfile::TempDir;
 use tokio::task::spawn_blocking;
 use xcvoxel_core::ZipReader;
-use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash, NetClient};
+use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash, NetClient, verify_file};
 
 use crate::release::{PackageKind, Release};
 use crate::{UpdateError, UpdateResult};
@@ -31,6 +31,32 @@ pub enum Installation {
     MacApp(PathBuf),
     /// By a package manager, which also takes care of updates.
     Managed,
+}
+
+/// A verified update package waiting on disk to be applied when the user restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub release: Release,
+    package: PathBuf,
+    sha256: String,
+    installation: Installation,
+}
+
+impl StagedUpdate {
+    /// Put the downloaded files into place and return how to start the new version.
+    pub fn apply(&self) -> UpdateResult<Restart> {
+        let valid = verify_file(&self.package, &ExpectedHash::sha256(&self.sha256))?;
+        if !valid {
+            return Err(UpdateError::BadRelease(
+                "the downloaded update file is missing or damaged".into(),
+            ));
+        }
+        self.installation.replace_with(&self.package)
+    }
+
+    pub fn package_path(&self) -> &Path {
+        &self.package
+    }
 }
 
 /// Starts the new version. Only useful when this one is about to end.
@@ -99,6 +125,54 @@ impl Installation {
         self.package().is_some_and(|kind| release.file(kind).is_some())
     }
 
+    /// Download and SHA-256 verify a release into `work_dir` without modifying the running
+    /// installation yet. Call [`StagedUpdate::apply`] right before restarting.
+    pub async fn download<P>(
+        &self,
+        release: &Release,
+        work_dir: &Path,
+        on_progress: P,
+    ) -> UpdateResult<StagedUpdate>
+    where
+        P: Fn(DownloadProgress) + Send + Sync + 'static,
+    {
+        let kind = self.package().ok_or(UpdateError::NoFile)?;
+        let file = release.file(kind).ok_or(UpdateError::NoFile)?;
+        let package = xcvoxel_core::safe_join(work_dir, &file.name)?;
+        let expected = ExpectedHash::sha256(&file.sha256);
+
+        let check_path = package.clone();
+        let check_hash = expected.clone();
+        let already_verified = spawn_blocking(move || verify_file(&check_path, &check_hash))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        if already_verified {
+            on_progress(DownloadProgress {
+                completed_files: 1,
+                total_files: 1,
+                downloaded_bytes: file.size,
+                total_bytes: file.size,
+                current_label: file.name.clone(),
+            });
+        } else {
+            let request = DownloadRequest::new(&file.url, &package, &file.name)
+                .hash(Some(expected))
+                .size(Some(file.size));
+            // Not through the launcher's client, which would keep a copy for other instances.
+            let net = NetClient::new(None, false)?;
+            net.download_batch(vec![request], 1, on_progress).await?;
+        }
+
+        Ok(StagedUpdate {
+            release: release.clone(),
+            package,
+            sha256: file.sha256.clone(),
+            installation: self.clone(),
+        })
+    }
+
     /// Download a release and put it in place. It runs after the restart.
     pub async fn install<P>(
         &self,
@@ -109,18 +183,8 @@ impl Installation {
     where
         P: Fn(DownloadProgress) + Send + Sync + 'static,
     {
-        let kind = self.package().ok_or(UpdateError::NoFile)?;
-        let file = release.file(kind).ok_or(UpdateError::NoFile)?;
-        let package = xcvoxel_core::safe_join(work_dir, &file.name)?;
-        let request = DownloadRequest::new(&file.url, &package, &file.name)
-            .hash(Some(ExpectedHash::sha256(&file.sha256)))
-            .size(Some(file.size));
-        // Not through the launcher's client, which would keep a copy for other instances.
-        let net = NetClient::new(None, false)?;
-        net.download_batch(vec![request], 1, on_progress).await?;
-
-        let installation = self.clone();
-        spawn_blocking(move || installation.replace_with(&package))
+        let staged = self.download(release, work_dir, on_progress).await?;
+        spawn_blocking(move || staged.apply())
             .await
             .unwrap_or_else(|err| Err(UpdateError::BadRelease(err.to_string())))
     }

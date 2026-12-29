@@ -159,6 +159,7 @@ fn task_icon(state: &LauncherState, kind: &TaskKind, instances: &[String]) -> An
                 TaskKind::Java { .. } => IconName::Coffee,
                 TaskKind::Launch { .. } | TaskKind::Job { .. } => IconName::Package,
                 TaskKind::Deletion { .. } => IconName::Trash,
+                TaskKind::Update { .. } => IconName::CircleArrowUp,
             }))
             .into_any_element(),
     }

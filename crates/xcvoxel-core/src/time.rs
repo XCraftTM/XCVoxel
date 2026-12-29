@@ -25,6 +25,12 @@ pub fn local_time(unix: i64, format: &str) -> String {
     strtime::format(format, &time.to_zoned_datetime(TimeZone::system())).unwrap_or_default()
 }
 
+/// Date and time in UTC, in a format like `%Y%m%d`. Empty if the format makes no sense.
+pub fn utc_time(unix: i64, format: &str) -> String {
+    let time = Timestamp::from_second(unix).unwrap_or_default();
+    strtime::format(format, &time.to_zoned_datetime(TimeZone::UTC)).unwrap_or_default()
+}
+
 /// Unix seconds of a date and time where the user is, in a format like `%Y-%m-%d %H:%M`.
 pub fn parse_local_time(raw: &str, format: &str) -> Option<i64> {
     let time = DateTime::strptime(format, raw).ok()?;

@@ -456,7 +456,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Command line and MCP server (`xcvoxel-cli mcp`).
 - [x] The newest build of a mod project is copied into an instance before each start.
 - [x] Closing the window keeps running games alive, a second start hands its request to the first one, and links and pack files open in the launcher.
-- [x] Signed updates from inside the launcher. Installer and portable version for Windows, AppImage, `.deb` and `.rpm` for Linux, universal `.dmg` for macOS, all built by [`release.yml`](../.github/workflows/release.yml).
+- [x] Signed updates from inside the launcher with Stable and Nightly channels, seamless background download, and one-click restart. Installer and portable version for Windows, AppImage, `.deb` and `.rpm` for Linux, universal `.dmg` for macOS, built by [`release.yml`](../.github/workflows/release.yml) and [`nightly.yml`](../.github/workflows/nightly.yml).
 - [x] Tests with fake servers for downloads, stores, plugins and updates, and for archives that try to break out. Measured results are [below](#measured).
 
 ### Phase 7 — First Feedback — **Completed**

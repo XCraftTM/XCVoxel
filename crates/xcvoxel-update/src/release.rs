@@ -2,6 +2,7 @@
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use xcvoxel_core::UpdateChannel;
 
 use crate::{UpdateError, UpdateResult};
 
@@ -12,6 +13,14 @@ pub const FORMAT_VERSION: u32 = 1;
 pub struct Release {
     pub format_version: u32,
     pub version: Version,
+    #[serde(default)]
+    pub channel: UpdateChannel,
+    /// Short Git commit ID for nightly builds, e.g. `24b0a78`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Unix timestamp (seconds) when the release was described.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<i64>,
     /// What is new, as Markdown.
     #[serde(default)]
     pub notes: String,

@@ -18,9 +18,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  XCVOXEL_BUILD_CHANNEL: stable
   # Without the key, for example in a fork, the programs do not look for updates.
   XCVOXEL_UPDATE_KEY: ${{ vars.XCVOXEL_UPDATE_KEY }}
   XCVOXEL_UPDATE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update.json
+  XCVOXEL_NIGHTLY_UPDATE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update.json
 
 jobs:
   packages:
@@ -75,6 +77,8 @@ jobs:
             *) arch=x86_64 ;;
           esac
           echo "ARCH=$arch" >> "$GITHUB_ENV"
+          echo "XCVOXEL_BUILD_COMMIT=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          echo "XCVOXEL_BUILD_TIMESTAMP=$(date -u +%s)" >> "$GITHUB_ENV"
 
       - name: Package for Windows
         if: runner.os == 'Windows'
@@ -167,10 +171,15 @@ jobs:
           merge-multiple: true
 
       - name: Describe the release for the updater
-        if: env.XCVOXEL_UPDATE_KEY != ''
         env:
           XCVOXEL_UPDATE_PRIVATE_KEY: ${{ secrets.XCVOXEL_UPDATE_PRIVATE_KEY }}
-        run: cargo xtask describe --tag "$GITHUB_REF_NAME" dist
+        run: |
+          if [ -z "$XCVOXEL_UPDATE_KEY" ] || [ -z "$XCVOXEL_UPDATE_PRIVATE_KEY" ]; then
+            echo "::error::XCVOXEL_UPDATE_KEY and XCVOXEL_UPDATE_PRIVATE_KEY must be set before tagging a release."
+            exit 1
+          fi
+          cargo xtask describe --tag "$GITHUB_REF_NAME" --channel stable \
+            --commit "${GITHUB_SHA::7}" dist
 
       - name: Create the draft
         env:

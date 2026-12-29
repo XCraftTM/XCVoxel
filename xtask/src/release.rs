@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
-use xcvoxel_core::ZipBuilder;
+use xcvoxel_core::{UpdateChannel, ZipBuilder, unix_now};
 use xcvoxel_net::{HashAlgorithm, hash_file, verify_signature};
-use xcvoxel_update::{FORMAT_VERSION, PackageKind, Release, ReleaseFile};
+use xcvoxel_update::{
+    FORMAT_VERSION, PackageKind, Release, ReleaseFile, nightly_version, short_commit,
+};
 
 use crate::TaskResult;
 
@@ -68,17 +70,73 @@ fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-pub fn describe(tag: &str, folder: &Path) -> TaskResult {
-    if tag != format!("v{VERSION}") {
-        return Err(format!("the tag is {tag}, but this is version {VERSION}").into());
-    }
+pub struct DescribeOptions {
+    pub tag: String,
+    pub channel: String,
+    pub version: Option<String>,
+    pub commit: Option<String>,
+    pub notes_file: Option<PathBuf>,
+    pub repository: Option<String>,
+    pub folder: PathBuf,
+}
+
+pub fn print_nightly_version(commit: &str) -> TaskResult {
+    println!("{}", nightly_version(VERSION, unix_now(), commit)?);
+    Ok(())
+}
+
+pub fn describe(options: DescribeOptions) -> TaskResult {
+    let channel = match options.channel.trim().to_ascii_lowercase().as_str() {
+        "stable" => UpdateChannel::Stable,
+        "nightly" => UpdateChannel::Nightly,
+        other => return Err(format!("unknown update channel: {other}").into()),
+    };
+    let commit = options.commit.as_deref().map(short_commit).filter(|c| !c.is_empty());
+    let now = unix_now();
+    let version = match channel {
+        UpdateChannel::Stable => {
+            if options.tag != format!("v{VERSION}") {
+                return Err(
+                    format!("the tag is {}, but this is version {VERSION}", options.tag).into()
+                );
+            }
+            options.version.unwrap_or_else(|| VERSION.to_string())
+        }
+        UpdateChannel::Nightly => match options.version {
+            Some(v) => v,
+            None => {
+                let commit =
+                    commit.as_deref().ok_or("nightly release needs --version or --commit")?;
+                nightly_version(VERSION, now, commit)?.to_string()
+            }
+        },
+    };
+    let notes = match &options.notes_file {
+        Some(path) => fs::read_to_string(path)?.trim().to_string(),
+        None if channel == UpdateChannel::Stable => current_notes()?,
+        None => match &commit {
+            Some(sha) => format!("Nightly build from commit `{sha}`."),
+            None => "Nightly build.".to_string(),
+        },
+    };
     let key =
         read_key(&std::env::var(PRIVATE_KEY).map_err(|_| format!("{PRIVATE_KEY} is not set"))?)?;
     let expected = std::env::var(PUBLIC_KEY).unwrap_or_default();
     if expected.trim() != public_key(&key) {
         return Err(format!("{PRIVATE_KEY} does not belong to {PUBLIC_KEY}").into());
     }
-    write_description(tag, folder, &key, current_notes()?)
+    let repository = options.repository.as_deref().unwrap_or(REPOSITORY).trim_end_matches('/');
+    write_description(
+        repository,
+        &options.tag,
+        &options.folder,
+        &key,
+        channel,
+        &version,
+        commit,
+        Some(now),
+        notes,
+    )
 }
 
 pub fn print_notes() -> TaskResult {
@@ -91,7 +149,18 @@ fn current_notes() -> TaskResult<String> {
     Ok(notes(&changelog, VERSION).ok_or("the changelog has no text for this version")?)
 }
 
-fn write_description(tag: &str, folder: &Path, key: &SigningKey, notes: String) -> TaskResult {
+#[allow(clippy::too_many_arguments)]
+fn write_description(
+    repository: &str,
+    tag: &str,
+    folder: &Path,
+    key: &SigningKey,
+    channel: UpdateChannel,
+    version: &str,
+    commit: Option<String>,
+    published_at: Option<i64>,
+    notes: String,
+) -> TaskResult {
     let mut files = Vec::new();
     for (name, path) in xcvoxel_core::list_files(folder)? {
         let Some((kind, targets)) = recognize(&name) else {
@@ -101,7 +170,7 @@ fn write_description(tag: &str, folder: &Path, key: &SigningKey, notes: String) 
         files.push(ReleaseFile {
             kind,
             targets,
-            url: format!("{REPOSITORY}/releases/download/{tag}/{name}"),
+            url: format!("{repository}/releases/download/{tag}/{name}"),
             size: fs::metadata(&path)?.len(),
             sha256: hash_file(&path, HashAlgorithm::Sha256)?,
             name,
@@ -112,9 +181,12 @@ fn write_description(tag: &str, folder: &Path, key: &SigningKey, notes: String) 
     }
     let release = Release {
         format_version: FORMAT_VERSION,
-        version: tag.trim_start_matches('v').parse()?,
+        version: version.trim_start_matches('v').parse()?,
+        channel,
+        commit,
+        published_at,
         notes,
-        page: format!("{REPOSITORY}/releases/tag/{tag}"),
+        page: format!("{repository}/releases/tag/{tag}"),
         files,
     };
     let raw = serde_json::to_vec_pretty(&release)?;
@@ -167,6 +239,8 @@ mod tests {
         };
         for (name, expected) in [
             ("XCVoxel_1.0.0_x64-setup.exe", Some("Installer windows-x86_64")),
+            ("xcvoxel_nightly_24b0a78_x64-setup.exe", Some("Installer windows-x86_64")),
+            ("xcvoxel_nightly_24b0a78_arm64_portable.zip", Some("Portable windows-aarch64")),
             ("XCVoxel_1.0.0_windows-x64_portable.zip", Some("Portable windows-x86_64")),
             ("xcvoxel_1.0.0_x86_64.AppImage", Some("AppImage linux-x86_64")),
             ("XCVoxel_1.0.0_universal.app.zip", Some("MacApp macos-x86_64+macos-aarch64")),
@@ -198,16 +272,48 @@ mod tests {
         fs::create_dir(&folder).expect("dir");
         fs::write(folder.join("XCVoxel_1.0.0_x64-setup.exe"), "program").expect("write");
         fs::write(folder.join("notes.txt"), "ignored").expect("write");
-        write_description("v1.0.0", &folder, &key, "- New".into()).expect("describe");
+        write_description(
+            REPOSITORY,
+            "v1.0.0",
+            &folder,
+            &key,
+            UpdateChannel::Stable,
+            "1.0.0",
+            Some("24b0a78".into()),
+            Some(1_798_531_200),
+            "- New".into(),
+        )
+        .expect("describe");
 
         let raw = fs::read(folder.join("update.json")).expect("read");
         let signature = fs::read_to_string(folder.join("update.json.sig")).expect("read");
         verify_signature(&public_key(&key), &signature, &raw).expect("signed");
         let release = Release::parse(&raw).expect("valid");
         assert_eq!((release.version.to_string(), release.files.len()), ("1.0.0".into(), 1));
+        assert_eq!(release.channel, UpdateChannel::Stable);
+        assert_eq!(release.commit.as_deref(), Some("24b0a78"));
         assert_eq!(release.files[0].size, 7);
         assert!(
             release.files[0].url.ends_with("/releases/download/v1.0.0/XCVoxel_1.0.0_x64-setup.exe")
         );
+
+        let nightly_ver = nightly_version("0.1.0", 1_798_531_200, "24b0a789abcdef").unwrap();
+        write_description(
+            REPOSITORY,
+            "nightly",
+            &folder,
+            &key,
+            UpdateChannel::Nightly,
+            &nightly_ver.to_string(),
+            Some("24b0a78".into()),
+            Some(1_798_531_200),
+            "Nightly".into(),
+        )
+        .expect("nightly describe");
+        let nightly = Release::parse(&fs::read(folder.join("update.json")).unwrap()).unwrap();
+        assert_eq!(nightly.channel, UpdateChannel::Nightly);
+        assert_eq!(nightly.version.to_string(), "0.1.0-nightly.20261229+24b0a78");
+        assert_eq!(nightly.commit.as_deref(), Some("24b0a78"));
+        assert!(nightly.page.ends_with("/releases/tag/nightly"));
     }
 }

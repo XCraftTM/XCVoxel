@@ -1,0 +1,292 @@
+name: Nightly
+
+# Builds rolling Nightly packages from `main` and publishes them to the `nightly` GitHub
+# Pre-release with a signed `update.json` manifest.
+#
+# Version format: `<base>-nightly.<YYYYMMDD>+<short-sha>` (e.g. `0.1.0-nightly.20261229+24b0a78`).
+# Setup: packaging/README.md
+
+on:
+  schedule:
+    # Daily at 03:00 UTC (skipped automatically if `main` has no new commits since the last nightly).
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: Systems to build nightly packages for
+        default: '["windows-latest", "windows-11-arm", "ubuntu-22.04", "ubuntu-22.04-arm", "macos-latest"]'
+      force:
+        description: Build even if main has no new commits since the last nightly
+        type: boolean
+        default: true
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  XCVOXEL_BUILD_CHANNEL: nightly
+  XCVOXEL_UPDATE_KEY: ${{ vars.XCVOXEL_UPDATE_KEY }}
+  XCVOXEL_UPDATE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/update.json
+  XCVOXEL_NIGHTLY_UPDATE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/nightly/update.json
+
+jobs:
+  prepare:
+    name: Prepare nightly metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      commit: ${{ steps.meta.outputs.commit }}
+      version: ${{ steps.meta.outputs.version }}
+      timestamp: ${{ steps.meta.outputs.timestamp }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compute version and check for new commits
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit="${GITHUB_SHA::7}"
+          timestamp="$(date -u +%s)"
+          version="$(cargo xtask nightly-version --commit "$commit")"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "timestamp=$timestamp" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Scheduled nightlies stay dormant until the signing key is configured in repo variables.
+          if [ -z "$XCVOXEL_UPDATE_KEY" ]; then
+            echo "XCVOXEL_UPDATE_KEY is not configured yet; skipping scheduled nightly."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # On scheduled runs, skip rebuilding if the `nightly` tag already points to HEAD.
+          last_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/nightly" --jq '.object.sha' 2>/dev/null || true)"
+          if [ "$last_sha" = "$GITHUB_SHA" ]; then
+            echo "No new commits since the last nightly ($commit); skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  packages:
+    name: Nightly (${{ matrix.os }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.systems || '["windows-latest", "windows-11-arm", "ubuntu-22.04", "ubuntu-22.04-arm", "macos-latest"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      XCVOXEL_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+      XCVOXEL_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
+      XCVOXEL_BUILD_TIMESTAMP: ${{ needs.prepare.outputs.timestamp }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libvulkan-dev libfuse2
+
+      - name: Install packaging tools
+        run: cargo install cargo-packager --version 0.11.8 --locked
+
+      - name: Collect license texts and arch
+        run: |
+          mkdir -p dist
+          cargo xtask licenses dist/LICENSES.txt
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Windows-ARM64) arch=arm64 ;;
+            Windows-*) arch=x64 ;;
+            *-ARM64) arch=aarch64 ;;
+            *) arch=x86_64 ;;
+          esac
+          echo "ARCH=$arch" >> "$GITHUB_ENV"
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli
+          cargo packager --release --formats nsis --packages xcvoxel-ui
+          # Include the commit ID in filenames so rolling updates never collide with active downloads.
+          for exe in dist/*-setup.exe; do
+            mv "$exe" "dist/xcvoxel_nightly_${XCVOXEL_BUILD_COMMIT}_${ARCH}-setup.exe"
+          done
+          cargo xtask portable --programs target/release \
+            --with LICENSE --with THIRD_PARTY_NOTICES.md --with dist/LICENSES.txt \
+            "dist/xcvoxel_nightly_${XCVOXEL_BUILD_COMMIT}_${ARCH}_portable.zip"
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli
+          tools=~/.cache/.cargo-packager/AppImage
+          source=https://github.com/tauri-apps/binary-releases/releases/download/apprun-old
+          curl -sSfL --create-dirs -o "$tools/AppRun-${ARCH}" "$source/AppRun-${ARCH}"
+          chmod 755 "$tools/AppRun-${ARCH}"
+          cargo packager --release --formats appimage --packages xcvoxel-ui
+          for img in dist/*.AppImage; do
+            mv "$img" "dist/xcvoxel_nightly_${XCVOXEL_BUILD_COMMIT}_${ARCH}.AppImage"
+          done
+
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli --target "$target"
+          done
+          both=target/universal-apple-darwin/release
+          mkdir -p "$both"
+          for program in xcvoxel xcvoxel-cli; do
+            lipo -create -output "$both/$program" \
+              "target/aarch64-apple-darwin/release/$program" \
+              "target/x86_64-apple-darwin/release/$program"
+            codesign --force -s - "$both/$program"
+          done
+          cargo packager --release --formats app,dmg --packages xcvoxel-ui \
+            --target universal-apple-darwin
+          cargo xtask mac-update dist/XCVoxel.app \
+            "dist/xcvoxel_nightly_${XCVOXEL_BUILD_COMMIT}_universal.app.zip"
+          for dmg in dist/*.dmg; do
+            mv "$dmg" "dist/xcvoxel_nightly_${XCVOXEL_BUILD_COMMIT}_universal.dmg"
+          done
+          codesign --verify --deep --strict dist/XCVoxel.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.AppImage
+            dist/*.dmg
+
+  publish:
+    name: Publish nightly pre-release
+    needs: [prepare, packages]
+    if: needs.prepare.outputs.should_build == 'true' && vars.XCVOXEL_UPDATE_KEY != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Build nightly notes
+        run: |
+          last_stable="$(git tag -l 'v*' --sort=-v:refname | head -n 1)"
+          {
+            echo "Automated nightly build from \`main\` commit \`${COMMIT}\` (\`${VERSION}\`)."
+            echo ""
+            echo "### Recent changes"
+            if [ -n "$last_stable" ]; then
+              git log "${last_stable}..HEAD" --pretty=format:'- %s (`%h`)' -n 25
+            else
+              git log -n 20 --pretty=format:'- %s (`%h`)'
+            fi
+            echo ""
+          } > notes.md
+
+      - name: Sign nightly update manifest
+        env:
+          XCVOXEL_UPDATE_PRIVATE_KEY: ${{ secrets.XCVOXEL_UPDATE_PRIVATE_KEY }}
+        run: |
+          if [ -z "$XCVOXEL_UPDATE_PRIVATE_KEY" ]; then
+            echo "::error::XCVOXEL_UPDATE_PRIVATE_KEY secret is missing."
+            exit 1
+          fi
+          cargo xtask describe --tag nightly --channel nightly \
+            --version "$VERSION" --commit "$COMMIT" --notes-file notes.md dist
+
+      - name: Publish rolling nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          title="XCVoxel Nightly (${VERSION})"
+
+          if ! gh release view nightly >/dev/null 2>&1; then
+            gh release create nightly --prerelease --target "$GITHUB_SHA" \
+              --title "$title" --notes-file notes.md dist/*
+            exit 0
+          fi
+
+          # Collect old package assets before uploading new ones.
+          old_assets="$(gh release view nightly --json assets --jq '.assets[].name' | \
+            grep -v -E '^(update\.json|update\.json\.sig|SHA256SUMS\.txt)$' || true)"
+
+          # 1. Move the `nightly` tag to the built commit and upload new binary packages first.
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
+            -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          new_binaries=()
+          for file in dist/*; do
+            base="$(basename "$file")"
+            case "$base" in
+              update.json|update.json.sig|SHA256SUMS.txt) ;;
+              *) new_binaries+=("$file") ;;
+            esac
+          done
+          if [ "${#new_binaries[@]}" -gt 0 ]; then
+            gh release upload nightly --clobber "${new_binaries[@]}"
+          fi
+
+          # 2. Upload signed manifest + checksums AFTER all binaries are reachable.
+          meta=()
+          for f in dist/SHA256SUMS.txt dist/update.json.sig dist/update.json; do
+            [ -f "$f" ] && meta+=("$f")
+          done
+          gh release upload nightly --clobber "${meta[@]}"
+
+          # 3. Update release metadata and delete superseded binary assets.
+          gh release edit nightly --prerelease --title "$title" --notes-file notes.md
+          for asset in $old_assets; do
+            if [ ! -f "dist/$asset" ]; then
+              gh release delete-asset nightly "$asset" --yes || true
+            fi
+          done

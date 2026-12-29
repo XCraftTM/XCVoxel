@@ -38,12 +38,32 @@ enum Task {
     MacUpdate { app: PathBuf, target: PathBuf },
     /// Print what the changelog says about this version.
     Notes,
+    /// Print the SemVer nightly version string for a commit ID (`0.1.0-nightly.YYYYMMDD+sha`).
+    NightlyVersion {
+        #[arg(long)]
+        commit: String,
+    },
     /// Describe the packages in a folder for the updater and sign the description with the key
     /// in XCVOXEL_UPDATE_PRIVATE_KEY.
     Describe {
-        /// Tag of the release, like v1.2.0.
+        /// Tag of the release, like `v1.2.0` or `nightly`.
         #[arg(long)]
         tag: String,
+        /// Release channel (`stable` or `nightly`).
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        /// Explicit SemVer version (required for nightly when not derived from `--commit`).
+        #[arg(long)]
+        version: Option<String>,
+        /// Short Git commit ID included in the release manifest.
+        #[arg(long)]
+        commit: Option<String>,
+        /// Markdown file with release notes instead of reading `CHANGELOG.md`.
+        #[arg(long)]
+        notes_file: Option<PathBuf>,
+        /// Base repository URL used for package and release page links.
+        #[arg(long)]
+        repository: Option<String>,
         folder: PathBuf,
     },
 }
@@ -55,7 +75,18 @@ fn main() -> ExitCode {
         Task::Portable { programs, with, target } => release::portable(&programs, &with, &target),
         Task::MacUpdate { app, target } => release::mac_update(&app, &target),
         Task::Notes => release::print_notes(),
-        Task::Describe { tag, folder } => release::describe(&tag, &folder),
+        Task::NightlyVersion { commit } => release::print_nightly_version(&commit),
+        Task::Describe { tag, channel, version, commit, notes_file, repository, folder } => {
+            release::describe(release::DescribeOptions {
+                tag,
+                channel,
+                version,
+                commit,
+                notes_file,
+                repository,
+                folder,
+            })
+        }
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
