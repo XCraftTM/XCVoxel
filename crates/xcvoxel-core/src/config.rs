@@ -58,11 +58,13 @@ pub struct DiscoverConfig {
     pub layouts: BTreeMap<String, LibraryLayout>,
     /// Filters for what the user never wants to see, such as telemetry.
     pub without: Vec<String>,
+    /// Hide projects that are already installed in the target instance.
+    pub hide_installed: bool,
 }
 
 impl Default for DiscoverConfig {
     fn default() -> Self {
-        Self { per_page: 20, layouts: BTreeMap::new(), without: Vec::new() }
+        Self { per_page: 20, layouts: BTreeMap::new(), without: Vec::new(), hide_installed: false }
     }
 }
 

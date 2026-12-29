@@ -233,7 +233,19 @@ impl DiscoverPage {
             let body = Some(state.t(body));
             return empty_state(icon, state.t(title), body, None, p).into_any_element();
         }
+        let visible = self.visible_hits(state);
+        if visible.is_empty() {
+            return empty_state(
+                IconName::Check,
+                state.t("discover.all_installed"),
+                Some(state.t("discover.all_installed_body")),
+                None,
+                p,
+            )
+            .into_any_element();
+        }
         let shape = self.shape(state, window);
+        let row_count = visible.len().div_ceil(shape.columns);
         div()
             .id("results")
             .role(Role::ListBox)
@@ -248,10 +260,12 @@ impl DiscoverPage {
             .child(
                 uniform_list(
                     if shape.is_grid { "cards" } else { "rows" },
-                    results.hits.len().div_ceil(shape.columns),
+                    row_count,
                     cx.processor(move |this, range: Range<usize>, window, cx| {
                         let at = this.keys.highlighted(window);
-                        range.map(|line| this.line(line, shape, at, cx)).collect::<Vec<_>>()
+                        range
+                            .map(|line| this.line(line, &visible, shape, at, cx))
+                            .collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
@@ -328,7 +342,8 @@ impl DiscoverPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.keys.press(event, self.hits().len(), columns, window, cx) {
+        let count = self.visible_hits(&self.shell.read(cx).state).len();
+        match self.keys.press(event, count, columns, window, cx) {
             Some(ListKey::Moved(ix)) => {
                 self.scroll.scroll_to_item(ix / columns, ScrollStrategy::Nearest);
                 self.look_ahead(Some(ix), cx);
@@ -353,18 +368,48 @@ impl DiscoverPage {
         self.results.as_ref().map_or(&[], |results| &results.hits)
     }
 
-    fn line(&self, line: usize, shape: Shape, at: Option<usize>, cx: &Context<Self>) -> AnyElement {
+    fn hiding_installed(&self, state: &LauncherState) -> bool {
+        self.instance(state).is_some() && state.config.discover.hide_installed
+    }
+
+    /// Indices into [`Self::hits`] that are currently shown.
+    fn visible_hits(&self, state: &LauncherState) -> Vec<usize> {
+        let hide = self.hiding_installed(state);
+        self.hits()
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| !hide || !self.is_installed(hit))
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
+    fn visible_hit(&self, pos: usize, state: &LauncherState) -> Option<&SearchHit> {
+        let hit_ix = self.visible_hits(state).get(pos).copied()?;
+        self.hits().get(hit_ix)
+    }
+
+    fn line(
+        &self,
+        line: usize,
+        visible: &[usize],
+        shape: Shape,
+        at: Option<usize>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let state = &self.shell.read(cx).state;
-        let hits = self.hits().iter().enumerate();
-        let entries: Vec<_> = hits
+        let hits = self.hits();
+        let entries: Vec<_> = visible
+            .iter()
+            .enumerate()
             .skip(line * shape.columns)
             .take(shape.columns)
-            .map(|(ix, hit)| {
-                let entry = self.entry(ix, hit, at == Some(ix), state, cx);
-                match shape.is_grid {
-                    true => self.card(entry, ix, hit, shape, state, cx),
-                    false => self.row(entry, ix, hit, shape, state, cx),
-                }
+            .filter_map(|(pos, &hit_ix)| {
+                let hit = hits.get(hit_ix)?;
+                let entry = self.entry(pos, hit, at == Some(pos), state, cx);
+                Some(match shape.is_grid {
+                    true => self.card(entry, pos, hit, shape, state, cx),
+                    false => self.row(entry, pos, hit, shape, state, cx),
+                })
             })
             .collect();
         let entries = div()
@@ -395,13 +440,13 @@ impl DiscoverPage {
     fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.keys.set(Some(ix));
         cx.notify();
-        let Some(hit) = self.hits().get(ix) else {
+        let Some(hit) = self.visible_hit(ix, &self.shell.read(cx).state).cloned() else {
             return;
         };
         if !can_pick(hit.project.content_type) {
             self.open(ix, cx);
-        } else if !self.is_installed(hit) {
-            let (instance, project) = (self.shown.instance.clone(), hit.project.clone());
+        } else if !self.is_installed(&hit) {
+            let (instance, project) = (self.shown.instance.clone(), hit.project);
             self.shell.update(cx, |shell, cx| {
                 shell.state.toggle_picked(instance.as_deref(), project);
                 cx.notify();
@@ -411,7 +456,9 @@ impl DiscoverPage {
 
     fn open(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.keys.set(Some(ix));
-        let Some(project) = self.hits().get(ix).map(|hit| hit.project.clone()) else {
+        let Some(project) =
+            self.visible_hit(ix, &self.shell.read(cx).state).map(|hit| hit.project.clone())
+        else {
             return;
         };
         let browse = self.shown.clone();
@@ -425,7 +472,8 @@ impl DiscoverPage {
     /// Load the page of a project soon, so that it is there with the click.
     fn look_ahead(&mut self, ix: Option<usize>, cx: &Context<Self>) {
         let launcher = backend::launcher(cx);
-        let project = ix.and_then(|ix| self.hits().get(ix)).map(|hit| &hit.project);
+        let state = &self.shell.read(cx).state;
+        let project = ix.and_then(|ix| self.visible_hit(ix, state)).map(|hit| &hit.project);
         self.ahead = project.map(|project| {
             let (store, id) = (project.store_id.clone(), project.id.clone());
             backend::start(cx, async move {
@@ -727,9 +775,21 @@ impl DiscoverPage {
         let picked = state.picked(instance);
         let results = self.results.as_ref();
         let left = if picked.is_empty() {
+            let hidden = results.map_or(0, |found| {
+                if self.hiding_installed(state) {
+                    found.hits.iter().filter(|hit| self.is_installed(hit)).count()
+                } else {
+                    0
+                }
+            });
             let total = results.map(|found| {
                 let total: usize = found.stores.iter().map(|store| store.total).sum();
-                state.tf("discover.total", &[("n", &format::exact(total as u64))])
+                let base = state.tf("discover.total", &[("n", &format::exact(total as u64))]);
+                if hidden > 0 {
+                    format!("{base} · {}", state.tn("discover.hidden_installed", hidden)).into()
+                } else {
+                    base
+                }
             });
             hint(total.unwrap_or_default(), p).into_any_element()
         } else {

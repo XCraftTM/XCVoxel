@@ -8,7 +8,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, SharedString, div};
+use gpui_kit::{AnyElement, Context, FontWeight, ScrollStrategy, SharedString, div};
 use xcvoxel_core::{ContentType, LoaderKind};
 use xcvoxel_store::{FilterKind, ProjectSummary, SearchQuery, SortBy};
 
@@ -16,8 +16,8 @@ use super::{DiscoverPage, TYPING_PAUSE, releases};
 use crate::assets::instance_icon;
 use crate::backend;
 use crate::components::{
-    button, card, hint, icon_button, icon_plate, list_item, pressable, remote_icon, small_icon,
-    store_icon, u,
+    button, card, checkbox, hint, icon_button, icon_plate, list_item, pressable, remote_icon,
+    small_icon, store_icon, u,
 };
 use crate::skeleton;
 use crate::state::LauncherState;
@@ -550,6 +550,31 @@ impl DiscoverPage {
         )
     }
 
+    /// Hide projects that are already installed in the target instance.
+    fn hide_installed_toggle(
+        &self,
+        state: &LauncherState,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        self.instance(state)?;
+        Some(
+            checkbox("hide-installed")
+                .label(state.t("filter.hide_installed"))
+                .checked(state.config.discover.hide_installed)
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.shell.update(cx, |shell, _| {
+                        shell.state.config.discover.hide_installed = on;
+                        shell.state.save_config();
+                    });
+                    this.keys.set(None);
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn filter_panel(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         let group = |kind, ways| self.store_group(kind, ways, state, cx);
@@ -557,6 +582,7 @@ impl DiscoverPage {
         let free = target.is_none();
         let first = [
             target,
+            self.hide_installed_toggle(state, cx),
             self.stores(state, cx),
             free.then(|| self.versions(state, cx)).flatten(),
             free.then(|| self.loaders(state, cx)).flatten(),

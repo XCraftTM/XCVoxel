@@ -27,9 +27,7 @@ use crate::dialogs;
 use crate::motion;
 use crate::plates::Backdrop;
 use crate::shell::XcVoxelShell;
-use crate::state::{
-    ActiveTask, InstanceRunState, InstanceTab, LauncherState, LibrarySection, Page,
-};
+use crate::state::{ActiveTask, InstanceRunState, LauncherState, LibrarySection, Page};
 use crate::views::instance_actions::{
     categories, instance_menu, pin_look, play_button, running_since,
 };
@@ -385,7 +383,7 @@ fn continue_panel(
         )
         .child(div().relative().flex_none().child(play_button(state, inst, &cx.entity())))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_instance(&id, InstanceTab::Overview, cx);
+            this.open_instance_default(&id, cx);
         }));
     instance_menu(&cx.entity(), &inst.id).on(panel).into_any_element()
 }

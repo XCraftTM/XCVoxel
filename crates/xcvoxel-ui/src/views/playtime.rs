@@ -16,7 +16,7 @@ use crate::components::{
     section_title, segmented, title_link, u,
 };
 use crate::shell::XcVoxelShell;
-use crate::state::{InstanceTab, LauncherState};
+use crate::state::LauncherState;
 use crate::views::screenshots::MONTHS;
 
 const CHART_HEIGHT: f32 = 180.0;
@@ -261,7 +261,7 @@ impl PlaytimePage {
                 move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.shell.update(cx, |shell, cx| {
-                        shell.open_instance(&for_title, InstanceTab::Overview, cx);
+                        shell.open_instance_default(&for_title, cx);
                     });
                 },
             ));

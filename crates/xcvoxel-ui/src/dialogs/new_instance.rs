@@ -10,7 +10,7 @@ use xcvoxel_core::{DEFAULT_GROUP_NAME, LoaderKind};
 use super::{form_body, form_footer, look};
 use crate::components::{choice, icon_plate, labeled_input, pressable, u};
 use crate::shell::XcVoxelShell;
-use crate::state::{InstanceTab, LauncherState};
+use crate::state::LauncherState;
 use crate::views::version_picker::{VersionPicked, VersionPicker};
 
 struct NewInstanceForm {
@@ -98,7 +98,7 @@ impl NewInstanceForm {
         };
         self.shell.update(cx, |shell, cx| {
             if let Some(inst) = shell.state.create_instance(new) {
-                shell.open_instance(&inst.id, InstanceTab::Overview, cx);
+                shell.open_instance_default(&inst.id, cx);
             }
             cx.notify();
         });

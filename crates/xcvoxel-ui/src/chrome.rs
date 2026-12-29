@@ -135,13 +135,12 @@ fn crumbs(state: &LauncherState) -> Vec<(SharedString, Page)> {
     let named = |label: &str| (state.t(label), page.clone());
     let instance = |id: &str, tab: InstanceTab| {
         let name = state.instance(id).map(|inst| inst.name.clone()).unwrap_or_default();
-        let overview = (name.into(), Page::Instance(id.to_string(), InstanceTab::Overview));
+        let home = (name.into(), Page::Instance(id.to_string(), state.default_instance_tab(id)));
         let label = match tab {
-            InstanceTab::Overview => return vec![overview],
             InstanceTab::Content(kind) => kind_label(kind),
             tab => tab_label(tab),
         };
-        vec![overview, (state.t(label), Page::Instance(id.to_string(), tab))]
+        vec![home, (state.t(label), Page::Instance(id.to_string(), tab))]
     };
     let discover = |browse: &Browse| {
         let mut crumbs = match &browse.instance {
@@ -227,7 +226,7 @@ fn activity(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> Vec<AnyElem
         pills.push(
             pill(SharedString::from(format!("activity-{id}")), indicator, label, p)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_instance(&id, InstanceTab::Overview, cx);
+                    this.open_instance_default(&id, cx);
                 }))
                 .into_any_element(),
         );
@@ -343,7 +342,7 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_instance(&id, InstanceTab::Overview, cx);
+                    this.open_instance_default(&id, cx);
                 }));
             menu.on(pin).into_any_element()
         })

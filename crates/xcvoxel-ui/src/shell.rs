@@ -320,7 +320,7 @@ impl XcVoxelShell {
             match backend::launcher(cx).find_instance(&name) {
                 Ok(inst) => {
                     // Its page shows how far the start is.
-                    self.open_instance(&inst.id, InstanceTab::Overview, cx);
+                    self.open_instance_default(&inst.id, cx);
                     let quick_play = request.quick_play;
                     self.play(LaunchRequest { quick_play, ..LaunchRequest::new(inst.id) }, cx);
                 }
@@ -426,6 +426,11 @@ impl XcVoxelShell {
 
     pub fn open_instance(&mut self, id: &str, tab: InstanceTab, cx: &mut Context<Self>) {
         self.open_page(Page::Instance(id.to_string(), tab), cx);
+    }
+
+    pub fn open_instance_default(&mut self, id: &str, cx: &mut Context<Self>) {
+        let tab = self.state.default_instance_tab(id);
+        self.open_instance(id, tab, cx);
     }
 
     /// Browse the stores, for example for mods that fit an instance.
@@ -910,7 +915,7 @@ impl XcVoxelShell {
     pub fn click_instance(&mut self, id: &str, click: &ClickEvent, cx: &mut Context<Self>) {
         let held = click.modifiers();
         if self.state.marked.is_empty() && !held.shift && !held.secondary(cx) {
-            self.open_instance(id, InstanceTab::Overview, cx);
+            self.open_instance_default(id, cx);
         } else {
             self.state.mark_instance(id, held.shift);
             cx.notify();
@@ -1899,7 +1904,7 @@ impl XcVoxelShell {
                 }
                 let log = Page::Instance(id.to_string(), InstanceTab::Log);
                 if options.log.close_on_quit && *self.state.page() == log {
-                    self.open_instance(id, InstanceTab::Overview, cx);
+                    self.open_instance_default(id, cx);
                 }
                 if options.window.quit_launcher && self.jobs.is_empty() {
                     cx.defer(main_window::quit_after_game);

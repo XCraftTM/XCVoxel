@@ -13,7 +13,7 @@ use xcvoxel_launch::QuickPlay;
 use crate::components::{Menu, MenuItem, button, dot, exact_time, small_icon, u};
 use crate::dialogs;
 use crate::shell::XcVoxelShell;
-use crate::state::{InstanceRunState, InstanceTab, LauncherState, Page};
+use crate::state::{InstanceRunState, LauncherState, Page};
 use crate::views::worlds::supports_quick_play;
 
 /// Large labeled button: Play, a spinner while preparing, or Stop.
@@ -211,9 +211,10 @@ fn instance_actions(
             }),
         ))
         .when(!is_open, |menu| {
-            menu.item(item(open_label, IconName::PanelTop).on_click(on_shell(
-                |shell, id, _, cx| shell.open_instance(id, InstanceTab::Overview, cx),
-            )))
+            menu.item(
+                item(open_label, IconName::PanelTop)
+                    .on_click(on_shell(|shell, id, _, cx| shell.open_instance_default(id, cx))),
+            )
         })
         .separator()
         .item(item(pin_label, pin_icon).on_click(on_shell(|shell, id, _, cx| {

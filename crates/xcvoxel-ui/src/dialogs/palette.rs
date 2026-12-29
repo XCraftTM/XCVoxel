@@ -85,7 +85,10 @@ fn pages(state: &LauncherState, all: bool) -> Vec<Entry> {
     ];
     if all {
         entries.extend(state.instances.iter().map(|inst| Entry {
-            target: Target::Page(Page::Instance(inst.id.clone(), InstanceTab::Overview)),
+            target: Target::Page(Page::Instance(
+                inst.id.clone(),
+                InstanceTab::default_for(inst.loader),
+            )),
             label: inst.name.clone().into(),
             icon: IconName::Box,
         }));
@@ -115,7 +118,7 @@ fn go(shell: &Entity<XcVoxelShell>, target: Target, window: &mut Window, cx: &mu
         Target::ImportLauncher => import::open(shell, window, cx),
         Target::Play(id) => {
             shell.update(cx, |shell, cx| {
-                shell.open_instance(&id, InstanceTab::Overview, cx);
+                shell.open_instance_default(&id, cx);
                 shell.play_instance(&id, cx);
             });
         }

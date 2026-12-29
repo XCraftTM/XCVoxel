@@ -11,9 +11,9 @@ use xcvoxel_app::{
 use xcvoxel_auth::{APP_NOT_APPROVED, AccountRecord, DeviceCodePrompt, NO_LICENSE, NO_PLAYER_NAME};
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, DEFAULT_SYNC_PROFILE_ID, GameOptions, GraphicsBackend,
-    InstanceGroupRecord, InstanceRecord, LauncherConfig, LauncherPaths, LocalSyncConfig,
-    LocaleRegistry, StoreConfigRecord, SyncProfile, ThemeManifest, ThemeRegistry, UpdateChannel,
-    local_time, unix_now,
+    InstanceGroupRecord, InstanceRecord, LauncherConfig, LauncherPaths, LoaderKind,
+    LocalSyncConfig, LocaleRegistry, StoreConfigRecord, SyncProfile, ThemeManifest, ThemeRegistry,
+    UpdateChannel, local_time, unix_now,
 };
 use xcvoxel_db::DbResult;
 use xcvoxel_instance::{ContentKind, InstanceSettings};
@@ -42,12 +42,20 @@ pub enum Page {
 }
 
 impl InstanceTab {
+    /// First tab shown when opening an instance.
+    pub fn default_for(loader: LoaderKind) -> Self {
+        match loader {
+            LoaderKind::Vanilla => Self::Content(ContentKind::ResourcePack),
+            _ => Self::Content(ContentKind::Mod),
+        }
+    }
+
     /// Where an instance shows content of this type.
     pub fn with(content: ContentType) -> Self {
         match ContentKind::from_content_type(content) {
             Some(kind) => Self::Content(kind),
             None if content == ContentType::World => Self::Worlds,
-            None => Self::Overview,
+            None => Self::Content(ContentKind::Mod),
         }
     }
 }
@@ -69,7 +77,6 @@ pub struct Browse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceTab {
-    Overview,
     Content(ContentKind),
     Worlds,
     Screenshots,
@@ -704,6 +711,12 @@ impl LauncherState {
         self.instances.iter().find(|i| i.id == id)
     }
 
+    /// Default tab to open for this instance (Mods for modded, Resource packs for Vanilla).
+    pub fn default_instance_tab(&self, id: &str) -> InstanceTab {
+        let loader = self.instance(id).map_or(LoaderKind::Fabric, |inst| inst.loader);
+        InstanceTab::default_for(loader)
+    }
+
     pub fn run(&self, id: &str) -> Option<&InstanceRunState> {
         self.runs.get(id)
     }
@@ -1305,7 +1318,7 @@ pub mod tests {
         let (_tmp, mut state) = state();
         let id = create(&mut state, "One", "26.3", "");
         state.navigate(Page::Skins);
-        state.navigate(Page::Instance(id.clone(), InstanceTab::Overview));
+        state.navigate(Page::Instance(id.clone(), InstanceTab::Content(ContentKind::Mod)));
         let browse = Browse { content: ContentType::Mod, instance: Some(id.clone()) };
         state.navigate(Page::Discover(browse));
         state.launcher.db().delete_instance(&id).expect("delete");
@@ -1318,13 +1331,13 @@ pub mod tests {
     fn pages_go_back_and_forward_like_in_a_browser() {
         let (_tmp, mut state) = state();
         let id = create(&mut state, "One", "26.3", "");
-        let [overview, log] =
-            [InstanceTab::Overview, InstanceTab::Log].map(|tab| Page::Instance(id.clone(), tab));
-        state.navigate(overview.clone());
+        let [content, log] = [InstanceTab::Content(ContentKind::Mod), InstanceTab::Log]
+            .map(|tab| Page::Instance(id.clone(), tab));
+        state.navigate(content.clone());
         state.navigate(log.clone());
         state.navigate(log);
         state.go(false);
-        assert_eq!(*state.page(), overview);
+        assert_eq!(*state.page(), content);
         assert!(state.can_go(true));
         // Another page takes the place of everything that was ahead.
         state.navigate(Page::Skins);

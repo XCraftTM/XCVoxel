@@ -23,7 +23,7 @@ picture 2-new
 click label:"Create"
 wait 2500
 picture 3-instance
-click id:instance-tabs-5
+click id:instance-tabs-4
 wait 1500
 picture 4-options
 click label:"Discover"
