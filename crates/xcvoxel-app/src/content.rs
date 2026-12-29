@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
-use xcvoxel_core::{ContentType, InstanceRecord, StoreConfigRecord};
+use xcvoxel_core::{ContentType, InstanceRecord, ModUpdateChannel, StoreConfigRecord};
 use xcvoxel_instance::content::{DISABLED_SUFFIX, detect_kind, import_file};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{
@@ -14,9 +14,9 @@ use xcvoxel_net::DownloadProgress;
 use xcvoxel_store::install::{InstallReport, download_main_file, go_back, install_items};
 use xcvoxel_store::manual::{find_downloaded, import_downloaded};
 use xcvoxel_store::{
-    ContentUpdates, InstallPlan, InstanceDirs, ManualDownload, PlannedItem, ProjectSummary, Target,
-    Unresolved, UpdateCandidate, Version, complete_origins, find_updates, plan_install,
-    plan_missing_mods,
+    ContentUpdates, InstallPlan, InstanceDirs, ManualDownload, PlannedItem, ProjectSummary,
+    ReleaseChannel, Target, Unresolved, UpdateCandidate, Version, complete_origins,
+    find_updates_with_channel, plan_install, plan_missing_mods,
 };
 
 use crate::deletion::{Deletion, delete};
@@ -311,7 +311,19 @@ impl Launcher {
         for file in left.filter_map(|item| item.tracked.as_ref()) {
             index.put(kind, file)?;
         }
-        let found = find_updates(&registry, &items, kind.content_type(), &target_of(inst)).await;
+        let min_channel = match self.config().mod_update_channel {
+            ModUpdateChannel::Release => ReleaseChannel::Release,
+            ModUpdateChannel::Beta => ReleaseChannel::Beta,
+            ModUpdateChannel::Alpha => ReleaseChannel::Alpha,
+        };
+        let found = find_updates_with_channel(
+            &registry,
+            &items,
+            kind.content_type(),
+            &target_of(inst),
+            min_channel,
+        )
+        .await;
         Ok(ContentUpdates { recognized: !changed.is_empty(), ..found })
     }
 

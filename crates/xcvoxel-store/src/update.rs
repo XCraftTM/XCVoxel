@@ -143,6 +143,17 @@ pub async fn find_updates(
     content_type: ContentType,
     target: &Target,
 ) -> ContentUpdates {
+    find_updates_with_channel(registry, items, content_type, target, ReleaseChannel::Release).await
+}
+
+/// Like [`find_updates`], accepting updates down to `min_channel` (`Release`, `Beta`, or `Alpha`).
+pub async fn find_updates_with_channel(
+    registry: &StoreRegistry,
+    items: &[ContentItem],
+    content_type: ContentType,
+    target: &Target,
+    min_channel: ReleaseChannel,
+) -> ContentUpdates {
     let mut by_store: HashMap<&str, Vec<(&ContentItem, &TrackedFile)>> = HashMap::new();
     for item in items {
         if let Some(tracked) = item.tracked.as_ref().filter(|tracked| !tracked.pinned) {
@@ -150,7 +161,8 @@ pub async fn find_updates(
         }
     }
     let checks = by_store.into_iter().map(|(store_id, files)| async move {
-        let result = check_store(registry, store_id, &files, content_type, target).await;
+        let result =
+            check_store(registry, store_id, &files, content_type, target, min_channel).await;
         (store_id, result)
     });
     let (mut updates, mut errors) = (Vec::new(), Vec::new());
@@ -233,6 +245,7 @@ async fn check_store(
     files: &[(&ContentItem, &TrackedFile)],
     content_type: ContentType,
     target: &Target,
+    min_channel: ReleaseChannel,
 ) -> StoreResult<Vec<UpdateCandidate>> {
     let store = registry.get(store_id)?;
     let mut updates = Vec::new();
@@ -246,8 +259,8 @@ async fn check_store(
                 if item.path != *path {
                     return true;
                 }
-                // A beta must not silently replace a release; the slow way below decides.
-                if version.channel < ReleaseChannel::Release && version.id != tracked.version_id {
+                // A less-stable build must not silently replace a release unless allowed by `min_channel`.
+                if version.channel < min_channel && version.id != tracked.version_id {
                     return true;
                 }
                 updates.extend(candidate(item, tracked, version.clone()));
@@ -257,13 +270,19 @@ async fn check_store(
     }
     let lookups = remaining.into_iter().map(|(item, tracked)| async move {
         let mut versions = store.versions(&tracked.project_id, content_type, target).await?;
-        // Files on a pre-release may move on to newer pre-releases.
+        // Files already on a pre-release may move on to newer pre-releases; otherwise follow `min_channel`.
         let current = versions.iter().position(|version| version.id == tracked.version_id);
-        let on_pre_release = current.is_some_and(|i| versions[i].channel < ReleaseChannel::Release);
+        let on_pre_release = current.is_some_and(|i| versions[i].channel < min_channel);
         if let Some(current) = current {
             versions.truncate(current + 1);
         }
-        let newest = if on_pre_release { versions.into_iter().next() } else { pick(versions) };
+        let newest = if on_pre_release {
+            versions.into_iter().next()
+        } else if min_channel == ReleaseChannel::Release {
+            pick(versions)
+        } else {
+            versions.iter().find(|v| v.channel >= min_channel).cloned().or_else(|| pick(versions))
+        };
         StoreResult::Ok(newest.and_then(|version| candidate(item, tracked, version)))
     });
     for result in join_all(lookups).await {
@@ -310,6 +329,7 @@ mod tests {
             path,
             enabled: true,
             size: 1,
+            modified: 0,
             meta: None,
             pack: None,
             icon: None,

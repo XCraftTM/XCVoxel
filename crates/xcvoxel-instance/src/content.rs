@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use xcvoxel_core::{ContentType, LoaderKind, ZipReader, in_parallel, safe_join};
@@ -79,6 +79,8 @@ pub struct ContentItem {
     pub path: PathBuf,
     pub enabled: bool,
     pub size: u64,
+    /// Last modification time as Unix seconds (0 if unavailable).
+    pub modified: i64,
     pub meta: Option<ModMetadata>,
     pub pack: Option<PackMetadata>,
     /// Icon copied out of the archive.
@@ -260,11 +262,15 @@ impl ContentScanner {
             }
             info
         });
+        let modified_secs = modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
         Some(ContentItem {
             kind,
             enabled: !file_name.ends_with(DISABLED_SUFFIX),
             path: path.to_path_buf(),
             size: stat.len(),
+            modified: modified_secs,
             meta: info.meta,
             pack: info.pack,
             icon: info.icon,

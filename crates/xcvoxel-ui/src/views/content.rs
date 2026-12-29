@@ -20,7 +20,7 @@ use gpui_kit::{
     uniform_list,
 };
 use xcvoxel_app::Launcher;
-use xcvoxel_core::{ContentType, InstanceRecord, LoaderKind};
+use xcvoxel_core::{ContentSort, ContentType, InstanceRecord, LoaderKind, ModUpdateChannel};
 use xcvoxel_instance::content::{ContentProblem, find_problems, set_enabled};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{ContentIndex, ContentItem, ContentKind, TrackedFile};
@@ -30,10 +30,10 @@ use crate::backend;
 use crate::components::{
     Disableable as _, ListScroll as _, Menu, MenuItem, NeedsInternet as _, bar, button, choice,
     empty_state, hint, icon_button, list_item, list_slot, local_icon, more_button, notice_box,
-    pick_box, pickable_entry, segmented, small_icon, switch, title_link, u,
+    pick_box, pickable_entry, reverse_button, segmented, small_icon, switch, title_link, u,
 };
 use crate::dialogs::install::install_items;
-use crate::dialogs::{confirm, pick_files, review};
+use crate::dialogs::{confirm, export_mods, pick_files, review};
 use crate::format::version_range;
 use crate::list_keys::{ListKey, ListKeys};
 use crate::shell::XcVoxelShell;
@@ -65,6 +65,20 @@ const FILTERS: [(Filter, &str); 6] = [
     (Filter::Outdated, "content.filter_outdated"),
     (Filter::Updated, "content.filter_updated"),
     (Filter::Incompatible, "content.filter_incompatible"),
+];
+
+const CONTENT_SORTS: [(ContentSort, &str); 5] = [
+    (ContentSort::Name, "content.sort_name"),
+    (ContentSort::Enabled, "content.sort_enabled"),
+    (ContentSort::Size, "content.sort_size"),
+    (ContentSort::Modified, "content.sort_modified"),
+    (ContentSort::Source, "content.sort_source"),
+];
+
+const UPDATE_CHANNELS: [(ModUpdateChannel, &str); 3] = [
+    (ModUpdateChannel::Release, "content.channel_release"),
+    (ModUpdateChannel::Beta, "content.channel_beta"),
+    (ModUpdateChannel::Alpha, "content.channel_alpha"),
 ];
 
 struct Folder {
@@ -688,6 +702,16 @@ impl ContentTab {
                     shell.update(cx, |shell, cx| shell.find_culprit(&id, window, cx));
                 })
         });
+        let export_list = (self.kind == ContentKind::Mod && !self.items().is_empty()).then(|| {
+            let (shell, name, items) =
+                (self.shell.clone(), inst.name.clone(), self.items().to_vec());
+            button("export-mod-list")
+                .icon(small_icon(IconName::FileText))
+                .tooltip(state.t("content.export_list"))
+                .on_click(move |_, window, cx| {
+                    export_mods::open(&shell, name.clone(), items.clone(), window, cx);
+                })
+        });
         h_flex()
             .justify_between()
             .gap(u(12.0))
@@ -695,6 +719,7 @@ impl ContentTab {
             .child(
                 h_flex()
                     .gap(u(8.0))
+                    .children(export_list)
                     .children(search)
                     .child(
                         button("add-files")
@@ -782,13 +807,57 @@ impl ContentTab {
                 });
             },
         );
+        let for_sort = cx.entity();
+        let sort_choice = choice(
+            "content-sort",
+            CONTENT_SORTS.map(|(_, label)| state.t(label)).to_vec(),
+            CONTENT_SORTS.iter().position(|(s, _)| *s == state.config.content_sort),
+            "",
+            move |ix, _, cx| {
+                for_sort.update(cx, |this, cx| {
+                    this.shell.update(cx, |shell, _| {
+                        shell.state.config.content_sort = CONTENT_SORTS[ix].0;
+                        shell.state.save_config();
+                    });
+                    this.start_over(cx);
+                });
+            },
+        );
+        let sort_reverse = reverse_button(state.config.content_sort_reversed, state).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.shell.update(cx, |shell, _| {
+                    shell.state.config.content_sort_reversed =
+                        !shell.state.config.content_sort_reversed;
+                    shell.state.save_config();
+                });
+                this.start_over(cx);
+            }),
+        );
+        let for_channel = cx.entity();
+        let channel_choice = choice(
+            "content-channel",
+            UPDATE_CHANNELS.map(|(_, label)| state.t(label)).to_vec(),
+            UPDATE_CHANNELS.iter().position(|(c, _)| *c == state.config.mod_update_channel),
+            "",
+            move |ix, _, cx| {
+                for_channel.update(cx, |this, cx| {
+                    this.shell.update(cx, |shell, _| {
+                        shell.state.config.mod_update_channel = UPDATE_CHANNELS[ix].0;
+                        shell.state.save_config();
+                    });
+                    this.updates.clear();
+                    this.check_updates(cx);
+                    cx.notify();
+                });
+            },
+        );
         h_flex()
             .h(u(36.0))
-            .gap(u(10.0))
+            .gap(u(8.0))
             .child(
                 div()
                     .flex_1()
-                    .max_w(u(340.0))
+                    .max_w(u(280.0))
                     .capture_action(cx.listener(Self::leave_search))
                     .child(
                         Input::new(&self.search)
@@ -797,6 +866,9 @@ impl ContentTab {
                     ),
             )
             .child(filter)
+            .child(sort_choice)
+            .child(sort_reverse)
+            .child(channel_choice)
             .child(div().flex_1())
             .child(status)
             .into_any_element()
@@ -1485,20 +1557,59 @@ impl Render for ContentTab {
         let target = self
             .instance(&self.shell.read(cx).state)
             .map(|inst| (inst.mc_version.clone(), inst.loader));
-        let visible = self.items().iter().enumerate().filter(|(_, item)| {
-            let shown = match self.filter {
-                Filter::All => true,
-                Filter::Enabled => item.enabled,
-                Filter::Disabled => !item.enabled,
-                Filter::Outdated => self.update_of(item).is_some(),
-                Filter::Updated => self.previous_of(item).is_some(),
-                Filter::Incompatible => {
-                    target.as_ref().is_some_and(|(mc, loader)| item.is_incompatible(mc, *loader))
+        let (sort, reversed) = {
+            let cfg = &self.shell.read(cx).state.config;
+            (cfg.content_sort, cfg.content_sort_reversed)
+        };
+        let items = self.items();
+        let mut visible: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let shown = match self.filter {
+                    Filter::All => true,
+                    Filter::Enabled => item.enabled,
+                    Filter::Disabled => !item.enabled,
+                    Filter::Outdated => self.update_of(item).is_some(),
+                    Filter::Updated => self.previous_of(item).is_some(),
+                    Filter::Incompatible => target
+                        .as_ref()
+                        .is_some_and(|(mc, loader)| item.is_incompatible(mc, *loader)),
+                };
+                shown && matches(item, &query)
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        visible.sort_by(|&a, &b| {
+            let (ia, ib) = (&items[a], &items[b]);
+            let ord = match sort {
+                ContentSort::Name => ia
+                    .title()
+                    .to_lowercase()
+                    .cmp(&ib.title().to_lowercase())
+                    .then_with(|| ia.file_name.cmp(&ib.file_name)),
+                ContentSort::Enabled => ib
+                    .enabled
+                    .cmp(&ia.enabled)
+                    .then_with(|| ia.title().to_lowercase().cmp(&ib.title().to_lowercase())),
+                ContentSort::Size => ib
+                    .size
+                    .cmp(&ia.size)
+                    .then_with(|| ia.title().to_lowercase().cmp(&ib.title().to_lowercase())),
+                ContentSort::Modified => ib
+                    .modified
+                    .cmp(&ia.modified)
+                    .then_with(|| ia.title().to_lowercase().cmp(&ib.title().to_lowercase())),
+                ContentSort::Source => {
+                    let sa = ia.tracked.as_ref().map_or("", |t| t.store_id.as_str());
+                    let sb = ib.tracked.as_ref().map_or("", |t| t.store_id.as_str());
+                    sa.cmp(sb)
+                        .then_with(|| ia.title().to_lowercase().cmp(&ib.title().to_lowercase()))
                 }
             };
-            shown && matches(item, &query)
+            if reversed { ord.reverse() } else { ord }
         });
-        self.visible = visible.map(|(ix, _)| ix).collect();
+        self.visible = visible;
 
         let state = &self.shell.read(cx).state;
         let p = state.palette;
@@ -1550,6 +1661,7 @@ mod tests {
             path: file_name.into(),
             enabled: !file_name.ends_with(".disabled"),
             size: 0,
+            modified: 0,
             meta: None,
             pack: None,
             icon: None,

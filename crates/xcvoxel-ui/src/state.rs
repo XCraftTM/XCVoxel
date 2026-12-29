@@ -14,9 +14,9 @@ use xcvoxel_auth::{
 };
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, DEFAULT_SYNC_PROFILE_ID, GameOptions, GraphicsBackend,
-    InstanceGroupRecord, InstanceRecord, LauncherConfig, LauncherPaths, LoaderKind,
-    LocalSyncConfig, LocaleRegistry, StoreConfigRecord, SyncProfile, ThemeManifest, ThemeRegistry,
-    UpdateChannel, local_time, unix_now,
+    InstanceGroupRecord, InstanceRecord, LauncherConfig, LauncherPaths, LibrarySort, LoaderKind,
+    LocalSyncConfig, LocaleRegistry, McVersion, StoreConfigRecord, SyncProfile, ThemeManifest,
+    ThemeRegistry, UpdateChannel, local_time, unix_now,
 };
 use xcvoxel_db::DbResult;
 use xcvoxel_instance::{ContentKind, InstanceSettings};
@@ -379,6 +379,7 @@ pub struct LauncherState {
     /// Instances the user marked in the library, in this order.
     pub marked: Vec<String>,
     pub search: String,
+    pub library_loader_filter: Option<LoaderKind>,
     pub notices: Vec<Notice>,
 }
 
@@ -461,6 +462,7 @@ impl LauncherState {
             picked: (None, Vec::new()),
             marked: Vec::new(),
             search: String::new(),
+            library_loader_filter: None,
             notices: Vec::new(),
             launcher,
         }
@@ -763,30 +765,63 @@ impl LauncherState {
         self.instances.iter().filter(|i| i.pinned)
     }
 
-    /// Categories in display order. While searching, only categories with a match remain.
+    /// Categories in display order. While searching or filtering, only categories with a match remain.
     pub fn library_sections(&self) -> Vec<LibrarySection> {
         let query = self.search.trim().to_lowercase();
+        let loader_filter = self.library_loader_filter;
+        let filtering = !query.is_empty() || loader_filter.is_some();
         let matches = |inst: &InstanceRecord| {
-            query.is_empty()
+            let text_ok = query.is_empty()
                 || inst.name.to_lowercase().contains(&query)
                 || inst.mc_version.to_lowercase().contains(&query)
-                || inst.loader.display_name().to_lowercase().contains(&query)
+                || inst.loader.display_name().to_lowercase().contains(&query);
+            let loader_ok = loader_filter.is_none_or(|wanted| inst.loader == wanted);
+            text_ok && loader_ok
         };
+        let sort = self.config.library_sort;
+        let reversed = self.config.library_sort_reversed;
         self.groups
             .iter()
-            .map(|group| LibrarySection {
-                group: InstanceGroupRecord {
-                    collapsed: group.collapsed && query.is_empty(),
-                    ..group.clone()
-                },
-                instances: self
+            .map(|group| {
+                let mut instances: Vec<InstanceRecord> = self
                     .instances
                     .iter()
                     .filter(|i| i.group_name == group.name && matches(i))
                     .cloned()
-                    .collect(),
+                    .collect();
+                match sort {
+                    LibrarySort::Manual => {}
+                    LibrarySort::LastPlayed => instances.sort_by(|a, b| {
+                        b.last_played_at
+                            .cmp(&a.last_played_at)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    }),
+                    LibrarySort::Playtime => instances.sort_by(|a, b| {
+                        b.playtime_secs
+                            .cmp(&a.playtime_secs)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    }),
+                    LibrarySort::Name => instances.sort_by_key(|a| a.name.to_lowercase()),
+                    LibrarySort::McVersion => instances.sort_by(|a, b| {
+                        let va = a.mc_version.parse::<McVersion>().ok();
+                        let vb = b.mc_version.parse::<McVersion>().ok();
+                        vb.cmp(&va)
+                            .then_with(|| b.mc_version.cmp(&a.mc_version))
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    }),
+                }
+                if reversed && sort != LibrarySort::Manual {
+                    instances.reverse();
+                }
+                LibrarySection {
+                    group: InstanceGroupRecord {
+                        collapsed: group.collapsed && !filtering,
+                        ..group.clone()
+                    },
+                    instances,
+                }
             })
-            .filter(|section| query.is_empty() || !section.instances.is_empty())
+            .filter(|section| !filtering || !section.instances.is_empty())
             .collect()
     }
 

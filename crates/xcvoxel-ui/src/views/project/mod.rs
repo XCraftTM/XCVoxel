@@ -16,15 +16,17 @@ use gpui_kit::{
 };
 use xcvoxel_app::content::target_of;
 use xcvoxel_app::{AppError, AppResult};
-use xcvoxel_store::{FormattedText, GalleryImage, LinkKind, ProjectDetails, Version};
+use xcvoxel_store::{
+    FormattedText, GalleryImage, LinkKind, ProjectDetails, ReleaseChannel, Version,
+};
 
 use self::cards::Extras;
 use super::content::type_label;
 use super::discover::{install_button, pick_button, releases};
 use crate::backend;
 use crate::components::{
-    ListScroll as _, button, card, cover, empty_state, hint, list_item, list_slot, nav_tabs,
-    pressable, remote_icon, small_icon, switch, time_ago, u,
+    ListScroll as _, button, card, choice, cover, empty_state, hint, list_item, list_slot,
+    nav_tabs, pressable, remote_icon, small_icon, switch, time_ago, u,
 };
 use crate::dialogs::install::{self, Wanted};
 use crate::dialogs::lightbox::{self, Picture};
@@ -60,6 +62,8 @@ pub struct ProjectPage {
     versions: Option<AppResult<Vec<Version>>>,
     /// Also list versions that do not fit the instance.
     show_all: bool,
+    /// Optional release-type filter on the Versions tab (`None` = all).
+    release_filter: Option<ReleaseChannel>,
     /// Installed version in the instance the user looks for.
     installed: Option<String>,
     seen_files: Option<u64>,
@@ -91,6 +95,7 @@ impl ProjectPage {
             description: None,
             versions: None,
             show_all: false,
+            release_filter: None,
             installed: None,
             seen_files: None,
             scroll: UniformListScrollHandle::new(),
@@ -182,7 +187,11 @@ impl ProjectPage {
         };
         let target = self.instance(state).filter(|_| !self.show_all).map(target_of);
         let content = details.summary.content_type;
-        let fits = |version: &Version| target.as_ref().is_none_or(|t| t.accepts(version, content));
+        let channel_filter = self.release_filter;
+        let fits = |version: &Version| {
+            target.as_ref().is_none_or(|t| t.accepts(version, content))
+                && channel_filter.is_none_or(|ch| version.channel == ch)
+        };
         versions.iter().enumerate().filter(|(_, v)| fits(v)).map(|(ix, _)| ix).collect()
     }
 
@@ -284,8 +293,27 @@ impl ProjectPage {
                 cx.notify();
             });
         });
-        let all_versions =
-            (self.tab == Tab::Versions && self.instance(state).is_some()).then(|| {
+        let version_controls = (self.tab == Tab::Versions).then(|| {
+            const CHANNELS: [(Option<ReleaseChannel>, &str); 4] = [
+                (None, "channel.all"),
+                (Some(ReleaseChannel::Release), "channel.release"),
+                (Some(ReleaseChannel::Beta), "channel.beta"),
+                (Some(ReleaseChannel::Alpha), "channel.alpha"),
+            ];
+            let this = cx.entity();
+            let channel_picker = choice(
+                "version-channel",
+                CHANNELS.map(|(_, key)| state.t(key)).to_vec(),
+                CHANNELS.iter().position(|(ch, _)| *ch == self.release_filter),
+                "",
+                move |ix, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.release_filter = CHANNELS[ix].0;
+                        cx.notify();
+                    });
+                },
+            );
+            let all_versions = self.instance(state).map(|_| {
                 switch("all-versions")
                     .label(state.t("project.all_versions"))
                     .checked(self.show_all)
@@ -294,10 +322,10 @@ impl ProjectPage {
                         cx.notify();
                     }))
             });
-        tabs.when_some(all_versions, |bar, toggle| {
-            bar.child(div().flex_1()).child(div().pb(u(6.0)).child(toggle))
-        })
-        .into_any_element()
+            h_flex().gap(u(12.0)).pb(u(6.0)).child(channel_picker).children(all_versions)
+        });
+        tabs.when_some(version_controls, |bar, controls| bar.child(div().flex_1()).child(controls))
+            .into_any_element()
     }
 
     fn about(&self, state: &LauncherState) -> AnyElement {

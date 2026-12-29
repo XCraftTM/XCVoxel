@@ -25,4 +25,6 @@ pub use model::{
 pub use provider::{StoreCapabilities, StoreInfo, StoreProvider};
 pub use registry::{SearchHit, StoreRegistry, StoreSearchResult, UnifiedSearch};
 pub use resolve::{InstallPlan, PlannedItem, Unresolved, plan_install, plan_missing_mods};
-pub use update::{ContentUpdates, UpdateCandidate, complete_origins, find_updates};
+pub use update::{
+    ContentUpdates, UpdateCandidate, complete_origins, find_updates, find_updates_with_channel,
+};

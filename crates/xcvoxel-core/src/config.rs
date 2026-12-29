@@ -49,6 +49,40 @@ pub enum LibraryLayout {
     List,
 }
 
+/// How instances inside each library category are ordered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySort {
+    #[default]
+    Manual,
+    LastPlayed,
+    Playtime,
+    Name,
+    McVersion,
+}
+
+/// How items in an instance's content tab (mods, packs, shaders) are ordered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentSort {
+    #[default]
+    Name,
+    Enabled,
+    Size,
+    Modified,
+    Source,
+}
+
+/// Minimum release stability accepted when checking for mod and pack updates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModUpdateChannel {
+    #[default]
+    Release,
+    Beta,
+    Alpha,
+}
+
 /// How the search in the stores looks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -251,6 +285,11 @@ pub struct LauncherConfig {
     pub density: UiDensity,
     pub motion: Motion,
     pub library_layout: LibraryLayout,
+    pub library_sort: LibrarySort,
+    pub library_sort_reversed: bool,
+    pub content_sort: ContentSort,
+    pub content_sort_reversed: bool,
+    pub mod_update_channel: ModUpdateChannel,
     pub discover: DiscoverConfig,
     pub project_cards: CardsConfig,
     pub screenshots: ScreenshotsConfig,
@@ -288,6 +327,11 @@ impl Default for LauncherConfig {
             density: UiDensity::Default,
             motion: Motion::Full,
             library_layout: LibraryLayout::Grid,
+            library_sort: LibrarySort::Manual,
+            library_sort_reversed: false,
+            content_sort: ContentSort::Name,
+            content_sort_reversed: false,
+            mod_update_channel: ModUpdateChannel::Release,
             discover: DiscoverConfig::default(),
             project_cards: CardsConfig::default(),
             screenshots: ScreenshotsConfig::default(),

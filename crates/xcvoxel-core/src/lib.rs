@@ -16,9 +16,9 @@ pub mod version;
 
 pub use archive::{ZipBuilder, ZipReader, list_files};
 pub use config::{
-    CardsConfig, DiscoverConfig, LauncherConfig, LibraryLayout, Motion, PlaytimeConfig,
-    ProxyConfig, ProxyKind, ScreenshotGroups, ScreenshotOrder, ScreenshotsConfig, SurfaceStyle,
-    ThemeOverrides, UiDensity, UpdateChannel,
+    CardsConfig, ContentSort, DiscoverConfig, LauncherConfig, LibraryLayout, LibrarySort,
+    ModUpdateChannel, Motion, PlaytimeConfig, ProxyConfig, ProxyKind, ScreenshotGroups,
+    ScreenshotOrder, ScreenshotsConfig, SurfaceStyle, ThemeOverrides, UiDensity, UpdateChannel,
 };
 pub use error::{CoreError, CoreResult};
 pub use instance_dir::{

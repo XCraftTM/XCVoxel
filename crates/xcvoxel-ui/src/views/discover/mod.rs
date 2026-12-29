@@ -241,6 +241,7 @@ impl DiscoverPage {
             filters: filters.options.clone(),
             without: [filters.without.as_slice(), &config.without].concat(),
             depends_on: filters.needs.iter().map(|project| project.id.clone()).collect(),
+            release_types: filters.release_types.clone(),
             sort: filters.sort,
             reversed: filters.reversed,
             offset: self.page * limit,

@@ -5,6 +5,7 @@ pub mod change_version;
 pub mod data_packs;
 pub mod duplicate;
 pub mod export;
+pub mod export_mods;
 pub mod import;
 pub mod install;
 pub mod licenses;

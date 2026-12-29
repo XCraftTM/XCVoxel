@@ -122,6 +122,8 @@ struct FileIndex {
     game_version: String,
     #[serde(default)]
     mod_loader: Option<u32>,
+    #[serde(default)]
+    release_type: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -447,7 +449,22 @@ impl StoreProvider for CurseForge {
             params.extend([("index", offset.to_string()), ("pageSize", limit.to_string())]);
             let answer: Answer<Vec<Mod>> = self.get("/mods/search", &params).await?;
             found.total = answer.pagination.map_or(answer.data.len(), |page| page.total_count);
-            found.items.extend(answer.data.iter().map(|project| self.summary(project)));
+            for project in &answer.data {
+                if !query.release_types.is_empty() && !project.latest_files_indexes.is_empty() {
+                    let matches_channel = project.latest_files_indexes.iter().any(|idx| {
+                        let ch = match idx.release_type.unwrap_or(1) {
+                            1 => ReleaseChannel::Release,
+                            2 => ReleaseChannel::Beta,
+                            _ => ReleaseChannel::Alpha,
+                        };
+                        query.release_types.contains(&ch)
+                    });
+                    if !matches_channel {
+                        continue;
+                    }
+                }
+                found.items.push(self.summary(project));
+            }
             if answer.data.len() < limit {
                 break;
             }

@@ -15,13 +15,16 @@ use gpui_kit::{
     Anchor, AnyElement, ClickEvent, Context, Div, Entity, FontWeight, SharedString, Stateful,
     Window, canvas, div, px, radians,
 };
-use xcvoxel_core::{ContentType, DEFAULT_GROUP_NAME, InstanceRecord, LibraryLayout, LoaderKind};
+use xcvoxel_core::{
+    ContentType, DEFAULT_GROUP_NAME, InstanceRecord, LibraryLayout, LibrarySort, LoaderKind,
+};
 
 use crate::assets::{backdrop, instance_icon};
 use crate::components::{
     Disableable as _, HoverUnless as _, Menu, MenuItem, PAGE_PADDING, Pressable, banner, button,
-    empty_state, exact_time, icon_button, icon_plate, more_button, page_title, page_width,
-    pick_box, pressable, progress_bar, section_title, small_icon, tiles_per_line, title_link, u,
+    choice, empty_state, exact_time, icon_button, icon_plate, more_button, page_title, page_width,
+    pick_box, pressable, progress_bar, reverse_button, section_title, small_icon, tiles_per_line,
+    title_link, u,
 };
 use crate::dialogs;
 use crate::motion;
@@ -43,6 +46,23 @@ const SECTION_HEADER: f32 = 44.0;
 const SECTION_GAP: f32 = 22.0;
 /// Up to this library size, a "New instance" tile fills the otherwise empty row.
 const SMALL_LIBRARY: usize = 3;
+
+const LIBRARY_SORTS: [(LibrarySort, &str); 5] = [
+    (LibrarySort::Manual, "library.sort_manual"),
+    (LibrarySort::LastPlayed, "library.sort_last_played"),
+    (LibrarySort::Playtime, "library.sort_playtime"),
+    (LibrarySort::Name, "library.sort_name"),
+    (LibrarySort::McVersion, "library.sort_version"),
+];
+
+const LOADER_FILTERS: [Option<LoaderKind>; 6] = [
+    None,
+    Some(LoaderKind::Vanilla),
+    Some(LoaderKind::Fabric),
+    Some(LoaderKind::NeoForge),
+    Some(LoaderKind::Forge),
+    Some(LoaderKind::Quilt),
+];
 
 /// Tells which instances of a large library are near the window. The others are replaced by empty
 /// space of the same size, so scrolling stays smooth.
@@ -119,7 +139,7 @@ pub fn render(
         return empty_library(state, cx);
     };
 
-    let searching = !state.search.trim().is_empty();
+    let searching = !state.search.trim().is_empty() || state.library_loader_filter.is_some();
     let sections = state.library_sections();
     let columns = tiles_per_line(page_width(window), TILE_MIN_WIDTH, TILE_GAP).max(2);
     let mut nearby = Nearby::new(state, shell.library_top.get(), columns, window);
@@ -141,12 +161,21 @@ pub fn render(
                 cx.listener(|this, _, window, cx| {
                     this.search_input.update(cx, |input, cx| input.set_value("", window, cx));
                     this.state.search.clear();
+                    this.state.library_loader_filter = None;
                     cx.notify();
                 }),
             );
+            let shown_query = if !state.search.trim().is_empty() {
+                state.search.trim().to_string()
+            } else {
+                state
+                    .library_loader_filter
+                    .map(|l| l.display_name().to_string())
+                    .unwrap_or_default()
+            };
             el.h(u(320.0)).child(empty_state(
                 IconName::Search,
-                state.tf("library.no_results", &[("query", state.search.trim())]),
+                state.tf("library.no_results", &[("query", &shown_query)]),
                 None,
                 Some(clear.into_any_element()),
                 p,
@@ -425,18 +454,56 @@ fn toolbar(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEle
             .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Playtime, cx)))
     });
 
+    let for_sort = entity.clone();
+    let sort_labels: Vec<SharedString> = LIBRARY_SORTS.map(|(_, key)| state.t(key)).to_vec();
+    let sort_selected = LIBRARY_SORTS.iter().position(|(s, _)| *s == state.config.library_sort);
+    let sort_choice = choice("library-sort", sort_labels, sort_selected, "", move |ix, _, cx| {
+        for_sort.update(cx, |shell, cx| {
+            shell.state.config.library_sort = LIBRARY_SORTS[ix].0;
+            shell.state.save_config();
+            cx.notify();
+        });
+    });
+    let sort_reverse = (state.config.library_sort != LibrarySort::Manual).then(|| {
+        reverse_button(state.config.library_sort_reversed, state).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.state.config.library_sort_reversed = !this.state.config.library_sort_reversed;
+                this.state.save_config();
+                cx.notify();
+            },
+        ))
+    });
+    let for_loader = entity.clone();
+    let loader_labels: Vec<SharedString> = LOADER_FILTERS
+        .map(|loader| match loader {
+            None => state.t("library.loader_all"),
+            Some(l) => l.display_name().into(),
+        })
+        .to_vec();
+    let loader_selected = LOADER_FILTERS.iter().position(|l| *l == state.library_loader_filter);
+    let loader_choice =
+        choice("library-loader", loader_labels, loader_selected, "", move |ix, _, cx| {
+            for_loader.update(cx, |shell, cx| {
+                shell.state.library_loader_filter = LOADER_FILTERS[ix];
+                cx.notify();
+            });
+        });
+
     h_flex()
         .flex_none()
         .w_full()
         .gap(u(8.0))
-        .child(page_title(state.t("nav.library"), p).mr(u(12.0)))
+        .child(page_title(state.t("nav.library"), p).mr(u(8.0)))
         .child(
-            div().w(u(260.0)).child(
+            div().w(u(220.0)).child(
                 Input::new(&shell.search_input)
                     .prefix(small_icon(IconName::Search).text_color(p.text_muted))
                     .cleanable(true),
             ),
         )
+        .child(loader_choice)
+        .child(sort_choice)
+        .children(sort_reverse)
         .child(div().flex_1())
         .children(total)
         .child(icon_button("layout", layout_label, layout_icon, p).on_click(cx.listener(

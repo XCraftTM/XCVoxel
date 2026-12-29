@@ -4,6 +4,7 @@
 pub mod components;
 pub mod content;
 pub mod error;
+pub mod export_list;
 pub mod index;
 pub mod logs;
 pub mod mod_classes;
@@ -23,6 +24,7 @@ pub use content::{
     version_from_name,
 };
 pub use error::{InstanceError, InstanceResult};
+pub use export_list::{ModListFormat, export_mod_list};
 pub use index::{ContentIndex, TrackedFile};
 pub use logs::LogFile;
 pub use mod_classes::ModClasses;

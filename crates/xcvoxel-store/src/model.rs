@@ -45,6 +45,8 @@ pub struct SearchQuery {
     pub without: Vec<String>,
     /// Ids of projects it needs or, as a modpack, contains.
     pub depends_on: Vec<String>,
+    /// Release channels to match (empty accepts all).
+    pub release_types: Vec<ReleaseChannel>,
     pub sort: SortBy,
     /// Start with the last one.
     pub reversed: bool,
@@ -63,6 +65,7 @@ impl SearchQuery {
             filters: Vec::new(),
             without: Vec::new(),
             depends_on: Vec::new(),
+            release_types: Vec::new(),
             sort: SortBy::default(),
             reversed: false,
             offset: 0,

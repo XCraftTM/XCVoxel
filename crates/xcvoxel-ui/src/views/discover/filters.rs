@@ -10,7 +10,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, ScrollStrategy, SharedString, div};
 use xcvoxel_core::{ContentType, LoaderKind};
-use xcvoxel_store::{FilterKind, ProjectSummary, SearchQuery, SortBy};
+use xcvoxel_store::{FilterKind, ProjectSummary, ReleaseChannel, SearchQuery, SortBy};
 
 use super::{DiscoverPage, TYPING_PAUSE, releases};
 use crate::assets::instance_icon;
@@ -57,6 +57,7 @@ pub(super) struct Filters {
     /// Ids of filters of the store.
     pub options: Vec<String>,
     pub without: Vec<String>,
+    pub release_types: Vec<ReleaseChannel>,
     pub needs: Vec<ProjectSummary>,
     pub sort: SortBy,
     pub reversed: bool,
@@ -76,6 +77,7 @@ impl Filters {
             + self.without_loaders.len()
             + self.options.len()
             + self.without.len()
+            + self.release_types.len()
             + self.needs.len()
     }
 }
@@ -85,6 +87,7 @@ impl Filters {
 enum Filter {
     Version(String),
     Loader(LoaderKind),
+    ReleaseType(ReleaseChannel),
     /// Id of a filter of the store.
     Option(String),
     /// The same, but the user never wants it, so it is saved.
@@ -174,6 +177,7 @@ impl DiscoverPage {
             Filter::Loader(loader) => {
                 (filters.loaders.contains(loader), filters.without_loaders.contains(loader))
             }
+            Filter::ReleaseType(ch) => (filters.release_types.contains(ch), false),
             Filter::Option(id) => (filters.options.contains(id), filters.without.contains(id)),
             Filter::Never(id) => (false, state.config.discover.without.contains(id)),
         };
@@ -193,6 +197,7 @@ impl DiscoverPage {
                 put(&mut filters.loaders, loader, on);
                 put(&mut filters.without_loaders, loader, without);
             }
+            Filter::ReleaseType(ch) => put(&mut filters.release_types, ch, on),
             Filter::Option(id) => {
                 put(&mut filters.options, id.clone(), on);
                 put(&mut filters.without, id, without);
@@ -248,6 +253,7 @@ impl DiscoverPage {
         let id = match &filter {
             Filter::Version(id) | Filter::Option(id) | Filter::Never(id) => id.clone(),
             Filter::Loader(loader) => loader.as_str().to_string(),
+            Filter::ReleaseType(ch) => format!("ch-{ch:?}"),
         };
         let (ground, color) = match mark {
             Mark::Off => (p.bg_input, p.text_secondary),
@@ -575,6 +581,17 @@ impl DiscoverPage {
         )
     }
 
+    fn release_types(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
+        let chips = [
+            (ReleaseChannel::Release, "channel.release"),
+            (ReleaseChannel::Beta, "channel.beta"),
+            (ReleaseChannel::Alpha, "channel.alpha"),
+        ]
+        .map(|(ch, key)| Chip { filter: Filter::ReleaseType(ch), label: state.t(key), icon: None })
+        .into();
+        self.group("filter.release_type", chips, 3, Ways::On, state, cx)
+    }
+
     pub(super) fn filter_panel(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         let group = |kind, ways| self.store_group(kind, ways, state, cx);
@@ -588,6 +605,7 @@ impl DiscoverPage {
             free.then(|| self.loaders(state, cx)).flatten(),
             group(FilterKind::Loader, Ways::Both),
             group(FilterKind::Environment, Ways::On),
+            Some(self.release_types(state, cx)),
         ];
         let second = [
             (self.groups_task.is_some() && self.groups.is_empty()).then(|| outline(p)),
