@@ -27,6 +27,7 @@ rust-embed.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tray-icon.workspace = true
 xcvoxel-app.workspace = true
 xcvoxel-auth.workspace = true
 xcvoxel-core.workspace = true

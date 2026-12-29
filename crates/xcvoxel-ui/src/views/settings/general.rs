@@ -11,13 +11,13 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Anchor, AnyElement, Context, Entity, Hsla, SharedString, div, px};
 use xcvoxel_core::{
     ACCENT_PRESETS, Motion, ProxyKind, SURFACE_PRESETS, ScreenshotUploadKind, SurfaceStyle,
-    ThemeManifest, ThemeOverrides, ThemeRegistry, UiDensity,
+    ThemeManifest, ThemeOverrides, ThemeRegistry, TrayMode, UiDensity,
 };
 
 use crate::backend;
 use crate::components::{
-    Disableable as _, HoverUnless as _, Menu, MenuItem, Pressable, button, card, card_row, hint,
-    more_button, pressable, section_title, segmented, setting_row, small_icon, switch, u,
+    Disableable as _, HoverUnless as _, Menu, MenuItem, Pressable, button, card, card_row, choice,
+    hint, more_button, pressable, section_title, segmented, setting_row, small_icon, switch, u,
 };
 use crate::dialogs::{self, pick_folder};
 use crate::format;
@@ -39,6 +39,13 @@ const MOTIONS: [(Motion, &str); 3] = [
     (Motion::Full, "settings.motion_full"),
     (Motion::Less, "settings.motion_less"),
     (Motion::None, "settings.motion_none"),
+];
+
+const TRAY_MODES: [(TrayMode, &str); 4] = [
+    (TrayMode::Default, "settings.tray_default"),
+    (TrayMode::AlwaysMinimize, "settings.tray_always"),
+    (TrayMode::OnlyWhilePlaying, "settings.tray_playing"),
+    (TrayMode::Disabled, "settings.tray_disabled"),
 ];
 
 const SURFACE_STYLES: [(SurfaceStyle, &str); 3] = [
@@ -135,6 +142,18 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
         },
     );
 
+    let shell_entity = cx.entity();
+    let tray_control = choice(
+        "tray-mode",
+        TRAY_MODES.map(|(_, key)| state.t(key)).to_vec(),
+        TRAY_MODES.iter().position(|(mode, _)| *mode == state.config.tray_mode),
+        "",
+        move |ix, _, cx| {
+            let mode = TRAY_MODES[ix].0;
+            shell_entity.update(cx, |shell, cx| shell.set_tray_mode(mode, cx));
+        },
+    );
+
     let themes_dir = state.paths().themes_dir();
     let open_themes = button("open-themes")
         .small()
@@ -166,7 +185,13 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
                     motion,
                     p,
                 ))
-                .child(setting_row(state.t("settings.language"), None, language, p)),
+                .child(setting_row(state.t("settings.language"), None, language, p))
+                .child(setting_row(
+                    state.t("settings.tray"),
+                    Some(state.t("settings.tray_hint")),
+                    tray_control,
+                    p,
+                )),
         )
         .into_any_element()
 }

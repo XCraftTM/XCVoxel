@@ -8,12 +8,14 @@ use gpui_kit::{
 use tracing::error;
 use xcvoxel_app::single::Incoming;
 use xcvoxel_app::{Restart, StartRequest, project_of_page};
+use xcvoxel_core::TrayMode;
 
 use crate::backend;
 use crate::chrome::MAC_BUTTONS;
 use crate::keys::OpenSettings;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
+use crate::tray;
 
 struct MainWindow {
     /// Stays after the window was closed, because running games report to it.
@@ -51,8 +53,17 @@ pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.global_mut::<MainWindow>().window = None;
-            // Programs on macOS stay in the dock without a window.
-            if cfg!(not(target_os = "macos")) || cx.global::<MainWindow>().quits {
+            tray::sync(cx);
+            let tray_mode = cx
+                .global::<MainWindow>()
+                .shell
+                .as_ref()
+                .map_or(TrayMode::Default, |shell| shell.read(cx).state.config.tray_mode);
+            let quits = cx.global::<MainWindow>().quits;
+            // Programs on macOS stay in the dock without a window; `AlwaysMinimize` stays in tray.
+            let should_quit =
+                quits || (cfg!(not(target_os = "macos")) && tray_mode != TrayMode::AlwaysMinimize);
+            if should_quit {
                 quit_if_idle(cx);
             }
         }
@@ -129,6 +140,7 @@ fn open(state: Option<LauncherState>, cx: &mut App) {
             Ok((window, _)) => {
                 let main = cx.global_mut::<MainWindow>();
                 (main.window, main.opening) = (Some(window), false);
+                tray::sync(cx);
                 hand_out(cx);
             }
             Err(err) => {
@@ -159,6 +171,33 @@ pub fn show(cx: &mut App) {
         cx.activate(true);
     } else {
         open(None, cx);
+    }
+}
+
+/// Access the root shell entity, even while the window is hidden in the tray.
+pub fn shell(cx: &App) -> Option<Entity<XcVoxelShell>> {
+    cx.try_global::<MainWindow>().and_then(|main| main.shell.clone())
+}
+
+/// Whether the main window is currently open.
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<MainWindow>().is_some_and(|main| main.window.is_some())
+}
+
+/// Whether the user explicitly requested quitting the entire application.
+pub fn is_quitting(cx: &App) -> bool {
+    cx.try_global::<MainWindow>().is_some_and(|main| main.quits)
+}
+
+/// Quit XCVoxel from the system tray menu.
+pub fn quit_from_tray(cx: &mut App) {
+    cx.global_mut::<MainWindow>().quits = true;
+    if is_open(cx) {
+        close(cx);
+    } else if !backend::launcher(cx).has_games() {
+        end(cx);
+    } else {
+        show(cx);
     }
 }
 

@@ -318,6 +318,21 @@ impl ProxyConfig {
     }
 }
 
+/// System tray icon visibility and window-close behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayMode {
+    /// Tray icon active; closing the window exits when idle and stays in the tray while games run.
+    #[default]
+    Default,
+    /// Tray icon active; closing the window hides it to the tray instead of exiting.
+    AlwaysMinimize,
+    /// Tray icon shown only while a game is running.
+    OnlyWhilePlaying,
+    /// System tray icon disabled.
+    Disabled,
+}
+
 /// Global persisted launcher preferences (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -327,6 +342,7 @@ pub struct LauncherConfig {
     pub locale: String,
     pub density: UiDensity,
     pub motion: Motion,
+    pub tray_mode: TrayMode,
     pub library_layout: LibraryLayout,
     pub library_sort: LibrarySort,
     pub library_sort_reversed: bool,
@@ -370,6 +386,7 @@ impl Default for LauncherConfig {
             locale: "en".to_string(),
             density: UiDensity::Default,
             motion: Motion::Full,
+            tray_mode: TrayMode::Default,
             library_layout: LibraryLayout::Grid,
             library_sort: LibrarySort::Manual,
             library_sort_reversed: false,

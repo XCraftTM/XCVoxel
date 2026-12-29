@@ -20,6 +20,7 @@ mod skeleton;
 mod smooth_scroll;
 mod state;
 mod theme_bridge;
+mod tray;
 mod views;
 mod web_image;
 
@@ -133,6 +134,7 @@ fn run(start: Instant) -> AppResult<()> {
         gpui_kit::init(cx);
         backend::install(launcher, runtime, cx);
         cx.on_app_quit(|cx| {
+            tray::shutdown(cx);
             backend::shut_down(cx);
             main_window::start_successor(cx);
             async {}
@@ -144,6 +146,8 @@ fn run(start: Instant) -> AppResult<()> {
         state.palette = apply_theme(&active_theme, state.config.density, cx);
         motion::set(state.config.motion, cx);
         keys::bind(&state.config, cx);
+        let use_tray = std::env::var_os("GPUI_KIT_DRIVER").is_none() && smoke_exit().is_none();
+        tray::init(use_tray, cx);
         main_window::start(state, request, cx);
         cx.spawn(async move |cx| {
             while let Some(incoming) = later_requests.recv().await {

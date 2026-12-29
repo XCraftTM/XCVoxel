@@ -444,7 +444,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] Adding stores by address, installing plugins with a look at their permissions, plugin settings.
 
 ### Phase 5 — Worlds, Servers, Screenshots, Diagnostics & Packs — **Completed**
-- [x] Read `.mrpack`, CurseForge, Prism and MultiMC, packwiz and `.xcvpack`; install packs of FTB, ATLauncher and Technic; write all but CurseForge's format.
+- [x] Read `.mrpack`, CurseForge, Prism and MultiMC, packwiz and `.xcvpack`; install packs of FTB, ATLauncher and Technic; export `.mrpack`, CurseForge (with Murmur2 fingerprint matching), `.xcvpack`, Prism and packwiz.
 - [x] Copy instances from Prism Launcher, MultiMC, the Modrinth App, the CurseForge App and Mojang's launcher.
 - [x] Worlds (details, backup, copy, rename, delete, data packs), servers (status, editing, joining), screenshots (viewer, copy, save, rename, delete).
 - [x] Crash analysis with fixes, logs shared on mclo.gs without private details.
@@ -490,6 +490,7 @@ Each phase produces a runnable, tested vertical slice with explicit exit criteri
 - [x] AI assistants connected with a switch in the settings, and the command line known to all terminals.
 - [x] Used on Ubuntu with GNOME, with games of every mod loader, and on macOS, Linux and Windows on ARM (`.github/workflows/try.yml`).
 - [x] Diagnosis of logs and crash reports, also those of Java itself: cause, suspicious mods with reasons, changes since the last good game, messages in groups.
+- [x] Browser OAuth2 PKCE login (`localhost` callback alongside Device Code/QR), HTTP/SOCKS5 proxy settings (with OS Keyring password and optional Minecraft JVM flags), per-instance account override, selective instance duplication, instance repair & modpack unlink, per-instance storage breakdown, library/content sorting & filtering, mod update channels & store release-type filter, mod list export (Markdown/HTML/Text/CSV), full drag-and-drop (modpacks, plugins, unzipped folders, cross-tab instance drops), world extras (copy to instance, reset world/dimensions, managed backups with 1-click restore), log regex search / auto-scroll / line limit, skin import by username/URL with optional animated 3D preview, global screenshot gallery with direct upload (Custom HTTP/ShareX, ImgBB, Imgur), and configurable system tray icon (`tray-icon` / pure-Rust `ksni` on Linux).
 
 ### Open
 - [x] Approval of the client id by Mojang. Microsoft sign-in works end-to-end and the temporary `waits_for_approval` setup bypass has been removed.

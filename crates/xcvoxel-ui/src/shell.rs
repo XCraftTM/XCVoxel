@@ -24,7 +24,7 @@ use xcvoxel_auth::{AuthError, BrowserCallbackPage};
 use xcvoxel_core::{
     ContentType, DEFAULT_SYNC_PROFILE_ID, LoaderKind, LocalSyncConfig, ProxyConfig, ProxyKind,
     ScreenshotUploadConfig, ScreenshotUploadKind, SurfaceStyle, ThemeOverrides, ThemeRegistry,
-    UpdateChannel, normalize_game_path, unix_now,
+    TrayMode, UpdateChannel, normalize_game_path, unix_now,
 };
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -329,6 +329,10 @@ impl XcVoxelShell {
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.save_config_soon.take().is_some() {
             self.state.save_config();
+        }
+        if self.state.config.tray_mode == TrayMode::AlwaysMinimize && !main_window::is_quitting(cx)
+        {
+            return true;
         }
         let has_user_jobs =
             self.jobs.iter().any(|job| !matches!(job.kind, TaskKind::Update { .. }));
@@ -2185,6 +2189,14 @@ impl XcVoxelShell {
         cx.notify();
     }
 
+    /// Update system tray visibility and close-to-tray behavior immediately.
+    pub fn set_tray_mode(&mut self, mode: TrayMode, cx: &mut Context<Self>) {
+        self.state.config.tray_mode = mode;
+        self.state.save_config();
+        cx.defer(crate::tray::sync);
+        cx.notify();
+    }
+
     /// Text inside inputs does not re-render with the page, so update it on a language change.
     pub fn set_locale(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.state.config.locale = code.to_string();
@@ -2194,6 +2206,7 @@ impl XcVoxelShell {
         let (shell, automatic) = (cx.entity(), self.state.t("settings.window_auto"));
         self.game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
         self.pages.update(cx, |pages, _| pages.forget());
+        cx.defer(crate::tray::sync);
         cx.notify();
     }
 
@@ -2238,6 +2251,7 @@ impl XcVoxelShell {
                 }
                 self.log(id, LogStream::Launcher, command_preview);
                 self.draw_missing_pictures(cx);
+                cx.defer(crate::tray::sync);
                 if self.state.game_options(id).log.open_on_start {
                     self.open_instance(id, InstanceTab::Log, cx);
                 }
@@ -2259,6 +2273,7 @@ impl XcVoxelShell {
                 self.log(id, LogStream::Launcher, closed);
                 self.state.refresh_instances();
                 self.state.files_revision += 1;
+                cx.defer(crate::tray::sync);
                 if self.state.device_sync.is_configured() && self.state.device_sync.auto_sync {
                     self.run_device_sync(false, cx);
                 }
@@ -2295,6 +2310,7 @@ impl XcVoxelShell {
     ) {
         self.set_stage(id, LaunchStage::Exited);
         self.state.files_revision += 1;
+        cx.defer(crate::tray::sync);
         if matches!(err, AppError::Cancelled) {
             self.state.drop_task(task);
             self.log(id, LogStream::Launcher, "Cancelled");
@@ -2571,6 +2587,7 @@ fn give_up_tooltips(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
 impl Render for XcVoxelShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.show_notices(window, cx);
+        cx.defer(crate::tray::sync);
         let p = self.state.palette;
         if self.state.needs_setup() {
             self.drawn = None;

@@ -17,6 +17,8 @@ finish-args:
   - --device=all
   # Tokens are kept in the keyring.
   - --talk-name=org.freedesktop.secrets
+  # System tray icon via StatusNotifierItem (ksni).
+  - --talk-name=org.kde.StatusNotifierWatcher
   # Files CurseForge only hands out in the browser.
   - --filesystem=xdg-download
   # Shortcuts to games.
