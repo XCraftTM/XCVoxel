@@ -616,8 +616,9 @@ impl StoreProvider for Modrinth {
         if let Some(loaders) = loader_filter(content_type, &target.loaders) {
             params.push(("loaders", json!(loaders).to_string()));
         }
-        if let Some(version) = &target.mc_version {
-            params.push(("game_versions", json!([version]).to_string()));
+        let mc_versions = target.all_mc_versions();
+        if !mc_versions.is_empty() {
+            params.push(("game_versions", json!(mc_versions).to_string()));
         }
         let path = format!("/project/{}/version", segment(project_id));
         let raw: Vec<RawVersion> = self.api.get(&path, &params, SHORT).await?;
@@ -705,14 +706,42 @@ impl StoreProvider for Modrinth {
         content_type: ContentType,
         target: &Target,
     ) -> StoreResult<HashMap<usize, Version>> {
-        let mut body = json!({});
+        let mut base = json!({});
         if let Some(loaders) = loader_filter(content_type, &target.loaders) {
-            body["loaders"] = json!(loaders);
+            base["loaders"] = json!(loaders);
         }
-        if let Some(version) = &target.mc_version {
-            body["game_versions"] = json!([version]);
+        let mc_versions = target.all_mc_versions();
+        if mc_versions.len() <= 1 {
+            if let Some(version) = mc_versions.first() {
+                base["game_versions"] = json!([version]);
+            }
+            return self.by_hash("/version_files/update", files, base).await;
         }
-        self.by_hash("/version_files/update", files, body).await
+        // Prefer native primary-version builds; fall back to extra compatible versions only for
+        // files that have no build marked for the primary Minecraft version.
+        let mut primary_body = base.clone();
+        primary_body["game_versions"] = json!([mc_versions[0]]);
+        let mut found = self.by_hash("/version_files/update", files, primary_body).await?;
+        let unmatched: Vec<(usize, LocalFile)> = files
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| !found.contains_key(ix))
+            .map(|(ix, file)| (ix, file.clone()))
+            .collect();
+        if !unmatched.is_empty() {
+            let mut extra_body = base;
+            extra_body["game_versions"] = json!(mc_versions);
+            let extra_files: Vec<LocalFile> =
+                unmatched.iter().map(|(_, file)| file.clone()).collect();
+            for (local_ix, version) in
+                self.by_hash("/version_files/update", &extra_files, extra_body).await?
+            {
+                if let Some((orig_ix, _)) = unmatched.get(local_ix) {
+                    found.insert(*orig_ix, version);
+                }
+            }
+        }
+        Ok(found)
     }
 }
 

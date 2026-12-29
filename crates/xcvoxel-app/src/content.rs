@@ -9,7 +9,8 @@ use xcvoxel_instance::content::{DISABLED_SUFFIX, detect_kind, import_file};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::worlds::{import_world, is_world_path};
 use xcvoxel_instance::{
-    ContentIndex, ContentItem, ContentKind, InstanceError, TrackedFile, pack_format,
+    ContentIndex, ContentItem, ContentKind, InstanceError, InstanceSettings, TrackedFile,
+    pack_format,
 };
 use xcvoxel_net::DownloadProgress;
 use xcvoxel_store::install::{InstallReport, download_main_file, go_back, install_items};
@@ -66,12 +67,26 @@ pub fn classify_drop(path: &Path) -> Option<DroppedItem> {
     detect_kind(path).map(|kind| DroppedItem::Content(kind, path.to_path_buf()))
 }
 
-/// What the instance needs from mods and packs.
+/// What the instance needs from mods and packs (primary version and loader only).
 pub fn target_of(inst: &InstanceRecord) -> Target {
     Target::new(&inst.mc_version, inst.loader)
 }
 
+/// What the instance needs from mods and packs, including extra compatible Minecraft versions.
+pub fn target_for(inst: &InstanceRecord, settings: &InstanceSettings) -> Target {
+    Target::new(&inst.mc_version, inst.loader)
+        .with_extra_mc_versions(settings.compatible_mc_versions.iter().cloned())
+}
+
 impl Launcher {
+    /// What the instance needs from mods and packs, reading its extra compatible versions.
+    pub fn target_of(&self, inst: &InstanceRecord) -> Target {
+        match self.settings(inst) {
+            Ok(settings) => target_for(inst, &settings),
+            Err(_) => target_of(inst),
+        }
+    }
+
     /// Content of one kind. Reads many files, so call it on a worker thread.
     pub fn scan_content(&self, inst: &InstanceRecord, kind: ContentKind) -> Vec<ContentItem> {
         self.learn_pack_formats(inst);
@@ -152,7 +167,7 @@ impl Launcher {
         kind: ContentKind,
         files: Vec<TrackedFile>,
     ) -> AppResult<InstallPlan> {
-        let target = target_of(inst);
+        let target = self.target_of(inst);
         let content_type = kind.content_type();
         let registry = self.registry();
         let resolve = |file: TrackedFile| {
@@ -175,7 +190,7 @@ impl Launcher {
                     return Ok(Ok((summary, version)));
                 }
                 match store.versions(&file.project_id, content_type, &target).await {
-                    Ok(versions) => match xcvoxel_store::resolve::pick(versions) {
+                    Ok(versions) => match xcvoxel_store::resolve::pick_for(versions, &target) {
                         Some(version) => Ok(Ok((summary, version))),
                         None => Ok(Err(summary.title)),
                     },
@@ -204,15 +219,31 @@ impl Launcher {
         inst: Option<&InstanceRecord>,
         project: &ProjectSummary,
     ) -> AppResult<Version> {
-        let target = inst.map(target_of).unwrap_or_default();
+        let target = inst.map(|inst| self.target_of(inst)).unwrap_or_default();
+        self.newest_version_for(&target, inst, project).await
+    }
+
+    pub async fn newest_version_for(
+        &self,
+        target: &Target,
+        inst: Option<&InstanceRecord>,
+        project: &ProjectSummary,
+    ) -> AppResult<Version> {
         let registry = self.registry();
         let store = registry.get(&project.store_id)?;
-        let versions = store.versions(&project.id, project.content_type, &target).await?;
-        xcvoxel_store::resolve::pick(versions).ok_or_else(|| AppError::NoVersion {
+        let versions = store.versions(&project.id, project.content_type, target).await?;
+        xcvoxel_store::resolve::pick_for(versions, target).ok_or_else(|| AppError::NoVersion {
             project: project.title.clone(),
             target: inst.map_or_else(
                 || "any Minecraft".into(),
-                |inst| format!("{} {}", inst.loader, inst.mc_version),
+                |inst| {
+                    let all = target.all_mc_versions();
+                    if all.len() > 1 {
+                        format!("{} {}", inst.loader, all.join(" / "))
+                    } else {
+                        format!("{} {}", inst.loader, inst.mc_version)
+                    }
+                },
             ),
         })
     }
@@ -224,31 +255,72 @@ impl Launcher {
         inst: &InstanceRecord,
         projects: Vec<(ProjectSummary, Option<Version>)>,
     ) -> AppResult<InstallPlan> {
-        let find = async |(project, version): (ProjectSummary, Option<Version>)| {
-            let version = match version {
-                Some(version) => Ok(version),
-                None => self.newest_version(Some(inst), &project).await,
-            };
-            (project, version)
-        };
-        let mut found = stream::iter(projects).map(find).buffered(VERSION_REQUESTS);
+        self.plan_content_with_fallback(inst, projects, None).await
+    }
+
+    /// Like [`Self::plan_content`], falling back to `fallback_target` (for example when the user
+    /// unlocked Discover version/loader filters) if no build fits the instance's own target.
+    pub async fn plan_content_with_fallback(
+        &self,
+        inst: &InstanceRecord,
+        projects: Vec<(ProjectSummary, Option<Version>)>,
+        fallback_target: Option<Target>,
+    ) -> AppResult<InstallPlan> {
+        let primary = self.target_of(inst);
         let (mut wanted, mut unresolved, mut last) = (Vec::new(), Vec::new(), None);
-        while let Some((project, version)) = found.next().await {
-            match version {
-                Ok(version) => wanted.push((project, version)),
-                Err(err @ AppError::NoVersion { .. }) => {
-                    let needed_by = String::new();
-                    unresolved.push(Unresolved { name: project.title, needed_by });
-                    last = Some(err);
+        {
+            let fallback_ref = fallback_target.as_ref();
+            let find = async |(project, version): (ProjectSummary, Option<Version>)| {
+                let version = match version {
+                    Some(version) => Ok(version),
+                    None => match self.newest_version_for(&primary, Some(inst), &project).await {
+                        Ok(v) => Ok(v),
+                        Err(AppError::NoVersion { .. }) if fallback_ref.is_some() => {
+                            self.newest_version_for(
+                                fallback_ref.expect("checked"),
+                                Some(inst),
+                                &project,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    },
+                };
+                (project, version)
+            };
+            let mut found = stream::iter(projects).map(find).buffered(VERSION_REQUESTS);
+            while let Some((project, version)) = found.next().await {
+                match version {
+                    Ok(version) => wanted.push((project, version)),
+                    Err(err @ AppError::NoVersion { .. }) => {
+                        let needed_by = String::new();
+                        unresolved.push(Unresolved { name: project.title, needed_by });
+                        last = Some(err);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
         }
         if let Some(err) = last.filter(|_| wanted.is_empty()) {
             return Err(err);
         }
+        let dep_target = match fallback_target {
+            Some(fallback) => {
+                let mut merged = primary.clone();
+                merged = merged.with_extra_mc_versions(
+                    fallback.all_mc_versions().into_iter().map(str::to_string),
+                );
+                for loader in fallback.loaders {
+                    if !merged.loaders.contains(&loader) {
+                        merged.loaders.push(loader);
+                    }
+                }
+                merged
+            }
+            None => primary,
+        };
         let installed = self.tracked_files(inst);
-        let mut plan = plan_install(&self.registry(), wanted, &target_of(inst), &installed).await?;
+        let mut plan = plan_install(&self.registry(), wanted, &dep_target, &installed).await?;
         plan.unresolved.append(&mut unresolved);
         Ok(plan)
     }
@@ -270,7 +342,7 @@ impl Launcher {
 
     /// Look for mods other mods are missing.
     pub async fn plan_missing(&self, inst: &InstanceRecord, ids: &[String]) -> InstallPlan {
-        plan_missing_mods(&self.registry(), ids, &target_of(inst)).await
+        plan_missing_mods(&self.registry(), ids, &self.target_of(inst)).await
     }
 
     /// Install planned items. Files that need the browser are remembered for later.
@@ -350,14 +422,10 @@ impl Launcher {
             ModUpdateChannel::Beta => ReleaseChannel::Beta,
             ModUpdateChannel::Alpha => ReleaseChannel::Alpha,
         };
-        let found = find_updates_with_channel(
-            &registry,
-            &items,
-            kind.content_type(),
-            &target_of(inst),
-            min_channel,
-        )
-        .await;
+        let target = self.target_of(inst);
+        let found =
+            find_updates_with_channel(&registry, &items, kind.content_type(), &target, min_channel)
+                .await;
         Ok(ContentUpdates { recognized: !changed.is_empty(), ..found })
     }
 

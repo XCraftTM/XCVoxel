@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-use xcvoxel_app::content::target_of;
 use xcvoxel_app::{
     AppError, AppResult, Change, Deletion, Launcher, LogToRead, ModChange, NewInstance,
     PackOptions, Suspect,
@@ -13,7 +12,7 @@ use xcvoxel_core::{
     ContentType, GraphicsBackend, InstanceRecord, LoaderKind, MemoryOptions, local_time,
 };
 use xcvoxel_instance::{
-    ContentItem, ContentKind, ContentProblem, content, find_problems, logs, worlds,
+    ContentItem, ContentKind, ContentProblem, content, find_problems_for, logs, worlds,
 };
 use xcvoxel_launch::{CrashHint, CrashKind, MessageGroup};
 use xcvoxel_net::DownloadProgress;
@@ -149,7 +148,12 @@ pub async fn show_instance(launcher: &Launcher, name: &str) -> AppResult<Value> 
             })
             .collect();
         let mods = launcher.scan_content(&scanned, ContentKind::Mod);
-        let problems = find_problems(&mods, scanned.loader, &scanned.mc_version);
+        let accepted = launcher
+            .settings(&scanned)
+            .ok()
+            .unwrap_or_default()
+            .accepted_mc_versions(&scanned.mc_version);
+        let problems = find_problems_for(&mods, scanned.loader, &accepted);
         let manual = launcher.manual_downloads(&scanned);
         let missing_local = launcher.missing_tracked_count(&scanned);
         Ok(json!({
@@ -453,8 +457,9 @@ pub async fn search(launcher: &Launcher, search: Search) -> AppResult<Value> {
     query.text = search.text;
     query.limit = search.limit.clamp(1, 50);
     if let Some(name) = &search.instance {
-        let target = target_of(&launcher.find_instance(name)?);
-        (query.mc_versions, query.loaders) = (Vec::from_iter(target.mc_version), target.loaders);
+        let target = launcher.target_of(&launcher.find_instance(name)?);
+        query.mc_versions = target.all_mc_versions().into_iter().map(str::to_string).collect();
+        query.loaders = target.loaders;
     }
     if let Some(version) = search.minecraft {
         query.mc_versions = vec![version];
@@ -513,7 +518,7 @@ pub async fn show_project(
     instance: Option<&str>,
 ) -> AppResult<Value> {
     let target = match instance {
-        Some(name) => target_of(&launcher.find_instance(name)?),
+        Some(name) => launcher.target_of(&launcher.find_instance(name)?),
         None => Default::default(),
     };
     let details = find_project(launcher, store, project).await?;

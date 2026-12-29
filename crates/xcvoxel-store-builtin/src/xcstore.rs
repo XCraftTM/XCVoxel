@@ -676,6 +676,9 @@ impl XcStore {
         if let Some((content, target)) = filter {
             body["type"] = json!(type_name(content));
             body["mcVersion"] = json!(target.mc_version);
+            if !target.extra_mc_versions.is_empty() {
+                body["mcVersions"] = json!(target.all_mc_versions());
+            }
             body["loaders"] = json!(target.loaders.iter().map(|l| l.as_str()).collect::<Vec<_>>());
         }
         let mut answer: RawLookup = match &self.source {
@@ -845,14 +848,20 @@ impl StoreProvider for XcStore {
     ) -> StoreResult<Vec<Version>> {
         let Some(catalog) = self.catalog().await? else {
             let mut params = vec![("type", type_name(content_type))];
-            params.extend(target.mc_version.iter().map(|version| ("mcVersion", version.clone())));
+            if target.extra_mc_versions.is_empty() {
+                params
+                    .extend(target.mc_version.iter().map(|version| ("mcVersion", version.clone())));
+            }
             params.extend(target.loaders.iter().map(|l| ("loader", l.as_str().to_string())));
             let path = format!("/projects/{}/versions", segment(project_id));
-            let filter = json!({
+            let mut filter = json!({
                 "type": type_name(content_type),
-                "mcVersion": target.mc_version,
+                "mcVersion": if target.extra_mc_versions.is_empty() { &target.mc_version } else { &None },
                 "loaders": target.loaders.iter().map(|l| l.as_str()).collect::<Vec<_>>(),
             });
+            if !target.extra_mc_versions.is_empty() {
+                filter["mcVersions"] = json!(target.all_mc_versions());
+            }
             let answer: RawVersions = self
                 .ask(Question {
                     path,

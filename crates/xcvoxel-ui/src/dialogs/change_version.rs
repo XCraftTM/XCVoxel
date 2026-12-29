@@ -20,8 +20,8 @@ use xcvoxel_meta::{LoaderVersion, loader_versions, preferred_version};
 use super::{form_body, form_footer};
 use crate::backend;
 use crate::components::{
-    HoverUnless as _, ListScroll as _, badge, button, hint, notice_box, pressable, small_icon,
-    switch, u,
+    HoverUnless as _, ListScroll as _, badge, button, hint, notice_box, pick_box, pressable,
+    small_icon, switch, u,
 };
 use crate::shell::XcVoxelShell;
 use crate::skeleton;
@@ -485,6 +485,337 @@ impl Render for ChangeLoaderVersion {
     }
 }
 
+// ---- Extra compatible Minecraft versions picker -----------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompatRow {
+    id: SharedString,
+    date: SharedString,
+    is_snapshot: bool,
+    is_custom: bool,
+}
+
+fn compat_rows(
+    manifest: Option<&xcvoxel_meta::VersionManifestV2>,
+    primary: &str,
+    selected: &[String],
+    query: &str,
+    snapshots: bool,
+) -> Vec<CompatRow> {
+    let trimmed = query.trim();
+    let needle = trimmed.to_lowercase();
+    let mut rows: Vec<CompatRow> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(manifest) = manifest {
+        for v in &manifest.versions {
+            if v.id == primary {
+                continue;
+            }
+            let is_release = v.version_type == "release";
+            let is_selected = selected.iter().any(|s| s == &v.id);
+            if !snapshots && !is_release && !is_selected {
+                continue;
+            }
+            if !needle.is_empty() && !v.id.to_lowercase().contains(&needle) {
+                continue;
+            }
+            seen.insert(v.id.clone());
+            rows.push(CompatRow {
+                id: v.id.clone().into(),
+                date: v.release_time.get(..10).unwrap_or_default().to_string().into(),
+                is_snapshot: !is_release,
+                is_custom: false,
+            });
+        }
+    }
+    // Keep any saved custom versions visible even when offline or not in Mojang's manifest.
+    for version in selected {
+        if version == primary || seen.contains(version) {
+            continue;
+        }
+        if !needle.is_empty() && !version.to_lowercase().contains(&needle) {
+            continue;
+        }
+        seen.insert(version.clone());
+        rows.insert(
+            0,
+            CompatRow {
+                id: version.clone().into(),
+                date: SharedString::default(),
+                is_snapshot: false,
+                is_custom: true,
+            },
+        );
+    }
+    if !trimmed.is_empty() && trimmed != primary && !seen.contains(trimmed) {
+        rows.insert(
+            0,
+            CompatRow {
+                id: trimmed.to_string().into(),
+                date: SharedString::default(),
+                is_snapshot: false,
+                is_custom: true,
+            },
+        );
+    }
+    rows
+}
+
+struct CompatibleVersionsDialog {
+    shell: Entity<XcVoxelShell>,
+    id: String,
+    primary: String,
+    selected: Vec<String>,
+    snapshots: bool,
+    search: Entity<InputState>,
+    rows: Vec<CompatRow>,
+    scroll: UniformListScrollHandle,
+    manifest_seen: bool,
+    _subscription: Subscription,
+}
+
+/// Open a multi-select searchable picker for extra compatible Minecraft versions of an instance.
+pub fn open_compatible_versions(
+    shell: &Entity<XcVoxelShell>,
+    id: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let state = &shell.read(cx).state;
+    let Some(inst) = state.instance(id).cloned() else {
+        return;
+    };
+    let initial = state.compatible_versions.get(id).cloned().unwrap_or_default();
+    let title = state.t("parts.compat_versions");
+    let search_text = state.t("create.search_version");
+    if state.mojang_manifest.is_none() && !state.manifest_loading {
+        let shell = shell.clone();
+        cx.defer(move |cx| shell.update(cx, |shell, cx| shell.load_minecraft_versions(cx)));
+    }
+    let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_text));
+    let form = cx.new(|cx| {
+        let _subscription =
+            cx.subscribe(&search, |this: &mut CompatibleVersionsDialog, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.update_rows(cx);
+                }
+            });
+        let manifest_seen = shell.read(cx).state.mojang_manifest.is_some();
+        let mut this = CompatibleVersionsDialog {
+            shell: shell.clone(),
+            id: inst.id.clone(),
+            primary: inst.mc_version.clone(),
+            selected: initial,
+            snapshots: false,
+            search,
+            rows: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            manifest_seen,
+            _subscription,
+        };
+        this.update_rows(cx);
+        this
+    });
+    window.open_dialog(cx, move |dialog, _, _| {
+        let submit = form.clone();
+        dialog
+            .title(title.clone())
+            .w(px(520.0))
+            .on_ok(move |_, _, cx| submit.update(cx, |form, cx| form.submit(cx)))
+            .child(form.clone())
+    });
+}
+
+impl CompatibleVersionsDialog {
+    fn update_rows(&mut self, cx: &mut Context<Self>) {
+        let state = &self.shell.read(cx).state;
+        self.manifest_seen = state.mojang_manifest.is_some();
+        let query = self.search.read(cx).value().to_string();
+        self.rows = compat_rows(
+            state.mojang_manifest.as_ref(),
+            &self.primary,
+            &self.selected,
+            &query,
+            self.snapshots,
+        );
+        cx.notify();
+    }
+
+    fn toggle(&mut self, version: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.selected.iter().position(|v| v == version) {
+            self.selected.remove(pos);
+        } else if version != self.primary {
+            self.selected.push(version.to_string());
+        }
+        self.update_rows(cx);
+    }
+
+    fn submit(&self, cx: &mut Context<Self>) -> bool {
+        let versions = self.selected.clone();
+        let id = self.id.clone();
+        self.shell.update(cx, |shell, cx| {
+            shell.state.edit_settings(&id, |settings| {
+                settings.compatible_mc_versions = versions;
+            });
+            shell.files_changed(cx);
+        });
+        true
+    }
+
+    fn list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.shell.read(cx).state;
+        let p = state.palette;
+        if state.mojang_manifest.is_none() && state.manifest_loading && self.rows.is_empty() {
+            return skeleton::rows(6, ROW_HEIGHT, 0.0, p);
+        }
+        if self.rows.is_empty() {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(hint(state.t("create.no_match"), p))
+                .into_any_element();
+        }
+        uniform_list(
+            "compat-mc-versions",
+            self.rows.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                range.filter_map(|ix| this.row_view(ix, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full()
+        .py(u(4.0))
+        .into_any_element()
+    }
+
+    fn row_view(&self, ix: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let row = self.rows.get(ix)?;
+        let state = &self.shell.read(cx).state;
+        let p = state.palette;
+        let checked = self.selected.iter().any(|v| v == row.id.as_ref());
+        let version = row.id.to_string();
+        let extra_badge = if row.is_custom && !checked {
+            Some(badge(state.t("action.add"), p.accent_aqua))
+        } else if row.is_snapshot {
+            Some(badge(state.t("create.snapshot"), p.status_warn))
+        } else {
+            None
+        };
+        Some(
+            pressable(SharedString::from(format!("compat-version-{}", row.id)), row.id.clone(), p)
+                .role(Role::ListBoxOption)
+                .aria_selected(checked)
+                .flex()
+                .items_center()
+                .w_full()
+                .h(u(ROW_HEIGHT))
+                .px(u(10.0))
+                .gap(u(10.0))
+                .rounded(p.radius_sm)
+                .when(checked, |el| el.bg(p.accent_aqua_soft).text_color(p.accent_aqua))
+                .hover_unless(checked, move |s| s.bg(p.bg_elevated))
+                .child(pick_box(checked, p))
+                .child(row.id.clone())
+                .children(extra_badge)
+                .child(div().flex_1())
+                .when(!row.date.is_empty(), |el| {
+                    el.child(
+                        div().text_size(u(13.0)).text_color(p.text_muted).child(row.date.clone()),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&version, cx)))
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for CompatibleVersionsDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.manifest_seen && self.shell.read(cx).state.mojang_manifest.is_some() {
+            self.update_rows(cx);
+        }
+        let list = self.list(cx);
+        let state = &self.shell.read(cx).state;
+        let p = state.palette;
+        let subtitle = state.tf("parts.compat_for", &[("version", &self.primary)]);
+        let selected_chips: Vec<AnyElement> = self
+            .selected
+            .iter()
+            .enumerate()
+            .map(|(ix, version)| {
+                let v = version.clone();
+                let label: SharedString = version.clone().into();
+                pressable(SharedString::from(format!("compat-picked-{ix}")), label.clone(), p)
+                    .flex()
+                    .items_center()
+                    .h(u(26.0))
+                    .px(u(9.0))
+                    .gap(u(5.0))
+                    .rounded(p.radius_sm)
+                    .bg(p.accent_aqua_soft)
+                    .text_color(p.accent_aqua)
+                    .text_size(u(13.0))
+                    .hover(move |s| s.bg(p.bg_elevated))
+                    .child(label)
+                    .child(small_icon(IconName::X))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&v, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let submit = cx.entity();
+
+        form_body()
+            .child(
+                v_flex()
+                    .gap(u(8.0))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(u(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(p.text_secondary)
+                                    .child(subtitle),
+                            )
+                            .child(
+                                switch("compat-snapshots")
+                                    .label(state.t("create.snapshots"))
+                                    .checked(self.snapshots)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.snapshots = *checked;
+                                        this.update_rows(cx);
+                                    })),
+                            ),
+                    )
+                    .when(!selected_chips.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap(u(6.0)).children(selected_chips))
+                    })
+                    .child(
+                        Input::new(&self.search)
+                            .prefix(small_icon(IconName::Search).text_color(p.text_muted))
+                            .cleanable(true),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .h(u(LIST_HEIGHT))
+                            .rounded(p.radius_md)
+                            .bg(p.bg_base)
+                            .overflow_hidden()
+                            .child(list)
+                            .list_scrollbar(&self.scroll, ScrollbarAxis::Vertical),
+                    ),
+            )
+            .child(form_footer(state.t("action.cancel"), state.t("action.save"), move |_, cx| {
+                submit.update(cx, |form, cx| form.submit(cx))
+            }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +852,58 @@ mod tests {
                 is_recommended: false,
             }]
         );
+    }
+
+    #[test]
+    fn compat_rows_exclude_primary_and_offer_custom_query() {
+        let manifest = xcvoxel_meta::VersionManifestV2 {
+            latest: xcvoxel_meta::LatestVersions {
+                release: "26.4.1".into(),
+                snapshot: "26.5-pre1".into(),
+            },
+            versions: vec![
+                xcvoxel_meta::VersionSummary {
+                    id: "26.5-pre1".into(),
+                    version_type: "snapshot".into(),
+                    url: String::new(),
+                    time: String::new(),
+                    release_time: "2026-12-20T00:00:00Z".into(),
+                    sha1: String::new(),
+                    compliance_level: 1,
+                },
+                xcvoxel_meta::VersionSummary {
+                    id: "26.4.1".into(),
+                    version_type: "release".into(),
+                    url: String::new(),
+                    time: String::new(),
+                    release_time: "2026-12-10T00:00:00Z".into(),
+                    sha1: String::new(),
+                    compliance_level: 1,
+                },
+                xcvoxel_meta::VersionSummary {
+                    id: "26.4".into(),
+                    version_type: "release".into(),
+                    url: String::new(),
+                    time: String::new(),
+                    release_time: "2026-12-01T00:00:00Z".into(),
+                    sha1: String::new(),
+                    compliance_level: 1,
+                },
+            ],
+        };
+        let rows = compat_rows(Some(&manifest), "26.4.1", &[], "", false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id.as_ref(), "26.4");
+
+        // Snapshots shown when enabled, primary still excluded.
+        let with_snaps = compat_rows(Some(&manifest), "26.4.1", &[], "", true);
+        let ids: Vec<&str> = with_snaps.iter().map(|r| r.id.as_ref()).collect();
+        assert_eq!(ids, vec!["26.5-pre1", "26.4"]);
+
+        // Typing an unlisted version offers adding it as custom.
+        let custom = compat_rows(Some(&manifest), "26.4.1", &[], "26.3", false);
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].id.as_ref(), "26.3");
+        assert!(custom[0].is_custom);
     }
 }

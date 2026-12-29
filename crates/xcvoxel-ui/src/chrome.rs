@@ -140,15 +140,26 @@ fn crumbs(state: &LauncherState) -> Vec<(SharedString, Page)> {
             InstanceTab::Content(kind) => kind_label(kind),
             tab => tab_label(tab),
         };
-        vec![home, (state.t(label), Page::Instance(id.to_string(), tab))]
+        vec![
+            (state.t("nav.library"), Page::Library),
+            home,
+            (state.t(label), Page::Instance(id.to_string(), tab)),
+        ]
     };
-    let discover = |browse: &Browse| {
-        let mut crumbs = match &browse.instance {
-            Some(id) => instance(id, InstanceTab::with(browse.content)),
-            None => Vec::new(),
-        };
-        crumbs.push((state.t("nav.discover"), Page::Discover(browse.clone())));
-        crumbs
+    let discover = |browse: &Browse| match &browse.instance {
+        Some(id) => {
+            let mut crumbs = instance(id, InstanceTab::with(browse.content));
+            let label = match browse.content {
+                ContentType::Mod => "content.add_mods",
+                ContentType::ResourcePack => "content.add_resource_packs",
+                ContentType::Shader => "content.add_shaders",
+                ContentType::DataPack => "content.add_data_packs",
+                ContentType::World | ContentType::Modpack => "discover.add_content",
+            };
+            crumbs.push((state.t(label), Page::Discover(browse.clone())));
+            crumbs
+        }
+        None => vec![(state.t("nav.discover"), Page::Discover(browse.clone()))],
     };
     match page {
         Page::Library => vec![named("nav.library")],
@@ -314,15 +325,27 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
     let p = state.palette;
     let page = state.page();
     let discover = Page::Discover(Browse { content: ContentType::Modpack, instance: None });
-    let on_discover = matches!(page, Page::Discover(_) | Page::Project(..));
-    let on_library = matches!(page, Page::Library | Page::Instance(..) | Page::Playtime);
+    let in_instance_browse = matches!(
+        page,
+        Page::Discover(Browse { instance: Some(_), .. })
+            | Page::Project(Browse { instance: Some(_), .. }, _)
+    );
+    let on_discover = matches!(page, Page::Discover(_) | Page::Project(..)) && !in_instance_browse;
+    let on_library =
+        matches!(page, Page::Library | Page::Instance(..) | Page::Playtime) || in_instance_browse;
     let on_settings = matches!(page, Page::Settings(_));
 
     let pinned: Vec<AnyElement> = state
         .pinned_instances()
         .map(|inst| {
             let id = inst.id.clone();
-            let open = matches!(page, Page::Instance(open, _) if *open == id);
+            let open = matches!(
+                page,
+                Page::Instance(open, _)
+                    | Page::Discover(Browse { instance: Some(open), .. })
+                    | Page::Project(Browse { instance: Some(open), .. }, _)
+                    if *open == id
+            );
             let running = state.run(&id).is_some_and(|run| run.is_running());
             let name = SharedString::from(inst.name.clone());
             let menu = instance_menu(&cx.entity(), &id);
@@ -501,4 +524,62 @@ fn account_button(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
             ))
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use xcvoxel_app::{Launcher, NewInstance};
+    use xcvoxel_core::{DEFAULT_GROUP_NAME, LauncherPaths, LoaderKind};
+    use xcvoxel_instance::ContentKind;
+
+    use super::*;
+
+    #[test]
+    fn instance_and_browse_breadcrumbs_keep_library_root() {
+        let tmp = TempDir::new().expect("temp dir");
+        let launcher =
+            Launcher::open(LauncherPaths::from_root(tmp.path(), true)).expect("open launcher");
+        let mut state = LauncherState::new(launcher).expect("state");
+        let inst = state
+            .create_instance(NewInstance {
+                name: "Fabric 26.4.1".into(),
+                mc_version: "26.4.1".into(),
+                loader: LoaderKind::Fabric,
+                loader_version: None,
+                group: DEFAULT_GROUP_NAME.into(),
+                icon_key: String::new(),
+                graphics: Default::default(),
+            })
+            .expect("create instance");
+
+        // Instance page keeps Library as the first breadcrumb.
+        state.navigate(Page::Instance(inst.id.clone(), InstanceTab::Content(ContentKind::Mod)));
+        let pages: Vec<Page> = crumbs(&state).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            pages,
+            vec![
+                Page::Library,
+                Page::Instance(inst.id.clone(), InstanceTab::Content(ContentKind::Mod)),
+                Page::Instance(inst.id.clone(), InstanceTab::Content(ContentKind::Mod)),
+            ]
+        );
+        let labels: Vec<String> = crumbs(&state).into_iter().map(|(l, _)| l.to_string()).collect();
+        assert_eq!(labels[0], state.t("nav.library").as_ref());
+        assert_eq!(labels[1], "Fabric 26.4.1");
+
+        // Instance-scoped "Add mods" keeps Library > Instance > Mods > Add mods.
+        let browse = Browse { content: ContentType::Mod, instance: Some(inst.id.clone()) };
+        state.navigate(Page::Discover(browse.clone()));
+        let labels: Vec<String> = crumbs(&state).into_iter().map(|(l, _)| l.to_string()).collect();
+        assert_eq!(labels.len(), 4);
+        assert_eq!(labels[0], state.t("nav.library").as_ref());
+        assert_eq!(labels[1], "Fabric 26.4.1");
+        assert_eq!(labels[3], state.t("content.add_mods").as_ref());
+
+        // Standalone Discover stays rooted at Discover.
+        state.navigate(Page::Discover(Browse { content: ContentType::Modpack, instance: None }));
+        let labels: Vec<String> = crumbs(&state).into_iter().map(|(l, _)| l.to_string()).collect();
+        assert_eq!(labels, vec![state.t("nav.discover").to_string()]);
+    }
 }

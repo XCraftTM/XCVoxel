@@ -183,9 +183,27 @@ impl ContentItem {
         Some(meta.loaders.iter().any(|l| accepted.contains(l)))
     }
 
+    /// Whether a mod or pack fits at least one of the given Minecraft versions.
+    pub fn fits_any(&self, mc_versions: &[String]) -> Option<bool> {
+        let mut saw_false = false;
+        for version in mc_versions {
+            match self.fits(version) {
+                Some(true) => return Some(true),
+                Some(false) => saw_false = true,
+                None => {}
+            }
+        }
+        saw_false.then_some(false)
+    }
+
     /// Whether a mod or pack is known not to fit the instance's Minecraft version or loader.
     pub fn is_incompatible(&self, mc_version: &str, loader: LoaderKind) -> bool {
         self.fits(mc_version) == Some(false) || self.fits_loader(loader) == Some(false)
+    }
+
+    /// Whether a mod or pack is known not to fit any of the accepted Minecraft versions or loader.
+    pub fn is_incompatible_with(&self, mc_versions: &[String], loader: LoaderKind) -> bool {
+        self.fits_any(mc_versions) == Some(false) || self.fits_loader(loader) == Some(false)
     }
 }
 
@@ -474,6 +492,15 @@ pub fn find_problems(
     loader: LoaderKind,
     mc_version: &str,
 ) -> Vec<ContentProblem> {
+    find_problems_for(items, loader, &[mc_version.to_string()])
+}
+
+/// Like [`find_problems`], accepting mods that fit any version in `mc_versions`.
+pub fn find_problems_for(
+    items: &[ContentItem],
+    loader: LoaderKind,
+    mc_versions: &[String],
+) -> Vec<ContentProblem> {
     let enabled: Vec<(&ContentItem, &ModMetadata)> = items
         .iter()
         .filter(|item| item.enabled && item.kind == ContentKind::Mod)
@@ -516,7 +543,7 @@ pub fn find_problems(
             });
             continue;
         }
-        if item.fits(mc_version) == Some(false) {
+        if item.fits_any(mc_versions) == Some(false) {
             problems.push(ContentProblem::WrongMinecraft {
                 name: meta.name.clone(),
                 file: item.file_name.clone(),
@@ -717,6 +744,19 @@ mod tests {
                 required: "~1.20.1".into(),
             }]
         );
+
+        let accepted = vec!["1.21.4".to_string(), "1.20.1".to_string()];
+        assert_eq!(old.fits_any(&accepted), Some(true));
+        assert!(!old.is_incompatible_with(&accepted, LoaderKind::Fabric));
+        let accepted_problems = find_problems_for(&items, LoaderKind::Fabric, &accepted);
+        assert!(
+            !accepted_problems.iter().any(|p| matches!(p, ContentProblem::WrongMinecraft { .. })),
+            "extra compatible version should clear WrongMinecraft: {accepted_problems:?}"
+        );
+        assert!(accepted_problems.iter().any(|p| matches!(
+            p,
+            ContentProblem::MissingDependency { id, .. } if id == "missing_old_dep"
+        )));
     }
 
     #[test]

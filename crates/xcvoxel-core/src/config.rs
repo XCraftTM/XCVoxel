@@ -94,11 +94,19 @@ pub struct DiscoverConfig {
     pub without: Vec<String>,
     /// Hide projects that are already installed in the target instance.
     pub hide_installed: bool,
+    /// Continuously load more search results while scrolling instead of using pages.
+    pub infinite_scroll: bool,
 }
 
 impl Default for DiscoverConfig {
     fn default() -> Self {
-        Self { per_page: 20, layouts: BTreeMap::new(), without: Vec::new(), hide_installed: false }
+        Self {
+            per_page: 20,
+            layouts: BTreeMap::new(),
+            without: Vec::new(),
+            hide_installed: false,
+            infinite_scroll: false,
+        }
     }
 }
 

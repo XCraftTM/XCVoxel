@@ -13,7 +13,7 @@ use crate::shell::XcVoxelShell;
 use crate::state::Page;
 
 /// Pages that still look the same on the way back.
-const KEPT: usize = 5;
+const KEPT: usize = 12;
 
 /// Child view of the shell, so pages can read the shell while they are created and drawn.
 pub struct PageHost {
@@ -69,7 +69,16 @@ impl Render for PageHost {
             None => self.create(&page, window, cx),
         };
         self.pages.push((page, view.clone()));
-        self.pages.drain(..self.pages.len().saturating_sub(KEPT));
+        // Evict oldest pages past KEPT, keeping Discover alive as long as non-Discover pages
+        // can be dropped first so deep Project browsing still returns to the exact scroll spot.
+        while self.pages.len() > KEPT {
+            let drop_ix = self
+                .pages
+                .iter()
+                .position(|(kept, _)| !matches!(kept, Page::Discover(_)))
+                .unwrap_or(0);
+            self.pages.remove(drop_ix);
+        }
         div().size_full().child(view)
     }
 }

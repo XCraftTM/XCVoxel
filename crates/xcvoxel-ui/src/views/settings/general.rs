@@ -156,6 +156,14 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
         },
     );
 
+    let infinite_scroll = switch("infinite-scroll")
+        .checked(state.config.discover.infinite_scroll)
+        .on_click(cx.listener(|this, on: &bool, _, cx| {
+            this.state.config.discover.infinite_scroll = *on;
+            this.state.save_config();
+            cx.notify();
+        }));
+
     let themes_dir = state.paths().themes_dir();
     let open_themes = button("open-themes")
         .small()
@@ -188,6 +196,12 @@ pub fn appearance(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyEl
                     p,
                 ))
                 .child(setting_row(state.t("settings.language"), None, language, p))
+                .child(setting_row(
+                    state.t("settings.infinite_scroll"),
+                    Some(state.t("settings.infinite_scroll_hint")),
+                    infinite_scroll,
+                    p,
+                ))
                 .child(setting_row(
                     state.t("settings.tray"),
                     Some(state.t("settings.tray_hint")),

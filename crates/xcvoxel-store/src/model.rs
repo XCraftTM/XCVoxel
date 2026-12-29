@@ -312,6 +312,8 @@ pub enum ReleaseChannel {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Target {
     pub mc_version: Option<String>,
+    /// Additional compatible Minecraft versions accepted as fallback (e.g. `26.4` on `26.4.1`).
+    pub extra_mc_versions: Vec<String>,
     pub loaders: Vec<LoaderKind>,
 }
 
@@ -319,18 +321,45 @@ impl Target {
     pub fn new(mc_version: impl Into<String>, loader: LoaderKind) -> Self {
         Self {
             mc_version: Some(mc_version.into()),
+            extra_mc_versions: Vec::new(),
             loaders: loader.compatible_mod_loaders().to_vec(),
         }
     }
 
+    pub fn with_extra_mc_versions(mut self, versions: impl IntoIterator<Item = String>) -> Self {
+        for version in versions {
+            let trimmed = version.trim();
+            if trimmed.is_empty()
+                || self.mc_version.as_deref() == Some(trimmed)
+                || self.extra_mc_versions.iter().any(|existing| existing == trimmed)
+            {
+                continue;
+            }
+            self.extra_mc_versions.push(trimmed.to_string());
+        }
+        self
+    }
+
+    /// All accepted Minecraft versions, primary first.
+    pub fn all_mc_versions(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.extra_mc_versions.len());
+        if let Some(primary) = self.mc_version.as_deref() {
+            out.push(primary);
+        }
+        for extra in &self.extra_mc_versions {
+            if !out.contains(&extra.as_str()) {
+                out.push(extra.as_str());
+            }
+        }
+        out
+    }
+
     /// Loaders only matter for mods and modpacks.
     pub fn accepts(&self, version: &Version, content_type: ContentType) -> bool {
-        let version_fits = match &self.mc_version {
-            Some(wanted) => {
-                version.mc_versions.is_empty() || version.mc_versions.iter().any(|v| v == wanted)
-            }
-            None => true,
-        };
+        let accepted = self.all_mc_versions();
+        let version_fits = accepted.is_empty()
+            || version.mc_versions.is_empty()
+            || version.mc_versions.iter().any(|v| accepted.contains(&v.as_str()));
         let loader_matters = matches!(content_type, ContentType::Mod | ContentType::Modpack);
         version_fits
             && (!loader_matters

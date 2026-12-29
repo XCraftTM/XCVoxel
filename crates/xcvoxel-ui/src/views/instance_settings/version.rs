@@ -20,7 +20,7 @@ use super::SettingsTab;
 use crate::backend;
 use crate::components::{
     Disableable as _, Menu, MenuItem, NeedsInternet as _, badge, button, card, card_row, choice,
-    hint, icon_plate, more_button, section_title, setting_row, small_icon, switch, u,
+    hint, icon_plate, more_button, pressable, section_title, setting_row, small_icon, switch, u,
 };
 use crate::dialogs::{change_version, form_body, pick_files, prompt};
 use crate::main_window::open_link;
@@ -572,6 +572,135 @@ impl SettingsTab {
             })
     }
 
+    fn compatible_versions_card(
+        &self,
+        state: &LauncherState,
+        inst: &InstanceRecord,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = state.palette;
+        let is_blocked = self.is_blocked(state);
+        let (shell, id) = (self.shell.clone(), self.id.clone());
+        let edit_btn = button("edit-compat-versions")
+            .icon(small_icon(if self.settings.compatible_mc_versions.is_empty() {
+                IconName::Plus
+            } else {
+                IconName::Pencil
+            }))
+            .label(state.t(if self.settings.compatible_mc_versions.is_empty() {
+                "parts.compat_add"
+            } else {
+                "action.edit"
+            }))
+            .disabled(is_blocked)
+            .on_click(move |_, window, cx| {
+                change_version::open_compatible_versions(&shell, &id, window, cx);
+            });
+
+        // Quick one-click suggestion for patch versions such as `26.4.1` -> `26.4`.
+        let suggested_parent =
+            inst.mc_version.rsplit_once('.').map(|(prefix, _)| prefix.to_string()).filter(
+                |parent| {
+                    parent.contains('.')
+                        && !self.settings.compatible_mc_versions.iter().any(|v| v == parent)
+                        && state
+                            .mojang_manifest
+                            .as_ref()
+                            .is_none_or(|m| m.versions.iter().any(|v| v.id == *parent))
+                },
+            );
+
+        let chips: Vec<AnyElement> = self
+            .settings
+            .compatible_mc_versions
+            .iter()
+            .enumerate()
+            .map(|(ix, version)| {
+                let to_remove = version.clone();
+                let label: SharedString = version.clone().into();
+                let remove_label = state.t("action.remove");
+                pressable(
+                    SharedString::from(format!("remove-compat-{ix}")),
+                    SharedString::from(format!("{label} · {remove_label}")),
+                    p,
+                )
+                .flex()
+                .items_center()
+                .h(u(28.0))
+                .px(u(10.0))
+                .gap(u(6.0))
+                .rounded(p.radius_sm)
+                .bg(p.accent_aqua_soft)
+                .text_color(p.accent_aqua)
+                .text_size(u(13.0))
+                .hover(move |s| s.bg(p.bg_elevated))
+                .child(label)
+                .child(small_icon(IconName::X))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.is_blocked(&this.shell.read(cx).state) {
+                        return;
+                    }
+                    let version = to_remove.clone();
+                    this.edit(
+                        |settings| settings.compatible_mc_versions.retain(|v| v != &version),
+                        cx,
+                    );
+                    this.shell.update(cx, |shell, cx| shell.files_changed(cx));
+                }))
+                .into_any_element()
+            })
+            .collect();
+
+        let suggestion_chip = suggested_parent.map(|parent| {
+            let to_add = parent.clone();
+            let label = state.tf("parts.compat_quick_add", &[("version", &parent)]);
+            pressable("quick-add-compat", label.clone(), p)
+                .flex()
+                .items_center()
+                .h(u(28.0))
+                .px(u(10.0))
+                .gap(u(5.0))
+                .rounded(p.radius_sm)
+                .bg(p.bg_input)
+                .text_color(p.text_secondary)
+                .text_size(u(13.0))
+                .hover(move |s| s.bg(p.bg_elevated).text_color(p.text_primary))
+                .child(small_icon(IconName::Plus))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.is_blocked(&this.shell.read(cx).state) {
+                        return;
+                    }
+                    let version = to_add.clone();
+                    this.edit(
+                        |settings| {
+                            if !settings.compatible_mc_versions.iter().any(|v| v == &version) {
+                                settings.compatible_mc_versions.push(version);
+                            }
+                        },
+                        cx,
+                    );
+                    this.shell.update(cx, |shell, cx| shell.files_changed(cx));
+                }))
+                .into_any_element()
+        });
+
+        let has_chips = !chips.is_empty() || suggestion_chip.is_some();
+        card(p)
+            .child(setting_row(
+                state.t("parts.compat_versions"),
+                Some(state.t("parts.compat_versions_hint")),
+                edit_btn,
+                p,
+            ))
+            .when(has_chips, |el| {
+                el.child(
+                    card_row(p).flex_wrap().gap(u(8.0)).children(chips).children(suggestion_chip),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(super) fn version(
         &self,
         state: &LauncherState,
@@ -624,6 +753,8 @@ impl SettingsTab {
                 })
         };
 
+        let compat_card = self.compatible_versions_card(state, inst, cx);
+
         v_flex()
             .id("parts")
             .gap(u(20.0))
@@ -632,6 +763,7 @@ impl SettingsTab {
                 this.add_files(dropped.paths().to_vec(), window, cx);
             }))
             .child(card(p).children(parts.map(|part| self.part_row(part, state, inst, cx))))
+            .child(compat_card)
             .child(
                 h_flex()
                     .gap(u(16.0))

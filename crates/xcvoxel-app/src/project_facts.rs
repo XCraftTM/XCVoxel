@@ -7,7 +7,6 @@ use xcvoxel_core::{ContentType, InstanceRecord, McVersion, StoreKind, parse_rfc3
 use xcvoxel_store::resolve::pick;
 use xcvoxel_store::{DependencyKind, ProjectDetails, ProjectSummary, SearchQuery, SortBy, Target};
 
-use crate::content::target_of;
 use crate::error::AppResult;
 use crate::launcher::Launcher;
 
@@ -101,12 +100,12 @@ impl Launcher {
         details: &ProjectDetails,
     ) -> AppResult<Vec<(ProjectSummary, DependencyKind)>> {
         let project = &details.summary;
-        let target = inst.map(target_of).unwrap_or_else(|| {
+        let target = inst.map(|inst| self.target_of(inst)).unwrap_or_else(|| {
             // Popular projects have thousands of versions, so only ask for the newest Minecraft.
             let versions =
                 details.mc_versions.iter().filter(|raw| raw.parse::<McVersion>().is_ok());
             let newest = versions.max_by_key(|raw| raw.parse::<McVersion>().ok());
-            Target { mc_version: newest.cloned(), loaders: Vec::new() }
+            Target { mc_version: newest.cloned(), ..Target::default() }
         });
         let registry = self.registry();
         let store = registry.get(&project.store_id)?;

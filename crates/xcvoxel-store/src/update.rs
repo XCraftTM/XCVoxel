@@ -13,7 +13,7 @@ use xcvoxel_net::FileHashes;
 use crate::error::StoreResult;
 use crate::model::{LocalFile, ReleaseChannel, Target, Version};
 use crate::registry::StoreRegistry;
-use crate::resolve::pick;
+use crate::resolve::pick_with_channel;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCandidate {
@@ -177,8 +177,10 @@ pub async fn find_updates_with_channel(
     let updated: HashSet<String> = updates.iter().map(|update| update.file_name.clone()).collect();
     // An enabled mod that does not even fit the target Minecraft version or loader (for example
     // right after changing an instance's MC version) must not hold back updates for other mods.
+    let accepted_mc: Vec<String> =
+        target.all_mc_versions().into_iter().map(str::to_string).collect();
     let compatible_for_target = |other: &&ContentItem| {
-        let mc_ok = target.mc_version.as_deref().is_none_or(|mc| other.fits(mc) != Some(false));
+        let mc_ok = accepted_mc.is_empty() || other.fits_any(&accepted_mc) != Some(false);
         let loader_ok = target.loaders.is_empty()
             || other.meta.as_ref().is_none_or(|meta| {
                 meta.loaders.is_empty() || meta.loaders.iter().any(|l| target.loaders.contains(l))
@@ -277,11 +279,16 @@ async fn check_store(
             versions.truncate(current + 1);
         }
         let newest = if on_pre_release {
-            versions.into_iter().next()
-        } else if min_channel == ReleaseChannel::Release {
-            pick(versions)
+            let primary = target.mc_version.as_deref();
+            let is_primary = |v: &Version| {
+                primary.is_none_or(|mc| {
+                    v.mc_versions.is_empty() || v.mc_versions.iter().any(|m| m == mc)
+                })
+            };
+            let pos = versions.iter().position(is_primary).unwrap_or(0);
+            versions.into_iter().nth(pos)
         } else {
-            versions.iter().find(|v| v.channel >= min_channel).cloned().or_else(|| pick(versions))
+            pick_with_channel(versions, target, min_channel)
         };
         StoreResult::Ok(newest.and_then(|version| candidate(item, tracked, version)))
     });
@@ -513,5 +520,37 @@ mod tests {
         assert_eq!(found.updates.len(), 1);
         assert_eq!(found.updates[0].version.id, "lib0.9.0");
         assert!(found.held_back.is_empty());
+    }
+
+    #[tokio::test]
+    async fn extra_compatible_mc_versions_find_updates_and_prefer_primary() {
+        let tmp = TempDir::new().expect("temp dir");
+        let items = [item(&tmp, "a", "a1", false), item(&tmp, "b", "b1", false)];
+        let mut store = FakeStore::new("one");
+        // Mod A only has updates marked for 26.4; Mod B has both a newer 26.4 and a 26.4.1 build.
+        store.versions = vec![
+            version("one", "a", "a2", "26.4", &[]),
+            version("one", "a", "a1", "26.4", &[]),
+            version("one", "b", "b2_extra", "26.4", &[]),
+            version("one", "b", "b2_primary", "26.4.1", &[]),
+            version("one", "b", "b1", "26.4", &[]),
+        ];
+        let registry = StoreRegistry::new(vec![Arc::new(store)]);
+
+        // Without extra compatible versions, Mod A gets no update on 26.4.1.
+        let strict = Target::new("26.4.1", LoaderKind::Fabric);
+        let found = find_updates(&registry, &items, ContentType::Mod, &strict).await;
+        assert_eq!(found.updates.len(), 1);
+        assert_eq!(found.updates[0].version.id, "b2_primary");
+
+        // With 26.4 added as compatible, Mod A updates to a2 while Mod B still prefers 26.4.1.
+        let flexible = strict.with_extra_mc_versions(["26.4".to_string()]);
+        let found = find_updates(&registry, &items, ContentType::Mod, &flexible).await;
+        let ids: Vec<(&str, &str)> = found
+            .updates
+            .iter()
+            .map(|u| (u.tracked.name.as_str(), u.version.id.as_str()))
+            .collect();
+        assert_eq!(ids, vec![("a", "a2"), ("b", "b2_primary")]);
     }
 }

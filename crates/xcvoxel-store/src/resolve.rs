@@ -197,7 +197,7 @@ async fn find_version(
         return Ok(Some((project.clone(), version)));
     }
     let versions = own.versions(&project.id, project.content_type, target).await?;
-    if let Some(version) = pick(versions) {
+    if let Some(version) = pick_for(versions, target) {
         return Ok(Some((project.clone(), version)));
     }
     for store in registry.all() {
@@ -210,7 +210,7 @@ async fn find_version(
         }
         let other = other.summary;
         let versions = store.versions(&other.id, other.content_type, target).await;
-        if let Some(version) = versions.ok().and_then(pick) {
+        if let Some(version) = versions.ok().and_then(|v| pick_for(v, target)) {
             debug!(project = project.title, store = store.info().id, "using another store");
             return Ok(Some((other, version)));
         }
@@ -222,6 +222,31 @@ async fn find_version(
 pub fn pick(versions: Vec<Version>) -> Option<Version> {
     let release = versions.iter().position(|v| v.channel == crate::model::ReleaseChannel::Release);
     versions.into_iter().nth(release.unwrap_or(0))
+}
+
+/// The newest release preferring the target's primary Minecraft version over extra compatible
+/// versions, or the newest pre-release if there is no release.
+pub fn pick_for(versions: Vec<Version>, target: &Target) -> Option<Version> {
+    pick_with_channel(versions, target, crate::model::ReleaseChannel::Release)
+}
+
+/// Like [`pick_for`], accepting builds down to `min_channel`.
+pub fn pick_with_channel(
+    versions: Vec<Version>,
+    target: &Target,
+    min_channel: crate::model::ReleaseChannel,
+) -> Option<Version> {
+    let primary = target.mc_version.as_deref();
+    let is_primary = |v: &Version| {
+        primary.is_none_or(|mc| v.mc_versions.is_empty() || v.mc_versions.iter().any(|m| m == mc))
+    };
+    let pos = versions
+        .iter()
+        .position(|v| v.channel >= min_channel && is_primary(v))
+        .or_else(|| versions.iter().position(|v| v.channel >= min_channel))
+        .or_else(|| versions.iter().position(is_primary))
+        .unwrap_or(0);
+    versions.into_iter().nth(pos)
 }
 
 /// Look for mods by the ids other mods ask for. Stores often use the mod id as slug. The caller
@@ -249,7 +274,7 @@ pub async fn plan_missing_mods(
                 }
                 let project = details.summary;
                 let versions = store.versions(&project.id, ContentType::Mod, target).await;
-                if let Some(version) = versions.ok().and_then(pick) {
+                if let Some(version) = versions.ok().and_then(|v| pick_for(v, target)) {
                     plan.items.push(PlannedItem {
                         project,
                         version,

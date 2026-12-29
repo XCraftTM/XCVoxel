@@ -532,13 +532,37 @@ impl StoreProvider for CurseForge {
         content_type: ContentType,
         target: &Target,
     ) -> StoreResult<Vec<Version>> {
-        let mut params = vec![("index", "0".to_string()), ("pageSize", "50".to_string())];
-        if let Some(version) = &target.mc_version {
-            params.push(("gameVersion", version.clone()));
-        }
         let path = format!("/mods/{}/files", segment(project_id));
-        let answer: Answer<Vec<File>> = self.get(&path, &params).await?;
-        let mut versions = self.versions_from(answer.data).await?;
+        let mc_versions = target.all_mc_versions();
+        let files = if mc_versions.len() <= 1 {
+            let mut params = vec![("index", "0".to_string()), ("pageSize", "50".to_string())];
+            if let Some(version) = mc_versions.first() {
+                params.push(("gameVersion", (*version).to_string()));
+            }
+            let answer: Answer<Vec<File>> = self.get(&path, &params).await?;
+            answer.data
+        } else {
+            let fetches = mc_versions.iter().map(|version| {
+                let path = path.clone();
+                let params = vec![
+                    ("index", "0".to_string()),
+                    ("pageSize", "50".to_string()),
+                    ("gameVersion", (*version).to_string()),
+                ];
+                async move { self.get::<Vec<File>>(&path, &params).await }
+            });
+            let mut seen = HashSet::new();
+            let mut merged = Vec::new();
+            for answer in futures_util::future::try_join_all(fetches).await? {
+                for file in answer.data {
+                    if seen.insert(file.id) {
+                        merged.push(file);
+                    }
+                }
+            }
+            merged
+        };
+        let mut versions = self.versions_from(files).await?;
         versions.retain(|version| target.accepts(version, content_type));
         versions.sort_by_key(|version| std::cmp::Reverse(version.published));
         Ok(versions)

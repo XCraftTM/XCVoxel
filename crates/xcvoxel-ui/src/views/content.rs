@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 use xcvoxel_app::Launcher;
 use xcvoxel_core::{ContentSort, ContentType, InstanceRecord, LoaderKind, ModUpdateChannel};
-use xcvoxel_instance::content::{ContentProblem, find_problems, set_enabled};
+use xcvoxel_instance::content::{ContentProblem, find_problems_for, set_enabled};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{ContentIndex, ContentItem, ContentKind, TrackedFile};
 use xcvoxel_store::{ContentUpdates, ManualDownload, UpdateCandidate};
@@ -104,8 +104,8 @@ pub struct ContentTab {
     folder: Option<Folder>,
     scan: Option<Task<()>>,
     updates: HashMap<ContentKind, UpdateCheck>,
-    /// Minecraft version and loader the updates were looked up for.
-    target: Option<(String, LoaderKind)>,
+    /// Accepted Minecraft versions and loader the updates were looked up for.
+    target: Option<(Vec<String>, LoaderKind)>,
     search: Entity<InputState>,
     filter: Filter,
     /// Files the user marked, by their name without `.disabled`.
@@ -276,7 +276,8 @@ impl ContentTab {
         let Some(inst) = state.instance(&self.id).cloned() else {
             return;
         };
-        let target = Some((inst.mc_version.clone(), inst.loader));
+        let accepted = state.accepted_mc_versions(&inst);
+        let target = Some((accepted.clone(), inst.loader));
         if self.target != target {
             self.target = target;
             self.updates.clear();
@@ -299,11 +300,7 @@ impl ContentTab {
                 Folder {
                     previous,
                     missing_tracked,
-                    problems: find_problems(
-                        &items[&ContentKind::Mod],
-                        inst.loader,
-                        &inst.mc_version,
-                    ),
+                    problems: find_problems_for(&items[&ContentKind::Mod], inst.loader, &accepted),
                     manual: launcher.manual_downloads(&inst),
                     items,
                 }
@@ -1441,7 +1438,8 @@ pub fn misfit(
         );
         return Some(sign(("misfit", row), IconName::TriangleAlert, text, color));
     }
-    if item.fits(&inst.mc_version) == Some(false) {
+    let accepted = state.accepted_mc_versions(inst);
+    if item.fits_any(&accepted) == Some(false) {
         let text = match item.mc_requirement() {
             Some(required) => state.tf(
                 "content.other_version_needs",
@@ -1560,9 +1558,10 @@ impl Render for ContentTab {
         }
         self.refresh(window, cx);
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let target = self
-            .instance(&self.shell.read(cx).state)
-            .map(|inst| (inst.mc_version.clone(), inst.loader));
+        let target = {
+            let state = &self.shell.read(cx).state;
+            self.instance(state).map(|inst| (state.accepted_mc_versions(inst), inst.loader))
+        };
         let (sort, reversed) = {
             let cfg = &self.shell.read(cx).state.config;
             (cfg.content_sort, cfg.content_sort_reversed)
@@ -1580,7 +1579,7 @@ impl Render for ContentTab {
                     Filter::Updated => self.previous_of(item).is_some(),
                     Filter::Incompatible => target
                         .as_ref()
-                        .is_some_and(|(mc, loader)| item.is_incompatible(mc, *loader)),
+                        .is_some_and(|(mc, loader)| item.is_incompatible_with(mc, *loader)),
                 };
                 shown && matches(item, &query)
             })

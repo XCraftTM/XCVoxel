@@ -320,6 +320,8 @@ pub struct LauncherState {
 
     pub groups: Vec<InstanceGroupRecord>,
     pub instances: Vec<InstanceRecord>,
+    /// Extra compatible Minecraft versions per instance id, cached from `instance.toml`.
+    pub compatible_versions: HashMap<String, Vec<String>>,
     pub stores: Vec<StoreConfigRecord>,
     pub store_problems: Vec<(String, StoreProblem)>,
     /// Links on web pages that open this launcher.
@@ -429,6 +431,7 @@ impl LauncherState {
             palette,
             groups: Vec::new(),
             instances: Vec::new(),
+            compatible_versions: HashMap::new(),
             stores: Vec::new(),
             store_problems: launcher.store_problems(),
             store_links: Vec::new(),
@@ -878,6 +881,14 @@ impl LauncherState {
         {
             self.groups = groups;
             self.instances = instances;
+            self.compatible_versions = self
+                .instances
+                .iter()
+                .filter_map(|inst| {
+                    let extra = self.launcher.settings(inst).ok()?.compatible_mc_versions;
+                    (!extra.is_empty()).then(|| (inst.id.clone(), extra))
+                })
+                .collect();
             self.runs.retain(|id, _| self.instances.iter().any(|inst| inst.id == *id));
             self.marked.retain(|id| self.instances.iter().any(|inst| inst.id == *id));
         }
@@ -969,6 +980,26 @@ impl LauncherState {
         own.over(&self.config.game)
     }
 
+    /// Primary Minecraft version followed by any extra compatible versions configured for `inst`.
+    pub fn accepted_mc_versions(&self, inst: &InstanceRecord) -> Vec<String> {
+        let mut versions = vec![inst.mc_version.clone()];
+        if let Some(extra) = self.compatible_versions.get(&inst.id) {
+            for version in extra {
+                let trimmed = version.trim();
+                if !trimmed.is_empty() && !versions.iter().any(|v| v == trimmed) {
+                    versions.push(trimmed.to_string());
+                }
+            }
+        }
+        versions
+    }
+
+    /// What `inst` needs from mods and packs, including any extra compatible Minecraft versions.
+    pub fn target_of(&self, inst: &InstanceRecord) -> xcvoxel_store::Target {
+        let extra = self.compatible_versions.get(&inst.id).cloned().unwrap_or_default();
+        xcvoxel_store::Target::new(&inst.mc_version, inst.loader).with_extra_mc_versions(extra)
+    }
+
     pub fn edit_settings(&mut self, id: &str, edit: impl FnOnce(&mut InstanceSettings)) {
         let Some(mut settings) = self.settings(id) else {
             return;
@@ -976,7 +1007,14 @@ impl LauncherState {
         edit(&mut settings);
         if let Some(inst) = self.instance(id).cloned() {
             let result = self.launcher.save_settings(&inst, &settings);
-            self.check(result);
+            if self.check(result).is_some() {
+                if settings.compatible_mc_versions.is_empty() {
+                    self.compatible_versions.remove(id);
+                } else {
+                    self.compatible_versions
+                        .insert(id.to_string(), settings.compatible_mc_versions);
+                }
+            }
         }
     }
 

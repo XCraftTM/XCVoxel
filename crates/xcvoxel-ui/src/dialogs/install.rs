@@ -8,16 +8,15 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, SharedString, Window, div, px};
-use xcvoxel_app::content::target_of;
 use xcvoxel_core::{ContentType, InstanceRecord, LoaderKind};
 use xcvoxel_instance::{ContentKind, worlds};
-use xcvoxel_store::{InstallPlan, InstallReport, PlannedItem, ProjectSummary, Version};
+use xcvoxel_store::{InstallPlan, InstallReport, PlannedItem, ProjectSummary, Target, Version};
 
 use super::{modpack, review};
 use crate::backend;
 use crate::components::{hint, icon_plate, list_item, local_icon, u};
 use crate::shell::{Job, XcVoxelShell};
-use crate::state::{InstanceTab, NoticeKind};
+use crate::state::{InstanceTab, LauncherState, NoticeKind};
 use crate::views::library::version_line;
 
 /// Something from a store the user wants to have.
@@ -26,6 +25,18 @@ pub struct Wanted {
     pub project: ProjectSummary,
     /// `None` for the newest version that fits.
     pub version: Option<Version>,
+    /// Optional fallback target when installing from an unlocked Discover filter.
+    pub fallback: Option<Target>,
+}
+
+impl Wanted {
+    pub fn project(project: ProjectSummary) -> Self {
+        Self { project, version: None, fallback: None }
+    }
+
+    pub fn version(project: ProjectSummary, version: Version) -> Self {
+        Self { project, version: Some(version), fallback: None }
+    }
 }
 
 /// Install a project. Asks for an instance or a world first where that is needed.
@@ -55,14 +66,19 @@ pub fn start_all(
     shell: &Entity<XcVoxelShell>,
     projects: Vec<ProjectSummary>,
     instance: Option<&str>,
+    fallback: Option<Target>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let wanted = |project: &ProjectSummary| Wanted { project: project.clone(), version: None };
+    let wanted = |project: &ProjectSummary| Wanted {
+        project: project.clone(),
+        version: None,
+        fallback: fallback.clone(),
+    };
     let Some(id) = instance else {
         let (then, all) = (shell.clone(), projects.iter().map(wanted).collect());
         pick_instance(shell, all, window, cx, move |id, window, cx| {
-            start_all(&then, projects.clone(), Some(id), window, cx);
+            start_all(&then, projects.clone(), Some(id), fallback.clone(), window, cx);
         });
         return;
     };
@@ -75,14 +91,16 @@ pub fn start_all(
         no_pictures,
         window,
         cx,
-        |launcher, inst| async move { launcher.plan_content(&inst, newest).await },
+        |launcher, inst| async move {
+            launcher.plan_content_with_fallback(&inst, newest, fallback).await
+        },
     );
 }
 
 // ---- Where to ----------------------------------------------------------------------------------
 
 /// Whether something could run in the instance, as far as that is known without asking a store.
-fn could_fit(inst: &InstanceRecord, wanted: &Wanted) -> bool {
+fn could_fit(inst: &InstanceRecord, state: &LauncherState, wanted: &Wanted) -> bool {
     let content = wanted.project.content_type;
     let runs_on = inst.loader.compatible_mod_loaders();
     let made_for = &wanted.project.loaders;
@@ -90,7 +108,10 @@ fn could_fit(inst: &InstanceRecord, wanted: &Wanted) -> bool {
         || (!runs_on.is_empty()
             && (made_for.is_empty() || runs_on.iter().any(|loader| made_for.contains(loader))));
     loader_fits
-        && wanted.version.as_ref().is_none_or(|version| target_of(inst).accepts(version, content))
+        && wanted
+            .version
+            .as_ref()
+            .is_none_or(|version| state.target_of(inst).accepts(version, content))
 }
 
 /// Ask for the instance everything in `wanted` goes into.
@@ -108,7 +129,7 @@ fn pick_instance(
     window.open_dialog(cx, move |dialog, _, cx| {
         let state = &shell.read(cx).state;
         let p = state.palette;
-        let fits = |inst: &&InstanceRecord| wanted.iter().all(|one| could_fit(inst, one));
+        let fits = |inst: &&InstanceRecord| wanted.iter().all(|one| could_fit(inst, state, one));
         let fitting: Vec<_> = state.instances.iter().filter(fits).collect();
         let body = if fitting.is_empty() {
             hint(state.t("install.no_instance"), p).into_any_element()
@@ -219,7 +240,7 @@ enum Outcome {
 /// Install a mod or pack together with everything it needs.
 fn install(
     shell: &Entity<XcVoxelShell>,
-    Wanted { project, version }: Wanted,
+    Wanted { project, version, fallback }: Wanted,
     id: &str,
     window: &mut Window,
     cx: &mut App,
@@ -234,7 +255,9 @@ fn install(
         shell.start_job(
             job,
             |launcher, progress| async move {
-                let plan = launcher.plan_content(&inst, vec![(project, version)]).await?;
+                let plan = launcher
+                    .plan_content_with_fallback(&inst, vec![(project, version)], fallback)
+                    .await?;
                 if !plan.conflicts.is_empty() || !plan.unresolved.is_empty() {
                     return Ok(Outcome::Ask(inst.id, plan));
                 }
@@ -374,7 +397,7 @@ fn save_into(
 /// Find the version to use and hand it to `work` in a job. Shows `then` afterwards.
 fn download<F>(
     shell: &Entity<XcVoxelShell>,
-    Wanted { project, version }: Wanted,
+    Wanted { project, version, fallback }: Wanted,
     id: &str,
     then: Option<(String, InstanceTab)>,
     window: &mut Window,
@@ -399,7 +422,19 @@ fn download<F>(
             |launcher, progress| async move {
                 let version = match version {
                     Some(version) => version,
-                    None => launcher.newest_version(Some(&inst), &project).await?,
+                    None => match launcher.newest_version(Some(&inst), &project).await {
+                        Ok(version) => version,
+                        Err(xcvoxel_app::AppError::NoVersion { .. }) if fallback.is_some() => {
+                            launcher
+                                .newest_version_for(
+                                    fallback.as_ref().expect("checked"),
+                                    Some(&inst),
+                                    &project,
+                                )
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    },
                 };
                 work(launcher, inst, version, progress).await
             },

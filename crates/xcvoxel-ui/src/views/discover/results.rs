@@ -85,7 +85,7 @@ impl DiscoverPage {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let outdated = self.results.is_some() && self.task.is_some() && !self.is_old;
+        let outdated = self.stream.is_some() && self.task.is_some() && !self.is_old;
         v_flex()
             .flex_1()
             .min_w_0()
@@ -193,7 +193,7 @@ impl DiscoverPage {
     /// Stores that could not be asked.
     fn errors(&self, state: &LauncherState, cx: &Context<Self>) -> Vec<AnyElement> {
         let p = state.palette;
-        let stores = self.results.iter().flat_map(|results| &results.stores);
+        let stores = self.stream.iter().flat_map(|stream| &stream.stores);
         let failed = stores.filter_map(|store| Some((&store.store_id, store.error.as_ref()?)));
         failed
             .enumerate()
@@ -213,39 +213,57 @@ impl DiscoverPage {
 
     fn list(&self, state: &LauncherState, window: &Window, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
-        let Some(results) = &self.results else {
+        let Some(stream) = &self.stream else {
             return self.outline(state, window);
         };
-        if results.hits.is_empty() {
+        let infinite = state.config.discover.infinite_scroll;
+        let visible = self.shown_hits(state);
+        if visible.is_empty() {
+            if self.more_task.is_some() {
+                return self.outline(state, window);
+            }
             if self.is_offline {
                 let (title, body) = (state.t("offline.discover"), state.t("offline.discover_body"));
                 return empty_state(IconName::WifiOff, title, Some(body), None, p)
                     .into_any_element();
             }
             // The problem is already shown above.
-            if results.stores.iter().any(|store| store.error.is_some()) {
+            if stream.stores.iter().any(|store| store.error.is_some()) {
                 return div().into_any_element();
             }
-            let (icon, title, body) = match results.stores.is_empty() {
-                true => (IconName::Store, "discover.no_store", "discover.no_store_body"),
-                false => (IconName::SearchX, "discover.nothing", "discover.nothing_body"),
-            };
-            let body = Some(state.t(body));
-            return empty_state(icon, state.t(title), body, None, p).into_any_element();
-        }
-        let visible = self.visible_hits(state);
-        if visible.is_empty() {
+            if stream.stores.is_empty() {
+                return empty_state(
+                    IconName::Store,
+                    state.t("discover.no_store"),
+                    Some(state.t("discover.no_store_body")),
+                    None,
+                    p,
+                )
+                .into_any_element();
+            }
+            if self.hiding_installed(state) && stream.had_any_raw_hits {
+                return empty_state(
+                    IconName::Check,
+                    state.t("discover.all_installed"),
+                    Some(state.t("discover.all_installed_body")),
+                    None,
+                    p,
+                )
+                .into_any_element();
+            }
             return empty_state(
-                IconName::Check,
-                state.t("discover.all_installed"),
-                Some(state.t("discover.all_installed_body")),
+                IconName::SearchX,
+                state.t("discover.nothing"),
+                Some(state.t("discover.nothing_body")),
                 None,
                 p,
             )
             .into_any_element();
         }
         let shape = self.shape(state, window);
-        let row_count = visible.len().div_ceil(shape.columns);
+        let item_rows = visible.len().div_ceil(shape.columns);
+        let loading_more = infinite && self.more_task.is_some();
+        let row_count = item_rows + usize::from(loading_more);
         div()
             .id("results")
             .role(Role::ListBox)
@@ -262,9 +280,33 @@ impl DiscoverPage {
                     if shape.is_grid { "cards" } else { "rows" },
                     row_count,
                     cx.processor(move |this, range: Range<usize>, window, cx| {
+                        let infinite = this.shell.read(cx).state.config.discover.infinite_scroll;
+                        if infinite
+                            && !this.is_old
+                            && this.task.is_none()
+                            && this.more_task.is_none()
+                            && !this.more_queued
+                            && this.stream.as_ref().is_some_and(|s| !s.exhausted)
+                            && range.end + 4 >= item_rows
+                        {
+                            this.more_queued = true;
+                            let entity = cx.entity();
+                            cx.defer(move |cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.more_queued = false;
+                                    this.load_more(cx);
+                                });
+                            });
+                        }
                         let at = this.keys.highlighted(window);
                         range
-                            .map(|line| this.line(line, &visible, shape, at, cx))
+                            .map(|line| {
+                                if line >= item_rows {
+                                    this.loading_row(shape, &this.shell.read(cx).state)
+                                } else {
+                                    this.line(line, shape, at, cx)
+                                }
+                            })
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -273,6 +315,43 @@ impl DiscoverPage {
             )
             .list_scrollbar(&self.scroll, ScrollbarAxis::Vertical)
             .into_any_element()
+    }
+
+    /// Single uniform-height skeleton row shown at the bottom of infinite scroll while loading.
+    fn loading_row(&self, shape: Shape, state: &LauncherState) -> AnyElement {
+        let p = state.palette;
+        let surface = || div().rounded(p.radius_md).bg(p.bg_surface);
+        let entry = |ix: usize| match shape.is_grid {
+            true => surface()
+                .h(u(CARD_HEIGHT))
+                .child(skeleton::block(0.0, PICTURE_HEIGHT, p).w_full())
+                .child(
+                    h_flex()
+                        .p(u(12.0))
+                        .gap(u(10.0))
+                        .child(skeleton::block(42.0, 42.0, p))
+                        .child(skeleton::lines(ix, p)),
+                )
+                .child(v_flex().px(u(12.0)).child(skeleton::lines(ix + 2, p))),
+            false => surface()
+                .flex()
+                .items_center()
+                .h(u(ROW_HEIGHT))
+                .px(u(14.0))
+                .gap(u(14.0))
+                .child(skeleton::block(84.0, 84.0, p))
+                .child(skeleton::lines(ix, p))
+                .child(skeleton::block(104.0, 32.0, p)),
+        };
+        let row = div()
+            .w_full()
+            .grid()
+            .grid_cols(shape.columns as u16)
+            .gap(u(GAP))
+            .pb(u(GAP))
+            .pr(u(SCROLLBAR))
+            .children((0..shape.columns).map(entry));
+        skeleton::outline(row)
     }
 
     /// How projects are arranged in the window.
@@ -342,7 +421,7 @@ impl DiscoverPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let count = self.visible_hits(&self.shell.read(cx).state).len();
+        let count = self.shown_hits(&self.shell.read(cx).state).len();
         match self.keys.press(event, count, columns, window, cx) {
             Some(ListKey::Moved(ix)) => {
                 self.scroll.scroll_to_item(ix / columns, ScrollStrategy::Nearest);
@@ -364,52 +443,37 @@ impl DiscoverPage {
         page_width(window) - panel - SCROLLBAR
     }
 
-    fn hits(&self) -> &[SearchHit] {
-        self.results.as_ref().map_or(&[], |results| &results.hits)
-    }
-
-    fn hiding_installed(&self, state: &LauncherState) -> bool {
+    pub(super) fn hiding_installed(&self, state: &LauncherState) -> bool {
         self.instance(state).is_some() && state.config.discover.hide_installed
     }
 
-    /// Indices into [`Self::hits`] that are currently shown.
-    fn visible_hits(&self, state: &LauncherState) -> Vec<usize> {
-        let hide = self.hiding_installed(state);
-        self.hits()
-            .iter()
-            .enumerate()
-            .filter(|(_, hit)| !hide || !self.is_installed(hit))
-            .map(|(ix, _)| ix)
-            .collect()
+    /// Hits currently shown on this page (or all loaded hits in infinite scroll mode).
+    fn shown_hits(&self, state: &LauncherState) -> &[SearchHit] {
+        let Some(stream) = &self.stream else {
+            return &[];
+        };
+        let per_page = state.config.discover.per_page.clamp(1, 100);
+        stream.page_slice(self.page, per_page, state.config.discover.infinite_scroll)
     }
 
     fn visible_hit(&self, pos: usize, state: &LauncherState) -> Option<&SearchHit> {
-        let hit_ix = self.visible_hits(state).get(pos).copied()?;
-        self.hits().get(hit_ix)
+        self.shown_hits(state).get(pos)
     }
 
-    fn line(
-        &self,
-        line: usize,
-        visible: &[usize],
-        shape: Shape,
-        at: Option<usize>,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn line(&self, line: usize, shape: Shape, at: Option<usize>, cx: &Context<Self>) -> AnyElement {
         let state = &self.shell.read(cx).state;
-        let hits = self.hits();
-        let entries: Vec<_> = visible
+        let hits = self.shown_hits(state);
+        let entries: Vec<_> = hits
             .iter()
             .enumerate()
             .skip(line * shape.columns)
             .take(shape.columns)
-            .filter_map(|(pos, &hit_ix)| {
-                let hit = hits.get(hit_ix)?;
+            .map(|(pos, hit)| {
                 let entry = self.entry(pos, hit, at == Some(pos), state, cx);
-                Some(match shape.is_grid {
+                match shape.is_grid {
                     true => self.card(entry, pos, hit, shape, state, cx),
                     false => self.row(entry, pos, hit, shape, state, cx),
-                })
+                }
             })
             .collect();
         let entries = div()
@@ -456,6 +520,9 @@ impl DiscoverPage {
 
     fn open(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.keys.set(Some(ix));
+        let offset = self.scroll.0.borrow().base_handle.offset();
+        self.saved_scroll = Some(offset);
+        self.left_for_project = true;
         let Some(project) =
             self.visible_hit(ix, &self.shell.read(cx).state).map(|hit| hit.project.clone())
         else {
@@ -564,7 +631,11 @@ impl DiscoverPage {
             ("install", ix),
             &self.shell,
             state,
-            Wanted { project: hit.project.clone(), version: None },
+            Wanted {
+                project: hit.project.clone(),
+                version: None,
+                fallback: self.unlocked_target(),
+            },
             self.shown.instance.as_deref(),
             self.is_installed(hit),
         )
@@ -765,28 +836,73 @@ impl DiscoverPage {
     // ---- Pages and selection ----------------------------------------------------------------
 
     fn go_to(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.saved_scroll = None;
+        self.left_for_project = false;
         self.page = page;
-        self.request(Duration::ZERO, cx);
+        let (per_page, hiding, batch_size) = {
+            let state = &self.shell.read(cx).state;
+            (
+                state.config.discover.per_page.clamp(1, 100),
+                self.hiding_installed(state),
+                self.stream_batch_size(state),
+            )
+        };
+        if !hiding {
+            self.request_fresh(Duration::ZERO, page, page, 0, cx);
+            return;
+        }
+        if let Some(stream) = &self.stream {
+            if let Some(rel) = page.checked_sub(stream.base_page) {
+                let needed_end = (rel + 1).saturating_mul(per_page);
+                let have_page = needed_end <= stream.hits.len()
+                    || (stream.exhausted && rel.saturating_mul(per_page) < stream.hits.len());
+                if have_page {
+                    self.keys.set(None);
+                    self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                    return;
+                }
+                let missing = needed_end.saturating_sub(stream.hits.len());
+                if !stream.exhausted && missing <= stream.batch_size.max(1).saturating_mul(4) {
+                    self.append_batches(missing, true, cx);
+                    return;
+                }
+                let baseline = stream.hidden_count;
+                let raw_start = page.saturating_mul(per_page).saturating_add(baseline);
+                let start_batch =
+                    (raw_start / batch_size.max(1)).min(stream.upstream_pages.saturating_sub(1));
+                self.request_fresh(Duration::ZERO, page, start_batch, baseline, cx);
+                return;
+            }
+            if page == 0 {
+                self.request_fresh(Duration::ZERO, 0, 0, 0, cx);
+                return;
+            }
+            let start_batch = page.saturating_mul(per_page) / batch_size.max(1);
+            self.request_fresh(Duration::ZERO, page, start_batch, 0, cx);
+        } else {
+            self.request_fresh(Duration::ZERO, 0, 0, 0, cx);
+        }
     }
 
     fn bottom_bar(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         let instance = self.shown.instance.as_deref();
         let picked = state.picked(instance);
-        let results = self.results.as_ref();
+        let stream = self.stream.as_ref();
+        let infinite = state.config.discover.infinite_scroll;
+        let per_page = state.config.discover.per_page.clamp(1, 100);
+        let hiding = self.hiding_installed(state);
         let left = if picked.is_empty() {
-            let hidden = results.map_or(0, |found| {
-                if self.hiding_installed(state) {
-                    found.hits.iter().filter(|hit| self.is_installed(hit)).count()
-                } else {
-                    0
-                }
-            });
-            let total = results.map(|found| {
-                let total: usize = found.stores.iter().map(|store| store.total).sum();
+            let total = stream.map(|stream| {
+                let total = stream.adjusted_total(per_page, hiding);
                 let base = state.tf("discover.total", &[("n", &format::exact(total as u64))]);
-                if hidden > 0 {
-                    format!("{base} · {}", state.tn("discover.hidden_installed", hidden)).into()
+                if hiding && stream.hidden_count > 0 {
+                    format!(
+                        "{base} · {}",
+                        state.tn("discover.hidden_installed", stream.hidden_count)
+                    )
+                    .into()
                 } else {
                     base
                 }
@@ -795,6 +911,7 @@ impl DiscoverPage {
         } else {
             let changing = instance.is_some_and(|id| state.is_active(id) || state.is_changing(id));
             let shell = self.shell.clone();
+            let fallback = self.unlocked_target();
             h_flex()
                 .gap(u(6.0))
                 .child(
@@ -820,29 +937,49 @@ impl DiscoverPage {
                             move |_, window, cx| {
                                 let id = instance.as_deref();
                                 let picked = shell.read(cx).state.picked(id).to_vec();
-                                install::start_all(&shell, picked, id, window, cx);
+                                install::start_all(
+                                    &shell,
+                                    picked,
+                                    id,
+                                    fallback.clone(),
+                                    window,
+                                    cx,
+                                );
                             }
                         }),
                 )
                 .into_any_element()
         };
-        let per_page = state.config.discover.per_page;
-        let this = cx.entity();
-        let per_page = choice(
-            "per-page",
-            PER_PAGE.map(|n| state.tf("discover.per_page", &[("n", &n.to_string())])).to_vec(),
-            PER_PAGE.iter().position(|n| *n == per_page),
-            per_page.to_string(),
-            move |ix, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.shell.update(cx, |shell, _| {
-                        shell.state.config.discover.per_page = PER_PAGE[ix];
-                        shell.state.save_config();
+        let right = if infinite {
+            let status = self
+                .more_task
+                .is_some()
+                .then(|| hint(state.t("discover.loading_more"), p).into_any_element());
+            h_flex().children(status).into_any_element()
+        } else {
+            let this = cx.entity();
+            let per_page_choice = choice(
+                "per-page",
+                PER_PAGE.map(|n| state.tf("discover.per_page", &[("n", &n.to_string())])).to_vec(),
+                PER_PAGE.iter().position(|n| *n == per_page),
+                per_page.to_string(),
+                move |ix, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.shell.update(cx, |shell, _| {
+                            shell.state.config.discover.per_page = PER_PAGE[ix];
+                            shell.state.save_config();
+                        });
+                        this.load(Duration::ZERO, cx);
                     });
-                    this.load(Duration::ZERO, cx);
-                });
-            },
-        );
+                },
+            );
+            let pages = stream.map(|stream| stream.page_count(per_page, hiding));
+            h_flex()
+                .gap(u(12.0))
+                .children(pages.and_then(|pages| self.pager(pages, state, cx)))
+                .child(per_page_choice)
+                .into_any_element()
+        };
         h_flex()
             .flex_none()
             .flex_wrap()
@@ -850,12 +987,7 @@ impl DiscoverPage {
             .justify_between()
             .gap(u(10.0))
             .child(left)
-            .child(
-                h_flex()
-                    .gap(u(12.0))
-                    .children(results.and_then(|found| self.pager(found.pages, state, cx)))
-                    .child(per_page),
-            )
+            .child(right)
             .into_any_element()
     }
 

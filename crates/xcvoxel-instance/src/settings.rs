@@ -26,6 +26,10 @@ pub struct InstanceSettings {
     pub notes: String,
     /// LWJGL version that replaces the one Minecraft ships with.
     pub lwjgl_version: Option<String>,
+    /// Extra Minecraft versions accepted when searching, installing, or updating content
+    /// (for example allowing `26.4` mods on a `26.4.1` instance).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatible_mc_versions: Vec<String>,
     /// Legacy free-text group name kept for backwards compatibility with older `instance.toml`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_group: Option<String>,
@@ -83,6 +87,18 @@ impl InstanceSettings {
     /// Path of a custom patch file. Rejects names that leave the `patches` folder.
     pub fn patch_path(instance_dir: &Path, file: &str) -> InstanceResult<PathBuf> {
         Ok(safe_join(&instance_dir.join(PATCHES_DIR), file)?)
+    }
+
+    /// Primary Minecraft version followed by any unique extra compatible versions.
+    pub fn accepted_mc_versions(&self, mc_version: &str) -> Vec<String> {
+        let mut versions = vec![mc_version.to_string()];
+        for extra in &self.compatible_mc_versions {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() && !versions.iter().any(|v| v == trimmed) {
+                versions.push(trimmed.to_string());
+            }
+        }
+        versions
     }
 
     /// Resolved sync configuration, seamlessly migrating legacy `sync_group` values.
@@ -168,6 +184,21 @@ mod tests {
         let dir = Path::new("instance");
         assert!(InstanceSettings::patch_path(dir, "custom.json").is_ok());
         assert!(InstanceSettings::patch_path(dir, "../instance.toml").is_err());
+    }
+
+    #[test]
+    fn accepted_mc_versions_deduplicates_and_keeps_primary_first() {
+        let settings = InstanceSettings {
+            compatible_mc_versions: vec![
+                "26.4".into(),
+                " 26.4.1 ".into(),
+                "26.4".into(),
+                "".into(),
+                "26.3".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(settings.accepted_mc_versions("26.4.1"), vec!["26.4.1", "26.4", "26.3"]);
     }
 
     #[test]

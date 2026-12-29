@@ -21,7 +21,7 @@ pub mod worlds;
 pub use components::{Component, JarUse, set_agent_argument};
 pub use content::{
     ContentItem, ContentKind, ContentProblem, ContentScanner, broken_by_update, find_problems,
-    version_from_name,
+    find_problems_for, version_from_name,
 };
 pub use error::{InstanceError, InstanceResult};
 pub use export_list::{ModListFormat, export_mod_list};

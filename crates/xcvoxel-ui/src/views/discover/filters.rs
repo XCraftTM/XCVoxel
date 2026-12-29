@@ -8,7 +8,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, ScrollStrategy, SharedString, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, SharedString, div, px};
 use xcvoxel_core::{ContentType, LoaderKind};
 use xcvoxel_store::{
     DependencyFilterKind, FilterKind, ProjectSummary, ReleaseChannel, SearchQuery, SortBy,
@@ -22,7 +22,7 @@ use crate::components::{
     small_icon, store_icon, u,
 };
 use crate::skeleton;
-use crate::state::LauncherState;
+use crate::state::{InstanceTab, LauncherState};
 use crate::theme_bridge::XcPalette;
 use crate::views::library::version_line;
 
@@ -619,21 +619,81 @@ impl DiscoverPage {
     }
 
     /// The instance everything is for, which decides on the version and the loader.
-    fn target(&self, state: &LauncherState) -> Option<AnyElement> {
+    fn target(&self, state: &LauncherState, cx: &Context<Self>) -> Option<AnyElement> {
         let p = state.palette;
         let inst = self.instance(state)?;
-        let (shell, content) = (self.shell.clone(), self.shown.content);
+        let (shell, content, inst_id) = (self.shell.clone(), self.shown.content, inst.id.clone());
+        let (back_shell, back_id) = (self.shell.clone(), inst.id.clone());
+        let extra = state.compatible_versions.get(&inst.id);
+        let subtitle: SharedString = if self.filters_unlocked {
+            state.t("filter.custom_filters")
+        } else if let Some(extra) = extra.filter(|v| !v.is_empty()) {
+            format!("{} (+{})", version_line(inst), extra.join(", ")).into()
+        } else {
+            version_line(inst)
+        };
+        let back_tip = state.tf("discover.back_to_instance", &[("name", &inst.name)]);
+        let unlocked = self.filters_unlocked;
+        let lock_label =
+            state.t(if unlocked { "filter.lock_instance" } else { "filter.unlock_instance" });
+        let lock_btn = icon_button(
+            "toggle-instance-lock",
+            lock_label,
+            if unlocked { IconName::LockOpen } else { IconName::Lock },
+            p,
+        )
+        .size(u(28.0))
+        .when(unlocked, |el| el.bg(p.accent_aqua_soft).text_color(p.accent_aqua))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.filters_unlocked {
+                this.filters_unlocked = false;
+                this.filters.mc_versions.clear();
+                this.filters.loaders.clear();
+                this.filters.without_loaders.clear();
+            } else {
+                let state = &this.shell.read(cx).state;
+                if let Some(inst) = state.instance(&inst_id) {
+                    this.filters.mc_versions = state.accepted_mc_versions(inst);
+                    this.filters.loaders = inst.loader.compatible_mod_loaders().to_vec();
+                    this.filters.without_loaders.clear();
+                }
+                this.filters_unlocked = true;
+            }
+            this.load(Duration::ZERO, cx);
+        }));
         Some(
             h_flex()
-                .gap(u(10.0))
-                .child(icon_plate(&inst.icon_key, &inst.plate, 36.0, p))
+                .gap(u(6.0))
                 .child(
-                    v_flex()
+                    pressable("target-instance", back_tip, p)
+                        .flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(inst.name.clone()))
-                        .child(hint(version_line(inst), p).truncate()),
+                        .items_center()
+                        .gap(u(10.0))
+                        .p(u(3.0))
+                        .m(u(-3.0))
+                        .rounded(p.radius_sm)
+                        .hover(move |s| s.bg(p.bg_elevated))
+                        .child(icon_plate(&inst.icon_key, &inst.plate, 36.0, p))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(inst.name.clone()))
+                                .child(
+                                    hint(subtitle, p)
+                                        .truncate()
+                                        .when(unlocked, |el| el.text_color(p.accent_aqua)),
+                                ),
+                        )
+                        .on_click(move |_, _, cx| {
+                            back_shell.update(cx, |shell, cx| {
+                                shell.open_instance(&back_id, InstanceTab::with(content), cx);
+                            });
+                        }),
                 )
+                .child(lock_btn)
                 .child(
                     icon_button("any-instance", state.t("discover.any_instance"), IconName::X, p)
                         .size(u(28.0))
@@ -662,9 +722,7 @@ impl DiscoverPage {
                         shell.state.config.discover.hide_installed = on;
                         shell.state.save_config();
                     });
-                    this.keys.set(None);
-                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    cx.notify();
+                    this.load(Duration::ZERO, cx);
                 }))
                 .into_any_element(),
         )
@@ -684,14 +742,14 @@ impl DiscoverPage {
     pub(super) fn filter_panel(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
         let group = |kind, ways| self.store_group(kind, ways, state, cx);
-        let target = self.target(state);
-        let free = target.is_none();
+        let target = self.target(state, cx);
+        let show_version_and_loader = target.is_none() || self.filters_unlocked;
         let first = [
             target,
             self.hide_installed_toggle(state, cx),
             self.stores(state, cx),
-            free.then(|| self.versions(state, cx)).flatten(),
-            free.then(|| self.loaders(state, cx)).flatten(),
+            show_version_and_loader.then(|| self.versions(state, cx)).flatten(),
+            show_version_and_loader.then(|| self.loaders(state, cx)).flatten(),
             group(FilterKind::Loader, Ways::Both),
             group(FilterKind::Environment, Ways::On),
             Some(self.release_types(state, cx)),

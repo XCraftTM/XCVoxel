@@ -14,7 +14,6 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, SharedString, Task, UniformListScrollHandle,
     Window, div, px, uniform_list,
 };
-use xcvoxel_app::content::target_of;
 use xcvoxel_app::{AppError, AppResult};
 use xcvoxel_store::{
     FormattedText, GalleryImage, LinkKind, ProjectDetails, ReleaseChannel, Version,
@@ -185,7 +184,8 @@ impl ProjectPage {
         let (Some(Ok(details)), Some(Ok(versions))) = (&self.details, &self.versions) else {
             return Vec::new();
         };
-        let target = self.instance(state).filter(|_| !self.show_all).map(target_of);
+        let target =
+            self.instance(state).filter(|_| !self.show_all).map(|inst| state.target_of(inst));
         let content = details.summary.content_type;
         let channel_filter = self.release_filter;
         let fits = |version: &Version| {
@@ -206,7 +206,7 @@ impl ProjectPage {
         }
         origin.push(state.t(type_label(project.content_type)).to_string());
         origin.push(state.store_name(&self.store).to_string());
-        let wanted = Wanted { project: project.clone(), version: None };
+        let wanted = Wanted::project(project.clone());
         let instance = self.instance(state).map(|inst| inst.id.as_str());
         h_flex()
             .flex_none()
@@ -392,7 +392,7 @@ impl ProjectPage {
         facts.push(version.loaders.iter().map(|l| l.display_name()).collect::<Vec<_>>().join(", "));
         facts.retain(|fact| !fact.is_empty());
 
-        let wanted = Wanted { project: project.clone(), version: Some(version.clone()) };
+        let wanted = Wanted::version(project.clone(), version.clone());
         let current = self.installed.as_ref() == Some(&version.id);
         let inst = self.instance(state);
         // Installing another version replaces the one that is there.

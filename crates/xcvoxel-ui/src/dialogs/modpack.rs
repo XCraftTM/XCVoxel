@@ -60,7 +60,7 @@ struct PackForm {
 /// Install a modpack from a store.
 pub fn open_project(
     shell: &Entity<XcVoxelShell>,
-    Wanted { project, version }: Wanted,
+    Wanted { project, version, .. }: Wanted,
     window: &mut Window,
     cx: &mut App,
 ) {
