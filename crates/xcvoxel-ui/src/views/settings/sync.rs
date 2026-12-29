@@ -58,7 +58,7 @@ pub fn render(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> AnyElemen
         SyncTab::Devices => render_device_sync(shell, cx),
     };
 
-    v_flex().gap(u(20.0)).child(div().flex().child(tabs)).child(body).into_any_element()
+    v_flex().gap(u(20.0)).child(tabs).child(body).into_any_element()
 }
 
 // =============================================================================

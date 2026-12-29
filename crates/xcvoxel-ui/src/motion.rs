@@ -213,39 +213,22 @@ pub fn highlight(
     corners: impl Into<Corners<Pixels>>,
     stays: bool,
 ) -> impl IntoElement {
-    tab_highlight(group, color, gpui_kit::transparent_black(), None, corners, stays)
+    tab_highlight(group, color, gpui_kit::transparent_black(), corners, stays)
 }
 
-/// Gliding highlight with a crisp 1px border and an optional bottom accent indicator for tabs.
+/// Gliding highlight with an optional 1px hairline border for segmented switches.
 pub fn tab_highlight(
     group: impl Into<SharedString>,
     fill_color: Hsla,
     border_color: Hsla,
-    accent: Option<Hsla>,
     corners: impl Into<Corners<Pixels>>,
     stays: bool,
 ) -> impl IntoElement {
     let (group, corners) = (group.into(), corners.into());
     let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
-        let now = Instant::now();
-        let glides = moves(cx);
-        let moving = cx.default_global::<Moving>();
-        let page = if stays { 0 } else { moving.page };
-        // Whoever is selected now has told its place before anything is painted.
-        let Some(to) = moving.places.remove(&group) else {
-            moving.glides.remove(&group);
+        let Some((place, is_moving)) = next_glide(&group, bounds, stays, cx) else {
             return;
         };
-        let since = now - GLIDE;
-        let there = Glide { group: bounds, page, from: to, to, since };
-        let glide = moving.glides.entry(group).or_insert(there);
-        if !glides || glide.group != bounds || glide.page != page {
-            *glide = Glide { group: bounds, page, from: to, to, since };
-        } else if glide.to != to {
-            let from = glide.at(now).0;
-            *glide = Glide { from, to, since: now, ..*glide };
-        }
-        let (place, is_moving) = glide.at(now);
         if border_color.a > 0.0 {
             window.paint_quad(quad(
                 place,
@@ -258,24 +241,62 @@ pub fn tab_highlight(
         } else {
             window.paint_quad(fill(place, fill_color).corner_radii(corners));
         }
-        if let Some(accent) = accent {
-            let inset = (place.size.width * 0.2).clamp(px(10.0), px(18.0));
-            let bar_w = (place.size.width - inset * 2.0).max(px(14.0));
-            let bar_h = px(2.5);
-            let bar = Bounds {
-                origin: point(
-                    place.origin.x + (place.size.width - bar_w) * 0.5,
-                    place.origin.y + place.size.height - bar_h,
-                ),
-                size: gpui_kit::size(bar_w, bar_h),
-            };
-            window.paint_quad(fill(bar, accent).corner_radii(Corners::all(px(2.0))));
-        }
         if is_moving {
             window.request_animation_frame();
         }
     };
     canvas(|_, _, _| {}, paint).absolute().inset_0()
+}
+
+/// Gliding 2px bottom indicator for open underline navigation tabs.
+pub fn underline_highlight(
+    group: impl Into<SharedString>,
+    color: Hsla,
+    stays: bool,
+) -> impl IntoElement {
+    let group = group.into();
+    let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
+        let Some((place, is_moving)) = next_glide(&group, bounds, stays, cx) else {
+            return;
+        };
+        let bar_h = px(2.0);
+        let bar = Bounds {
+            origin: point(place.origin.x, place.origin.y + place.size.height - bar_h),
+            size: gpui_kit::size(place.size.width, bar_h),
+        };
+        window.paint_quad(fill(bar, color).corner_radii(Corners::all(px(1.0))));
+        if is_moving {
+            window.request_animation_frame();
+        }
+    };
+    canvas(|_, _, _| {}, paint).absolute().inset_0()
+}
+
+fn next_glide(
+    group: &SharedString,
+    bounds: Bounds<Pixels>,
+    stays: bool,
+    cx: &mut App,
+) -> Option<(Bounds<Pixels>, bool)> {
+    let now = Instant::now();
+    let glides = moves(cx);
+    let moving = cx.default_global::<Moving>();
+    let page = if stays { 0 } else { moving.page };
+    // Whoever is selected now has told its place before anything is painted.
+    let Some(to) = moving.places.remove(group) else {
+        moving.glides.remove(group);
+        return None;
+    };
+    let since = now - GLIDE;
+    let there = Glide { group: bounds, page, from: to, to, since };
+    let glide = moving.glides.entry(group.clone()).or_insert(there);
+    if !glides || glide.group != bounds || glide.page != page {
+        *glide = Glide { group: bounds, page, from: to, to, since };
+    } else if glide.to != to {
+        let from = glide.at(now).0;
+        *glide = Glide { from, to, since: now, ..*glide };
+    }
+    Some(glide.at(now))
 }
 
 // ---- Under the mouse ------------------------------------------------------------------------

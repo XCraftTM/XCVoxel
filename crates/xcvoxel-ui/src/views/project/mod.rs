@@ -294,7 +294,10 @@ impl ProjectPage {
                         cx.notify();
                     }))
             });
-        h_flex().flex_none().justify_between().child(tabs).children(all_versions).into_any_element()
+        tabs.when_some(all_versions, |bar, toggle| {
+            bar.child(div().flex_1()).child(div().pb(u(6.0)).child(toggle))
+        })
+        .into_any_element()
     }
 
     fn about(&self, state: &LauncherState) -> AnyElement {

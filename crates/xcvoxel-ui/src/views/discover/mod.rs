@@ -318,7 +318,7 @@ impl DiscoverPage {
                 shell.open_discover(options[*ix], instance.clone(), cx);
             });
         });
-        h_flex().flex_none().child(types).into_any_element()
+        types.into_any_element()
     }
 }
 

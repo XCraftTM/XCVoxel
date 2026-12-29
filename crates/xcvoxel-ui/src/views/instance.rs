@@ -311,7 +311,7 @@ fn header(
                         .child(menu.behind(more, Anchor::TopRight)),
                 ),
         )
-        .child(div().relative().px(u(28.0)).pb(u(16.0)).flex().child(nav_tabs(
+        .child(div().relative().px(u(28.0)).mb(u(12.0)).child(nav_tabs(
             "instance-tabs",
             tabs.map(|tab| (tab_icon(tab), state.t(tab_label(tab)))),
             tabs.iter().position(|other| discriminant(other) == discriminant(&tab)),
