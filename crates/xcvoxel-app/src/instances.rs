@@ -8,12 +8,16 @@ use xcvoxel_core::{
     DEFAULT_GROUP_NAME, GraphicsBackend, InstanceRecord, LoaderKind, copy_game_dir,
     copy_game_dir_filtered, copy_game_dir_selected, unix_now, write_file_atomic,
 };
-use xcvoxel_instance::InstanceSettings;
 use xcvoxel_instance::content::write_thumbnail;
+use xcvoxel_instance::{ContentKind, InstanceSettings};
+use xcvoxel_meta::loader_versions;
 use xcvoxel_net::{HashAlgorithm, hash_bytes};
 use xcvoxel_pack::{FoundInstance, copy_instance};
 
+use crate::components::is_outdated;
+use crate::culprit::SEARCH_FILE;
 use crate::deletion::{Deletion, delete};
+use crate::diagnosis::GOOD_MODS_FILE;
 use crate::error::{AppError, AppResult, blocking};
 use crate::launcher::Launcher;
 
@@ -232,6 +236,31 @@ impl Launcher {
         Ok(inst)
     }
 
+    /// Make sure that these versions exist and belong together.
+    pub async fn check_versions(
+        &self,
+        mc_version: &str,
+        loader: LoaderKind,
+        build: Option<&str>,
+    ) -> AppResult<()> {
+        let known = self.minecraft_versions().await?;
+        if known.versions.iter().all(|version| version.id != mc_version) {
+            return Err(AppError::Other(format!("there is no Minecraft '{mc_version}'")));
+        }
+        if loader == LoaderKind::Vanilla {
+            return Ok(());
+        }
+        let builds = loader_versions(self.net(), loader, mc_version).await?;
+        let is_there = match build {
+            Some(build) => builds.iter().any(|known| known.version == build),
+            None => !builds.is_empty(),
+        };
+        is_there.then_some(()).ok_or_else(|| AppError::NoVersion {
+            project: format!("{} {}", loader.display_name(), build.unwrap_or_default()),
+            target: format!("Minecraft {mc_version}"),
+        })
+    }
+
     pub fn create_instance(&self, new: NewInstance) -> AppResult<InstanceRecord> {
         let record = self.new_record(new)?;
         let game_dir = self.game_dir(&record);
@@ -294,22 +323,15 @@ impl Launcher {
         let folder = self.new_instance_dir(&record)?;
         let (source, target, copying) =
             (self.instance_dir(&original), self.instance_dir(&record), folder.clone());
+        let (launcher, copy) = (self.clone(), record.clone());
         blocking(move || {
             let _held = (guard, copying);
-            let copy_index = match &options.selected_files {
-                Some(selected) => {
-                    copy_game_dir_selected(
-                        &source.join("minecraft"),
-                        &target.join("minecraft"),
-                        selected,
-                    )?;
-                    selected.iter().any(|rel| {
-                        let top = rel.split('/').next().unwrap_or("");
-                        top.eq_ignore_ascii_case("mods")
-                            || top.eq_ignore_ascii_case("resourcepacks")
-                            || top.eq_ignore_ascii_case("shaderpacks")
-                    })
-                }
+            match &options.selected_files {
+                Some(selected) => copy_game_dir_selected(
+                    &source.join("minecraft"),
+                    &target.join("minecraft"),
+                    selected,
+                )?,
                 None => {
                     let mut skip: Vec<&str> = Vec::new();
                     if !options.mods_and_configs {
@@ -332,17 +354,14 @@ impl Launcher {
                         &target.join("minecraft"),
                         &skip,
                     )?;
-                    options.mods_and_configs
                 }
-            };
-            for sub in ["patches", "jarmods", "libraries"] {
+            }
+            for sub in ["patches", "jarmods", "libraries", ".index"] {
                 if source.join(sub).is_dir() {
                     copy_game_dir(&source.join(sub), &target.join(sub))?;
                 }
             }
-            if copy_index && source.join(".index").is_dir() {
-                copy_game_dir(&source.join(".index"), &target.join(".index"))?;
-            }
+            launcher.forget_absent(&original, &copy)?;
             Ok(InstanceSettings::load(&source)?.save(&target)?)
         })
         .await?;
@@ -350,6 +369,25 @@ impl Launcher {
         self.save_record(&record)?;
         folder.finish();
         Ok(record)
+    }
+
+    /// Forget everything about content that was not copied, or it would count as missing.
+    fn forget_absent(&self, original: &InstanceRecord, copy: &InstanceRecord) -> AppResult<()> {
+        for kind in ContentKind::ALL {
+            let absent = self.missing_tracked(copy, kind);
+            self.forget_missing_tracked(copy, kind, &absent)?;
+        }
+        let (from, to) = (self.game_dir(original), self.game_dir(copy));
+        let was_left_out = |folder: &Path| from.join(folder).is_dir() && !to.join(folder).is_dir();
+        let mut waiting = self.manual_downloads(copy);
+        waiting.retain(|file| !Path::new(&file.path).parent().is_some_and(was_left_out));
+        self.save_manual(copy, waiting)?;
+        if was_left_out(Path::new(ContentKind::Mod.dir_name())) {
+            for file in [SEARCH_FILE, GOOD_MODS_FILE] {
+                let _ = fs::remove_file(self.instance_dir(copy).join(file));
+            }
+        }
+        Ok(())
     }
 
     /// Take an instance out of the library. Its folder stays, unless `files` tells how to delete
@@ -372,21 +410,18 @@ impl Launcher {
     }
 
     /// Change Minecraft or the mod loader of an existing instance. Its files stay as they are.
-    /// Only empty folders may go.
+    /// Only empty folders may go. Components made for the old versions are switched off. Returns
+    /// their names.
     pub fn change_version(
         &self,
         id: &str,
         mc_version: &str,
         loader: LoaderKind,
         loader_version: Option<String>,
-    ) -> AppResult<InstanceRecord> {
+    ) -> AppResult<(InstanceRecord, Vec<String>)> {
         let _guard = self.hold(id)?;
         let mut inst = self.instance(id)?;
-        let mut settings = self.settings(&inst)?;
-        if inst.mc_version != mc_version && settings.lwjgl_version.take().is_some() {
-            // Another Minecraft may need another generation of it.
-            self.save_settings(&inst, &settings)?;
-        }
+        let old = inst.clone();
         // An icon that only showed the old loader follows the new one.
         if inst.icon_key == inst.loader.default_icon_key() {
             inst.icon_key = loader.default_icon_key().to_string();
@@ -395,9 +430,26 @@ impl Launcher {
         inst.loader = loader;
         inst.loader_version = loader_version.filter(|_| loader != LoaderKind::Vanilla);
         inst.updated_at = unix_now();
+
+        let mut settings = self.settings(&inst)?;
+        let before = settings.clone();
+        if old.mc_version != inst.mc_version {
+            // Another Minecraft may need another generation of it.
+            settings.lwjgl_version = None;
+        }
+        let mut switched_off = Vec::new();
+        for (ix, component) in self.components(&inst)?.iter().enumerate() {
+            if component.patch.enabled && is_outdated(&old, &inst, component) {
+                settings.patches[ix].enabled = false;
+                switched_off.push(component.patch.name.clone());
+            }
+        }
+        if settings != before {
+            self.save_settings(&inst, &settings)?;
+        }
         self.save_record(&inst)?;
         self.adjust_folders(&inst);
-        Ok(inst)
+        Ok((inst, switched_off))
     }
 
     /// Save a picture for the look of instances, with at most `size` pixels per side, and return
@@ -493,6 +545,7 @@ pub(crate) mod tests {
     use tempfile::TempDir;
     use xcvoxel_auth::MemoryVault;
     use xcvoxel_core::LauncherPaths;
+    use xcvoxel_instance::{ContentIndex, TrackedFile};
 
     use super::*;
 
@@ -571,12 +624,40 @@ pub(crate) mod tests {
         let changed = launcher
             .change_version(&inst.id, "1.21.4", LoaderKind::NeoForge, Some("21.4.1".into()))
             .expect("change");
-        assert_eq!(changed.icon_key, "neoforged");
-        let vanilla = launcher
+        assert_eq!(changed.0.icon_key, "neoforged");
+        let (vanilla, _) = launcher
             .change_version(&inst.id, "1.21.4", LoaderKind::Vanilla, Some("x".into()))
             .expect("change");
         assert_eq!(vanilla.loader_version, None);
         assert_eq!(launcher.icon_file("file:../xcvoxel.db"), None);
+    }
+
+    #[tokio::test]
+    async fn copies_know_nothing_about_content_they_lack() {
+        let (_tmp, launcher) = launcher();
+        let orig = launcher.create_instance(fabric("Base")).expect("create");
+        let index = ContentIndex::new(&launcher.instance_dir(&orig));
+        for (kind, name) in [(ContentKind::Mod, "a.jar"), (ContentKind::ResourcePack, "b.zip")] {
+            let file = TrackedFile { file_name: name.into(), ..TrackedFile::default() };
+            index.put(kind, &file).expect("put");
+            let folder = launcher.game_dir(&orig).join(kind.dir_name());
+            fs::create_dir_all(&folder).expect("folder");
+            fs::write(folder.join(name), "x").expect("file");
+        }
+        let kept = async |options: DuplicateOptions| {
+            let copy = launcher.duplicate_instance_with(&orig.id, options).await.expect("copy");
+            assert_eq!(launcher.missing_tracked_count(&copy), 0);
+            let files = launcher.tracked_files(&copy).into_iter();
+            files.map(|file| file.file_name).collect::<Vec<_>>()
+        };
+        let all = DuplicateOptions::standard("Copy");
+        assert_eq!(kept(all.clone()).await, ["a.jar", "b.zip"]);
+        let only_mods = DuplicateOptions { packs: false, ..all.clone() };
+        assert_eq!(kept(only_mods).await, ["a.jar"]);
+        let only_packs = DuplicateOptions { mods_and_configs: false, ..all.clone() };
+        assert_eq!(kept(only_packs).await, ["b.zip"]);
+        let picked = DuplicateOptions { selected_files: Some(vec!["mods/a.jar".into()]), ..all };
+        assert_eq!(kept(picked).await, ["a.jar"]);
     }
 
     #[tokio::test]

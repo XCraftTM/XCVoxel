@@ -11,6 +11,8 @@ pub const IN_USE: &str = "another program still uses some of these files";
 pub const RUNNING: &str = "the instance is running";
 /// How the error says that something else changes the instance already.
 pub const BUSY: &str = "something else is changing this instance";
+/// How the error says that mods have to stay as they are.
+pub const SEARCHING: &str = "end the search for the mod behind a problem first";
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -58,6 +60,8 @@ pub enum AppError {
     AlreadyRunning,
     #[error("{BUSY}")]
     Busy,
+    #[error("{SEARCHING}")]
+    Searching,
     #[error("cancelled")]
     Cancelled,
     #[error("Minecraft's pictures could not be loaded")]

@@ -6,7 +6,8 @@ use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
     AppError, AppResult, Assistant, CulpritSearch, DetectedClientConfig, DetectedCloudFolder,
     DeviceSyncConfig, IN_USE, InstanceStorage, Launcher, NewInstance, NewVersion, Removable,
-    StagedUpdate, StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats, current_build,
+    SEARCHING, StagedUpdate, StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats,
+    current_build,
 };
 use xcvoxel_auth::{
     APP_NOT_APPROVED, AccountRecord, BROWSER_REDIRECT_UNCONFIGURED, DeviceCodePrompt, NO_LICENSE,
@@ -15,8 +16,8 @@ use xcvoxel_auth::{
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, DEFAULT_SYNC_PROFILE_ID, GameOptions, GraphicsBackend,
     InstanceGroupRecord, InstanceRecord, LauncherConfig, LauncherPaths, LibrarySort, LoaderKind,
-    LocalSyncConfig, LocaleRegistry, McVersion, StoreConfigRecord, SyncProfile, ThemeManifest,
-    ThemeRegistry, UpdateChannel, local_time, unix_now,
+    LocalSyncConfig, LocaleRegistry, McVersion, ScreenshotUploadKind, StoreConfigRecord,
+    SyncProfile, ThemeManifest, ThemeRegistry, UpdateChannel, local_time, unix_now,
 };
 use xcvoxel_db::DbResult;
 use xcvoxel_instance::HAS_LINKS;
@@ -363,6 +364,8 @@ pub struct LauncherState {
     pub auth_error: Option<String>,
     pub proxy_has_password: bool,
     pub proxy_testing: bool,
+    /// The service whose settings are shown, saved or not.
+    pub upload_kind: ScreenshotUploadKind,
     pub upload_has_secret: bool,
     /// Where the setup is, while it [is needed](Self::needs_setup).
     pub setup: SetupStep,
@@ -422,6 +425,7 @@ impl LauncherState {
         let palette = XcPalette::from_manifest(
             &themes.get(&config.theme_id).with_overrides(&config.theme_colors),
         );
+        let upload = config.screenshot_upload.clone();
         // Whoever only needs to sign in again has chosen the rest before.
         let is_new = config.last_version.is_empty();
         let setup = if is_new { SetupStep::Language } else { SetupStep::Account };
@@ -465,7 +469,8 @@ impl LauncherState {
             auth_error: None,
             proxy_has_password: launcher.has_proxy_password(),
             proxy_testing: false,
-            upload_has_secret: launcher.has_screenshot_upload_secret(),
+            upload_kind: upload.kind,
+            upload_has_secret: launcher.has_screenshot_upload_secret(&upload),
             setup,
             update: None,
             update_check: UpdateCheck::NotYet,
@@ -653,6 +658,7 @@ impl LauncherState {
             (OFFLINE, "offline.error"),
             (IN_USE, "notice.in_use"),
             (HAS_LINKS, "notice.has_links"),
+            (SEARCHING, "notice.searching"),
             (NEEDS_ROSETTA, "notice.needs_rosetta"),
             (APP_NOT_APPROVED, "accounts.not_approved"),
             (SIGN_IN_EXPIRED, "accounts.expired"),

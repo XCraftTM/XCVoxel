@@ -3,20 +3,21 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use xcvoxel_core::InstanceRecord;
-use xcvoxel_instance::content::{DISABLED_SUFFIX, set_enabled};
+use xcvoxel_core::{InstanceRecord, write_file_atomic};
+use xcvoxel_instance::content::DISABLED_SUFFIX;
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{ContentItem, ContentKind, DependencyKind};
 
-use crate::error::{AppResult, blocking};
+use crate::error::{AppError, AppResult, blocking};
 use crate::instances::write_json;
 use crate::launcher::Launcher;
 
 /// Next to what is known about the mods, so a copy of the instance can end the search as well.
-const SEARCH_FILE: &str = ".index/culprit.json";
+pub(crate) const SEARCH_FILE: &str = ".index/culprit.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Suspect {
@@ -190,20 +191,33 @@ impl CulpritSearch {
         (0..self.len()).filter(|other| self.with_needs([*other]).contains(&ix)).collect()
     }
 
-    /// Switch the mods on or off. Those that were deleted meanwhile are left out.
-    fn apply(&self, game_dir: &Path, is_on: impl Fn(usize) -> bool) -> AppResult<()> {
+    /// Switch the mods on or off. Those that were deleted meanwhile are left out. Returns what
+    /// did not work, but nothing keeps the other mods from being switched.
+    fn apply(&self, game_dir: &Path, is_on: impl Fn(usize) -> bool) -> Vec<String> {
         let folder = game_dir.join(ContentKind::Mod.dir_name());
+        let mut problems = Vec::new();
         for (ix, suspect) in self.suspects.iter().enumerate() {
-            let on = is_on(ix);
-            let now = match on {
-                true => folder.join(format!("{}{DISABLED_SUFFIX}", suspect.file)),
-                false => folder.join(&suspect.file),
+            let file = folder.join(&suspect.file);
+            let off = folder.join(format!("{}{DISABLED_SUFFIX}", suspect.file));
+            // A file can be there twice, on and off. Then the one that is on goes here.
+            let aside = folder.join(format!("copy-of-{}{DISABLED_SUFFIX}", suspect.file));
+            let (from, to) = match (is_on(ix), file.is_file()) {
+                (true, false) if aside.is_file() => (aside, file),
+                (true, false) => (off, file),
+                (false, true) if off.exists() => (file, aside),
+                (false, true) => (file, off),
+                _ => continue,
             };
-            if now.is_file() {
-                set_enabled(&now, on)?;
+            let result = match to.try_exists() {
+                Ok(true) => Err(ErrorKind::AlreadyExists.into()),
+                _ if !from.is_file() => Ok(()),
+                _ => fs::rename(&from, &to),
+            };
+            if let Err(err) = result {
+                problems.push(format!("{}: {err}", suspect.name));
             }
         }
-        Ok(())
+        problems
     }
 }
 
@@ -220,6 +234,14 @@ impl Launcher {
         serde_json::from_slice(&raw).ok()
     }
 
+    /// A search only finds something as long as nobody else replaces or switches mods.
+    pub(crate) fn refuse_during_search(&self, inst: &InstanceRecord) -> AppResult<()> {
+        match self.culprit_search(inst) {
+            Some(_) => Err(AppError::Searching),
+            None => Ok(()),
+        }
+    }
+
     /// Start a search or go on with it: switch on what its next test needs, and nothing else. All
     /// mods are on again once the search is over.
     pub async fn go_on_with_culprit_search(
@@ -231,32 +253,45 @@ impl Launcher {
         let (file, game_dir) = (self.instance_dir(inst).join(SEARCH_FILE), self.game_dir(inst));
         blocking(move || {
             let _guard = guard;
+            let before = fs::read(&file).ok();
             // Saved first: whatever goes wrong after that, the search still knows all mods.
             write_json(&file, &search)?;
-            match search.step() {
-                CulpritStep::Test { on, .. } => search.apply(&game_dir, |ix| on.contains(&ix))?,
-                CulpritStep::Found(_) => search.apply(&game_dir, |_| true)?,
+            let problems = match search.step() {
+                CulpritStep::Test { on, .. } => search.apply(&game_dir, |ix| on.contains(&ix)),
+                CulpritStep::Found(_) => search.apply(&game_dir, |_| true),
+            };
+            if problems.is_empty() {
+                return Ok(search);
             }
-            Ok(search)
+            // The test would be worth nothing. Back to where it can be tried again.
+            match before {
+                Some(before) => write_file_atomic(&file, &before)?,
+                None => {
+                    search.apply(&game_dir, |_| true);
+                    let _ = fs::remove_file(&file);
+                }
+            }
+            Err(AppError::Other(problems.join("\n")))
         })
         .await
     }
 
     /// End a search. All mods are on afterwards, except for `without` and those that need it.
+    /// This always ends it. Returns what could not be switched.
     pub async fn end_culprit_search(
         &self,
         inst: &InstanceRecord,
         search: CulpritSearch,
         without: Option<usize>,
-    ) -> AppResult<()> {
+    ) -> AppResult<Vec<String>> {
         let guard = self.hold(&inst.id)?;
         let (file, game_dir) = (self.instance_dir(inst).join(SEARCH_FILE), self.game_dir(inst));
         blocking(move || {
             let _guard = guard;
             let off = without.map(|ix| search.depending_on(ix)).unwrap_or_default();
-            search.apply(&game_dir, |ix| !off.contains(&ix))?;
+            let problems = search.apply(&game_dir, |ix| !off.contains(&ix));
             let _ = fs::remove_file(file);
-            Ok(())
+            Ok(problems)
         })
         .await
     }
@@ -383,5 +418,65 @@ mod tests {
         launcher.end_culprit_search(&inst, search, Some(0)).await.expect("end");
         assert_eq!(files(), ["a.jar.disabled", "b.jar", "off.jar.disabled", "z-lib.jar.disabled"]);
         assert_eq!(launcher.culprit_search(&inst), None);
+    }
+
+    /// Two mods that are on, and one of them also off.
+    fn two_mods(folder: &Path) {
+        for file in ["a.jar", "b.jar", "b.jar.disabled"] {
+            fs::write(folder.join(file), file).expect("mod");
+        }
+    }
+
+    #[tokio::test]
+    async fn files_that_are_there_twice_do_not_stop_a_search() {
+        let (_tmp, launcher) = launcher();
+        let inst = launcher.create_instance(fabric("A")).expect("create");
+        let mods = launcher.game_dir(&inst).join("mods");
+        two_mods(&mods);
+        let read = |file: &str| fs::read_to_string(mods.join(file)).unwrap_or_default();
+        let plan = launcher.plan_culprit_search(&inst).await.expect("plan");
+        assert_eq!(plan.len(), 2);
+        let search = launcher.go_on_with_culprit_search(&inst, plan).await.expect("start");
+        assert!(mods.join("a.jar").is_file() && !mods.join("b.jar").exists());
+        let problems = launcher.end_culprit_search(&inst, search, None).await.expect("end");
+        assert!(problems.is_empty());
+        assert_eq!([read("b.jar"), read("b.jar.disabled")], ["b.jar", "b.jar.disabled"]);
+        assert_eq!(fs::read_dir(&mods).expect("mods").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_search_can_always_be_ended() {
+        let (_tmp, launcher) = launcher();
+        let inst = launcher.create_instance(fabric("A")).expect("create");
+        let mods = launcher.game_dir(&inst).join("mods");
+        two_mods(&mods);
+        // There is no name left for the mod that is on.
+        fs::write(mods.join("copy-of-b.jar.disabled"), "").expect("mod");
+        let mut plan = launcher.plan_culprit_search(&inst).await.expect("plan");
+        plan.suspects.reverse();
+        let failed = launcher.go_on_with_culprit_search(&inst, plan.clone()).await;
+        assert!(failed.is_ok(), "b is on in the first test");
+        let failed = launcher.go_on_with_culprit_search(&inst, plan.clone().answered(true)).await;
+        assert!(failed.is_err_and(|err| err.to_string().contains('b')));
+        assert_eq!(launcher.culprit_search(&inst), Some(plan.clone()), "can be tried again");
+        let problems = launcher.end_culprit_search(&inst, plan, Some(0)).await.expect("end");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(launcher.culprit_search(&inst), None);
+        assert!(mods.join("a.jar").is_file(), "the others are on again");
+    }
+
+    #[tokio::test]
+    async fn mods_stay_as_they_are_during_a_search() {
+        let (_tmp, launcher) = launcher();
+        let inst = launcher.create_instance(fabric("A")).expect("create");
+        let mods = launcher.game_dir(&inst).join("mods");
+        fs::write(mods.join("a.jar"), "").expect("mod");
+        let items = launcher.scan_content(&inst, ContentKind::Mod);
+        let plan = launcher.plan_culprit_search(&inst).await.expect("plan");
+        let search = launcher.go_on_with_culprit_search(&inst, plan).await.expect("start");
+        let refused = launcher.switch_content(&inst, items.clone(), false).await;
+        assert!(matches!(refused, Err(AppError::Searching)));
+        launcher.end_culprit_search(&inst, search, None).await.expect("end");
+        launcher.switch_content(&inst, items, false).await.expect("free again");
     }
 }

@@ -9889,6 +9889,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "winresource",
  "xcvoxel-app",

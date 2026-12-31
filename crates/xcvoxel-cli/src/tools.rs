@@ -10,6 +10,7 @@ use xcvoxel_app::{AppResult, LaunchRequest, Launcher};
 use xcvoxel_launch::{LaunchEvent, QuickPlay};
 
 use crate::actions::{self, Configure, Create, Install, Search};
+use crate::limits;
 use crate::mcp::Progress;
 
 /// Clients give up on slow answers, so a long preparation is reported before it is done.
@@ -31,7 +32,7 @@ enum Effect {
     /// Changes nothing.
     Reads,
     Adds,
-    /// Replaces or removes something.
+    /// Replaces or removes something, or brings programs of others to this computer or starts them.
     Changes,
 }
 
@@ -86,9 +87,22 @@ const TOOLS: &[Tool] = &[
             ("loaderVersion", "string", "Build of the loader"),
             ("graphics", "string", "auto, vulkan or opengl"),
             ("memoryMb", "integer", "Memory for the game, 0 for the launcher's default"),
-            ("java", "string", "Path of a Java executable, empty for the automatic choice"),
-            ("jvmArguments", "string", "Additional Java arguments"),
-            ("gameArguments", "string", "Additional arguments for the game"),
+            (
+                "java",
+                "string",
+                "Path of one of the Java versions the launcher found, empty for the automatic \
+                 choice",
+            ),
+            (
+                "jvmArguments",
+                "string",
+                "Additional Java arguments, only for memory and garbage collection",
+            ),
+            (
+                "gameArguments",
+                "string",
+                "Additional arguments for the game, only for its window and server",
+            ),
         ],
         effect: Effect::Changes,
     },
@@ -140,7 +154,7 @@ const TOOLS: &[Tool] = &[
             ("version", "string", "Id of a version, the newest fitting one when left out"),
             ("force", "boolean", "Install in spite of conflicts or missing dependencies"),
         ],
-        effect: Effect::Adds,
+        effect: Effect::Changes,
     },
     Tool {
         name: "check_updates",
@@ -182,13 +196,13 @@ const TOOLS: &[Tool] = &[
             (
                 "source*",
                 "string",
-                "Path of a pack file or folder, address of a pack.toml, or store:project such as \
-                 modrinth:fabulously-optimized",
+                "store:project such as modrinth:fabulously-optimized, or the full path of a pack \
+                 file or folder on this computer",
             ),
             ("name", "string", "Name of the instance, that of the pack when left out"),
             ("category", "string", "Category in the library"),
         ],
-        effect: Effect::Adds,
+        effect: Effect::Changes,
     },
     Tool {
         name: "launch_instance",
@@ -200,7 +214,7 @@ const TOOLS: &[Tool] = &[
             ("world", "string", "Folder name of a world to open right away"),
             ("server", "string", "Address of a server to join right away"),
         ],
-        effect: Effect::Adds,
+        effect: Effect::Changes,
     },
     Tool {
         name: "instance_status",
@@ -243,6 +257,26 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
+/// Tools that talk to stores or servers.
+const ONLINE: [&str; 8] = [
+    "create_instance",
+    "search_projects",
+    "get_project",
+    "install_project",
+    "check_updates",
+    "update_content",
+    "import_modpack",
+    "launch_instance",
+];
+
+/// Whether results contain texts of people who are not the user: from stores, mods, downloaded
+/// worlds, or the chat of a server.
+pub fn quotes_strangers(name: &str) -> bool {
+    const OTHERS: [&str; 5] =
+        ["get_instance", "list_content", "list_worlds", "instance_status", "read_log"];
+    ONLINE.contains(&name) || OTHERS.contains(&name)
+}
+
 pub fn is_known(name: &str) -> bool {
     TOOLS.iter().any(|tool| tool.name == name)
 }
@@ -276,6 +310,7 @@ pub fn list() -> Vec<Value> {
             "annotations": {
                 "readOnlyHint": tool.effect == Effect::Reads,
                 "destructiveHint": tool.effect == Effect::Changes,
+                "openWorldHint": ONLINE.contains(&tool.name),
             },
         })
     };
@@ -343,7 +378,7 @@ impl Games {
         let mut status = game.state.clone();
         let skip = game.lines.len().saturating_sub(lines);
         status["output"] = game.lines.iter().skip(skip).cloned().collect();
-        status
+        actions::without_secrets(status)
     }
 
     async fn launch(
@@ -353,9 +388,7 @@ impl Games {
         quick_play: Option<QuickPlay>,
     ) -> AppResult<Value> {
         let inst = launcher.find_instance(name)?;
-        if launcher.is_active(&inst.id) {
-            return Err(xcvoxel_app::AppError::AlreadyRunning);
-        }
+        drop(launcher.hold(&inst.id)?);
         self.set(&inst.id, json!({ "state": "preparing" }));
         let request = LaunchRequest { quick_play, ..LaunchRequest::new(inst.id.clone()) };
         let (games, id, launcher) = (self.clone(), inst.id.clone(), launcher.clone());
@@ -377,8 +410,48 @@ impl Games {
     }
 }
 
-/// Arguments of a tool call.
+/// Arguments of a tool call, which fit its description.
 struct Args<'a>(&'a Value);
+
+/// Whether arguments are what a tool describes. Wrong ones must not count as left out.
+fn check_arguments(tool: &Tool, given: &Value) -> Result<(), String> {
+    let empty = serde_json::Map::new();
+    let given = match given {
+        Value::Null => &empty,
+        Value::Object(given) => given,
+        _ => return Err("the arguments have to be an object".into()),
+    };
+    let plain = |name: &'static str| name.trim_end_matches('*');
+    let known = |name: &String| tool.arguments.iter().any(|(known, ..)| plain(known) == name);
+    if let Some(name) = given.keys().find(|name| !known(name)) {
+        return Err(format!("there is no argument '{name}'"));
+    }
+    for (name, kind, _) in tool.arguments {
+        let (name, is_required) = (plain(name), name.ends_with('*'));
+        let Some(value) = given.get(name) else {
+            if is_required {
+                return Err(format!("the argument '{name}' is missing"));
+            }
+            continue;
+        };
+        let (fits, needed) = match *kind {
+            "integer" => {
+                let number = value.as_u64().and_then(|number| u32::try_from(number).ok());
+                (number.is_some(), "a whole number")
+            }
+            "boolean" => (value.is_boolean(), "true or false"),
+            "array" => {
+                let list = value.as_array().filter(|list| !list.is_empty());
+                (list.is_some_and(|list| list.iter().all(Value::is_string)), "a list of texts")
+            }
+            _ => (value.is_string(), "a text"),
+        };
+        if !fits {
+            return Err(format!("the argument '{name}' has to be {needed}"));
+        }
+    }
+    Ok(())
+}
 
 impl Args<'_> {
     fn text(&self, name: &str) -> Option<String> {
@@ -389,7 +462,7 @@ impl Args<'_> {
         self.text(name).ok_or_else(|| format!("the argument '{name}' is missing"))
     }
 
-    fn number(&self, name: &str) -> Option<usize> {
+    fn number(&self, name: &str) -> Option<u32> {
         self.0[name].as_u64().and_then(|number| number.try_into().ok())
     }
 
@@ -406,10 +479,12 @@ pub async fn call(
     arguments: &Value,
     progress: Progress,
 ) -> Result<Value, String> {
+    let tool = TOOLS.iter().find(|tool| tool.name == name);
+    check_arguments(tool.ok_or_else(|| format!("unknown tool '{name}'"))?, arguments)?;
     let args = Args(arguments);
     let instance = args.need("instance");
     let kind = args.text("kind");
-    let lines = args.number("lines").unwrap_or(DEFAULT_LINES);
+    let lines = args.number("lines").map_or(DEFAULT_LINES, |lines| lines as usize);
     let progress = progress.callback();
     let done = match name {
         "list_instances" => actions::list_instances(launcher),
@@ -431,12 +506,16 @@ pub async fn call(
                 loader: args.text("loader"),
                 loader_version: args.text("loaderVersion"),
                 graphics: args.text("graphics"),
-                memory_mb: args.number("memoryMb").and_then(|memory| memory.try_into().ok()),
+                memory_mb: args.number("memoryMb"),
                 java: args.text("java"),
                 jvm_arguments: args.text("jvmArguments"),
                 game_arguments: args.text("gameArguments"),
             };
-            actions::configure(launcher, &instance?, change).await
+            let instance = instance?;
+            match limits::check_change(launcher, &instance, &change).await {
+                Ok(()) => actions::configure(launcher, &instance, change).await,
+                Err(err) => Err(err),
+            }
         }
         "list_content" => actions::list_content(launcher, &instance?, kind.as_deref()).await,
         "search_projects" => {
@@ -447,7 +526,7 @@ pub async fn call(
                 loader: args.text("loader"),
                 instance: args.text("instance"),
                 store: args.text("store"),
-                limit: args.number("limit").unwrap_or(10),
+                limit: args.number("limit").map_or(10, |limit| limit as usize),
             };
             actions::search(launcher, search).await
         }
@@ -482,12 +561,15 @@ pub async fn call(
             let (name, category) = (args.text("name"), args.text("category"));
             let (name, category) = (name.unwrap_or_default(), category.unwrap_or_default());
             let source = args.need("source")?;
+            limits::check_pack_source(launcher, &source).map_err(|err| err.to_string())?;
             actions::import_pack(launcher, &source, name, category, progress).await
         }
         "launch_instance" => {
-            let world = args.text("world").map(QuickPlay::World);
-            let target = world.or_else(|| args.text("server").map(QuickPlay::Server));
-            games.launch(launcher, &instance?, target).await
+            let instance = instance?;
+            match limits::quick_play(launcher, &instance, args.text("world"), args.text("server")) {
+                Ok(target) => games.launch(launcher, &instance, target).await,
+                Err(err) => Err(err),
+            }
         }
         "instance_status" => {
             launcher.find_instance(&instance?).map(|inst| games.status(&inst.id, lines))

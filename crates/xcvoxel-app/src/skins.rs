@@ -1,11 +1,13 @@
 //! The user's collection of skins.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use url::Url;
 use xcvoxel_auth::PlayerProfile;
 use xcvoxel_auth::profile::{fetch_profile, set_cape, upload_skin};
@@ -38,11 +40,24 @@ pub struct SavedSkin {
 
 impl Launcher {
     pub fn saved_skins(&self) -> Vec<SavedSkin> {
-        let skins: Vec<SavedSkin> = fs::read(self.paths().skins_dir().join(LIBRARY_FILE))
-            .ok()
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .unwrap_or_default();
-        skins.into_iter().filter(|skin| self.skin_file(skin).is_file()).collect()
+        self.read_skins().unwrap_or_else(|err| {
+            warn!(%err, "could not read the list of skins");
+            Vec::new()
+        })
+    }
+
+    /// Fails if there is a list that cannot be read, so that nobody replaces it.
+    fn read_skins(&self) -> AppResult<Vec<SavedSkin>> {
+        let path = self.paths().skins_dir().join(LIBRARY_FILE);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(AppError::io(path)(err)),
+        };
+        let skins: Vec<SavedSkin> = serde_json::from_slice(&raw).map_err(|err| {
+            AppError::Other(format!("{} has mistakes and was not changed: {err}", path.display()))
+        })?;
+        Ok(skins.into_iter().filter(|skin| self.skin_file(skin).is_file()).collect())
     }
 
     pub fn skin_file(&self, skin: &SavedSkin) -> PathBuf {
@@ -75,8 +90,8 @@ impl Launcher {
             name: name.trim().to_string(),
             slim,
         };
+        let mut skins = self.read_skins()?;
         write_file_atomic(&self.skin_file(&skin), png)?;
-        let mut skins = self.saved_skins();
         if skins.iter().all(|known| known.file != skin.file) {
             skins.insert(0, skin.clone());
             self.save_skins(&skins)?;
@@ -85,7 +100,7 @@ impl Launcher {
     }
 
     pub fn update_skin(&self, changed: &SavedSkin) -> AppResult<()> {
-        let mut skins = self.saved_skins();
+        let mut skins = self.read_skins()?;
         for skin in skins.iter_mut().filter(|skin| skin.file == changed.file) {
             skin.clone_from(changed);
         }
@@ -93,7 +108,7 @@ impl Launcher {
     }
 
     pub fn delete_skin(&self, skin: &SavedSkin) -> AppResult<()> {
-        let mut skins = self.saved_skins();
+        let mut skins = self.read_skins()?;
         skins.retain(|known| known.file != skin.file);
         self.save_skins(&skins)?;
         let path = self.skin_file(skin);
@@ -358,6 +373,23 @@ mod tests {
         assert_eq!(encode(&skin).get_pixel(8, 8).0[3], 255);
         skin.put_pixel(63, 0, Rgba([0, 0, 0, 0]));
         assert_eq!(encode(&skin).get_pixel(40, 8).0[3], 255);
+    }
+
+    #[test]
+    fn a_list_with_mistakes_is_not_replaced() {
+        let (_tmp, launcher) = crate::instances::tests::launcher();
+        let mut png = std::io::Cursor::new(Vec::new());
+        RgbaImage::new(64, 64).write_to(&mut png, image::ImageFormat::Png).expect("encode");
+        let skin = launcher.add_skin("a", png.get_ref()).expect("add");
+        assert_eq!(launcher.saved_skins(), std::slice::from_ref(&skin));
+
+        let file = launcher.paths().skins_dir().join(LIBRARY_FILE);
+        fs::write(&file, "[{").expect("write");
+        assert!(launcher.saved_skins().is_empty());
+        assert!(launcher.add_skin("b", png.get_ref()).is_err());
+        assert!(launcher.update_skin(&skin).is_err() && launcher.delete_skin(&skin).is_err());
+        assert_eq!(fs::read_to_string(&file).expect("read"), "[{");
+        assert!(launcher.skin_file(&skin).is_file());
     }
 
     #[tokio::test]

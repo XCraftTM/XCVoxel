@@ -64,7 +64,7 @@ impl Launcher {
     }
 
     /// The user's key or token for a store.
-    fn store_secret(&self, record: &StoreConfigRecord) -> Option<String> {
+    pub(crate) fn store_secret(&self, record: &StoreConfigRecord) -> Option<String> {
         self.secret(&secret_key(&record.id))
     }
 

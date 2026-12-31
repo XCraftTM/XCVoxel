@@ -13,6 +13,9 @@ use xcvoxel_net::DownloadProgress;
 use crate::error::{AppError, AppResult};
 use crate::launcher::Launcher;
 
+/// The component OptiFine becomes without a mod loader.
+pub(crate) const OPTIFINE_UID: &str = "optifine.OptiFine";
+
 /// What a file of OptiFine says about itself.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OptiFine {
@@ -62,7 +65,7 @@ impl OptiFine {
         };
         let component = json!({
             "formatVersion": 1,
-            "uid": "optifine.OptiFine",
+            "uid": OPTIFINE_UID,
             "name": "OptiFine",
             "version": version,
             "mainClass": "net.minecraft.launchwrapper.Launch",
@@ -90,7 +93,7 @@ impl Launcher {
             });
         }
         if !found.has_tweaker {
-            return self.add_jar(inst, file, JarUse::InsideGame);
+            return self.put_jar(inst, file, JarUse::InsideGame);
         }
         if inst.loader == LoaderKind::Forge {
             import_file(&self.game_dir(inst), file, ContentKind::Mod)?;

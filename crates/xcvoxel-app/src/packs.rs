@@ -112,6 +112,7 @@ impl Launcher {
     {
         let guard = self.hold(id)?;
         let record = self.instance(id)?;
+        self.refuse_during_search(&record)?;
         if !has_pack_record(&self.instance_dir(&record))
             && let Err(err) = self.record_installed_pack(&record, guard.clone()).await
         {

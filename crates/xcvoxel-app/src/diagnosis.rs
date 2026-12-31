@@ -23,7 +23,7 @@ use crate::instances::write_json;
 use crate::launcher::Launcher;
 
 /// The mods the last game without a crash ran with.
-const GOOD_MODS_FILE: &str = ".index/last-good.json";
+pub(crate) const GOOD_MODS_FILE: &str = ".index/last-good.json";
 /// Shorter games say nothing about whether the mods work.
 const GOOD_AFTER_SECS: i64 = 60;
 const MAX_SUSPECTS: usize = 6;
