@@ -7,6 +7,10 @@ pub type AppResult<T> = Result<T, AppError>;
 
 /// How the error says that files could not be deleted because of another program.
 pub const IN_USE: &str = "another program still uses some of these files";
+/// How the error says that an instance cannot be changed because of its game.
+pub const RUNNING: &str = "the instance is running";
+/// How the error says that something else changes the instance already.
+pub const BUSY: &str = "something else is changing this instance";
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -50,8 +54,10 @@ pub enum AppError {
     InUse,
     #[error("the recycle bin cannot take these files")]
     NoRecycleBin,
-    #[error("the instance is running")]
+    #[error("{RUNNING}")]
     AlreadyRunning,
+    #[error("{BUSY}")]
+    Busy,
     #[error("cancelled")]
     Cancelled,
     #[error("Minecraft's pictures could not be loaded")]

@@ -1,6 +1,6 @@
 //! The launcher's shared state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -37,6 +37,8 @@ pub(crate) struct Inner {
     pub db: Mutex<Database>,
     pub stores: RwLock<StoreSet>,
     pub games: Mutex<HashMap<String, Game>>,
+    /// Instances whose files change right now, see `busy.rs`.
+    pub changing: Mutex<HashSet<String>>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -85,6 +87,7 @@ impl Launcher {
                 db: Mutex::new(db),
                 stores: RwLock::default(),
                 games: Mutex::default(),
+                changing: Mutex::default(),
                 paths,
             }),
         };

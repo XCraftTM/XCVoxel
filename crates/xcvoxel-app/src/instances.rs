@@ -290,11 +290,12 @@ impl Launcher {
                 graphics: None,
             })?
         };
+        let guard = self.hold(id)?;
         let folder = self.new_instance_dir(&record)?;
         let (source, target, copying) =
             (self.instance_dir(&original), self.instance_dir(&record), folder.clone());
         blocking(move || {
-            let _copying = copying;
+            let _held = (guard, copying);
             let copy_index = match &options.selected_files {
                 Some(selected) => {
                     copy_game_dir_selected(
@@ -355,11 +356,10 @@ impl Launcher {
     /// it.
     pub async fn delete_instance(&self, id: &str, files: Option<Deletion>) -> AppResult<()> {
         let inst = self.instance(id)?;
-        if self.is_active(id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let guard = self.hold(id)?;
         let (launcher, dir) = (self.clone(), self.instance_dir(&inst));
         blocking(move || {
+            let _guard = guard;
             if let Some(deletion) = files {
                 delete(slice::from_ref(&dir), deletion)?;
             }
@@ -380,9 +380,7 @@ impl Launcher {
         loader: LoaderKind,
         loader_version: Option<String>,
     ) -> AppResult<InstanceRecord> {
-        if self.is_active(id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let _guard = self.hold(id)?;
         let mut inst = self.instance(id)?;
         let mut settings = self.settings(&inst)?;
         if inst.mc_version != mc_version && settings.lwjgl_version.take().is_some() {

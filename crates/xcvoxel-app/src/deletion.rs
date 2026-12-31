@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::{fs, slice};
 
+use xcvoxel_core::InstanceRecord;
+
 use crate::error::{AppError, AppResult, blocking};
 use crate::launcher::Launcher;
 
@@ -26,9 +28,20 @@ pub enum Deletion {
 }
 
 impl Launcher {
-    /// Delete files or folders.
+    /// Delete files or folders. Those of worlds only while no game uses them.
     pub async fn delete_files(&self, paths: Vec<PathBuf>, deletion: Deletion) -> AppResult<()> {
-        blocking(move || delete(&paths, deletion)).await
+        let instances = self.instances()?;
+        let has_world = |inst: &&InstanceRecord| {
+            let saves = self.game_dir(inst).join("saves");
+            paths.iter().any(|path| path.starts_with(&saves))
+        };
+        let ids = instances.iter().filter(has_world).map(|inst| inst.id.as_str());
+        let guards = self.hold_all(ids)?;
+        blocking(move || {
+            let _guards = guards;
+            delete(&paths, deletion)
+        })
+        .await
     }
 }
 

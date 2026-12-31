@@ -108,15 +108,13 @@ impl Launcher {
     where
         P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
     {
-        if self.is_active(id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let guard = self.hold(id)?;
         let record = self.instance(id)?;
         let (staging, pack) =
             self.download_pack(&record, pack, HashSet::new(), on_progress).await?;
         let launcher = self.clone();
         blocking_while_wanted(move |is_wanted| {
-            let _staging = staging;
+            let _held = (guard, staging);
             let installed = pack.install(is_wanted)?;
             launcher.edit_instance(&record.id, |record| take_versions(record, &installed))?;
             launcher.remember_manual(&record, &installed.manual)?;
@@ -174,9 +172,7 @@ impl Launcher {
 
     /// Unlink an instance from its upstream modpack without removing any files.
     pub fn unlink_pack(&self, id: &str) -> AppResult<()> {
-        if self.is_active(id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let _guard = self.hold(id)?;
         let inst = self.instance(id)?;
         let mut settings = self.settings(&inst)?;
         settings.pack = None;

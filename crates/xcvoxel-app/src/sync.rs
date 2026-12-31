@@ -250,9 +250,7 @@ impl Launcher {
     /// Immediately apply an instance's resolved sync profile (pulls shared files into the instance).
     pub fn sync_instance_now(&self, instance_id: &str) -> AppResult<SyncReport> {
         let inst = self.instance(instance_id)?;
-        if self.is_active(instance_id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let _guard = self.hold(instance_id)?;
         let settings = self.settings(&inst)?;
         let Some((profile_dir, profile)) = self.resolve_instance_sync(&settings)? else {
             return Ok(SyncReport::default());
@@ -278,9 +276,7 @@ impl Launcher {
         let use_hardlinks = self.config().use_hardlinks;
         let mut synced = 0usize;
         for inst in self.instances()? {
-            if self.is_active(&inst.id) {
-                continue;
-            }
+            let Ok(_guard) = self.hold(&inst.id) else { continue };
             let Ok(settings) = self.settings(&inst) else { continue };
             let eff = settings.effective_sync();
             let matches = match eff.mode {

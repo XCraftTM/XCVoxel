@@ -11,7 +11,7 @@ use xcvoxel_instance::content::{DISABLED_SUFFIX, set_enabled};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{ContentItem, ContentKind, DependencyKind};
 
-use crate::error::{AppError, AppResult, blocking};
+use crate::error::{AppResult, blocking};
 use crate::instances::write_json;
 use crate::launcher::Launcher;
 
@@ -227,11 +227,10 @@ impl Launcher {
         inst: &InstanceRecord,
         search: CulpritSearch,
     ) -> AppResult<CulpritSearch> {
-        if self.is_active(&inst.id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let guard = self.hold(&inst.id)?;
         let (file, game_dir) = (self.instance_dir(inst).join(SEARCH_FILE), self.game_dir(inst));
         blocking(move || {
+            let _guard = guard;
             // Saved first: whatever goes wrong after that, the search still knows all mods.
             write_json(&file, &search)?;
             match search.step() {
@@ -250,11 +249,10 @@ impl Launcher {
         search: CulpritSearch,
         without: Option<usize>,
     ) -> AppResult<()> {
-        if self.is_active(&inst.id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let guard = self.hold(&inst.id)?;
         let (file, game_dir) = (self.instance_dir(inst).join(SEARCH_FILE), self.game_dir(inst));
         blocking(move || {
+            let _guard = guard;
             let off = without.map(|ix| search.depending_on(ix)).unwrap_or_default();
             search.apply(&game_dir, |ix| !off.contains(&ix))?;
             let _ = fs::remove_file(file);

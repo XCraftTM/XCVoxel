@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
 use xcvoxel_core::{ContentType, InstanceRecord, ModUpdateChannel, StoreConfigRecord};
-use xcvoxel_instance::content::{DISABLED_SUFFIX, detect_kind, import_file};
+use xcvoxel_instance::content::{DISABLED_SUFFIX, detect_kind, import_file, set_enabled};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::worlds::{import_world, is_world_path};
 use xcvoxel_instance::{
@@ -355,6 +355,7 @@ impl Launcher {
     where
         P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
     {
+        let _guard = self.hold(&inst.id)?;
         let staging = self.staging()?;
         let dirs = InstanceDirs {
             instance: &self.instance_dir(inst),
@@ -394,7 +395,7 @@ impl Launcher {
         let temp = tempfile::tempdir().map_err(AppError::io(std::env::temp_dir()))?;
         let archive = self.download_file(version, temp.path(), on_progress).await?;
         let game_dir = self.game_dir(inst);
-        blocking(move || {
+        self.change(&inst.id, move |_, _| {
             // The folder is only removed once the world is unpacked.
             let _temp = temp;
             Ok(xcvoxel_instance::worlds::import_world(&archive, &game_dir)?)
@@ -446,7 +447,7 @@ impl Launcher {
         paths: Vec<PathBuf>,
     ) -> AppResult<DropImportReport> {
         let game_dir = self.game_dir(inst);
-        blocking(move || {
+        self.change(&inst.id, move |_, _| {
             let mut report = DropImportReport::default();
             for path in paths {
                 match classify_drop(&path) {
@@ -484,7 +485,7 @@ impl Launcher {
         files: Vec<PathBuf>,
     ) -> AppResult<Vec<ContentKind>> {
         let game_dir = self.game_dir(inst);
-        blocking(move || {
+        self.change(&inst.id, move |_, _| {
             let mut kinds = Vec::new();
             for file in files {
                 let kind = detect_kind(&file).ok_or_else(|| {
@@ -511,7 +512,7 @@ impl Launcher {
         deletion: Deletion,
     ) -> AppResult<()> {
         let index = ContentIndex::new(&self.instance_dir(inst));
-        blocking(move || {
+        self.change(&inst.id, move |_, _| {
             let paths: Vec<_> = items.iter().map(|item| item.path.clone()).collect();
             let result = delete(&paths, deletion);
             // Even if one of them could not be deleted, the others are gone.
@@ -526,6 +527,20 @@ impl Launcher {
         .await
     }
 
+    /// Switch mods or packs on or off.
+    pub async fn switch_content(
+        &self,
+        inst: &InstanceRecord,
+        items: Vec<ContentItem>,
+        on: bool,
+    ) -> AppResult<()> {
+        self.change(&inst.id, move |_, _| {
+            let mut others = items.iter().filter(|item| item.enabled != on);
+            Ok(others.try_for_each(|item| set_enabled(&item.path, on).map(drop))?)
+        })
+        .await
+    }
+
     /// Versions that updates replaced and the user can go back to.
     pub fn previous_versions(&self, inst: &InstanceRecord, kind: ContentKind) -> Vec<TrackedFile> {
         let kept = ContentIndex::new(&self.instance_dir(inst)).previous_versions(kind);
@@ -536,7 +551,7 @@ impl Launcher {
     pub async fn go_back(&self, inst: &InstanceRecord, items: Vec<ContentItem>) -> AppResult<()> {
         let (staging, instance, game) =
             (self.staging()?, self.instance_dir(inst), self.game_dir(inst));
-        blocking(move || {
+        self.change(&inst.id, move |_, _| {
             let dirs = InstanceDirs { instance: &instance, game: &game, staging: staging.path() };
             for item in &items {
                 if let Some(tracked) = &item.tracked {
@@ -604,6 +619,7 @@ impl Launcher {
             if found.is_empty() {
                 return Ok(0);
             }
+            let _guard = launcher.hold(&inst.id)?;
             let staging = launcher.staging()?;
             let dirs = InstanceDirs {
                 instance: &launcher.instance_dir(&inst),

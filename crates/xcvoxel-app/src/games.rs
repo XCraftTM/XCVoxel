@@ -1,6 +1,6 @@
 //! Starting and stopping games.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -76,36 +76,6 @@ impl Drop for Slot<'_> {
 }
 
 impl Launcher {
-    /// Whether a game is being prepared or running, no matter if the window or the command line
-    /// started it.
-    pub fn is_active(&self, instance_id: &str) -> bool {
-        lock(&self.inner.games).contains_key(instance_id)
-            || File::open(self.mark(instance_id))
-                .is_ok_and(|mark| matches!(mark.try_lock(), Err(TryLockError::WouldBlock)))
-    }
-
-    /// File that is locked while a game is being prepared or running.
-    fn mark(&self, instance_id: &str) -> PathBuf {
-        self.paths().cache_dir().join("running").join(instance_id)
-    }
-
-    fn take_mark(&self, instance_id: &str) -> AppResult<Option<File>> {
-        let mark = self.mark(instance_id);
-        let open = || {
-            fs::create_dir_all(mark.parent()?).ok()?;
-            File::options().write(true).create(true).truncate(false).open(&mark).ok()
-        };
-        let Some(mark) = open() else {
-            return Ok(None);
-        };
-        match mark.try_lock() {
-            Ok(()) => Ok(Some(mark)),
-            Err(TryLockError::WouldBlock) => Err(AppError::AlreadyRunning),
-            // Some network drives have no locks.
-            Err(TryLockError::Error(_)) => Ok(None),
-        }
-    }
-
     /// Whether any game is being prepared or running.
     pub fn has_games(&self) -> bool {
         !lock(&self.inner.games).is_empty()
@@ -137,13 +107,12 @@ impl Launcher {
         let (cancel_tx, mut cancelled) = oneshot::channel();
         let start = NEXT_START.fetch_add(1, Ordering::Relaxed);
         {
-            let mut games = lock(&self.inner.games);
-            if games.contains_key(&inst.id) {
-                return Err(AppError::AlreadyRunning);
-            }
+            // Only until the mark is set: whoever wants to change files later finds that.
+            let _guard = self.hold(&inst.id)?;
             let mark = self.take_mark(&inst.id)?;
             let state = GameState::Preparing(Some(cancel_tx));
-            games.insert(inst.id.clone(), Game { start, state, _mark: mark });
+            let game = Game { start, state, _mark: mark };
+            lock(&self.inner.games).insert(inst.id.clone(), game);
         }
         let slot = Slot { launcher: self, id: &inst.id, start };
         // The sign-in is checked right before the start, but nothing is downloaded without one.
@@ -176,8 +145,11 @@ impl Launcher {
 
         while let Some(event) = events.recv().await {
             match &event {
-                LaunchEvent::Started { .. } => {
+                LaunchEvent::Started { pid, .. } => {
                     started = true;
+                    if let Some(pid) = pid {
+                        self.remember_process(&inst.id, *pid);
+                    }
                     self.tell_plugins("gameStarted", &inst, json!({}));
                 }
                 LaunchEvent::Exited {
@@ -188,6 +160,7 @@ impl Launcher {
                     crash_hint,
                     killed,
                 } => {
+                    self.forget_process(&inst.id);
                     // Without a record, a game still counts as played last.
                     let since = if config.playtime.record { *started_at } else { *ended_at };
                     let saved =
@@ -255,9 +228,7 @@ impl Launcher {
     where
         P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
     {
-        if self.is_active(&inst.id) {
-            return Err(AppError::AlreadyRunning);
-        }
+        let _guard = self.hold(&inst.id)?;
         let on_event = move |event| {
             if let LaunchEvent::DownloadProgress(progress) = event {
                 on_progress(progress);
@@ -330,8 +301,6 @@ impl Launcher {
 
 #[cfg(test)]
 mod tests {
-    use xcvoxel_core::LauncherPaths;
-
     use super::*;
     use crate::instances;
 
@@ -343,21 +312,5 @@ mod tests {
         let refused = started.await;
         assert!(matches!(refused, Err(AppError::Auth(AuthError::NoActiveAccount))), "{refused:?}");
         assert!(!launcher.is_active(&inst.id));
-    }
-
-    #[test]
-    fn an_instance_runs_only_once_across_programs() {
-        let folder = tempfile::tempdir().expect("folder");
-        let open = || Launcher::open(LauncherPaths::from_root(folder.path(), false));
-        let [window, assistant] = [open().expect("open"), open().expect("open twice")];
-        let mark = window.take_mark("one").expect("free");
-        assert!(mark.is_some());
-        assert!(assistant.is_active("one"));
-        assert!(!assistant.is_active("two"));
-        assert!(matches!(assistant.take_mark("one"), Err(AppError::AlreadyRunning)));
-        assert!(!assistant.stop("one"), "only the program that started it can end it");
-        drop(mark);
-        assert!(!assistant.is_active("one"));
-        assert!(assistant.take_mark("one").expect("free again").is_some());
     }
 }

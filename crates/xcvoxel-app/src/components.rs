@@ -79,6 +79,7 @@ impl Launcher {
         file: PathBuf,
         on_progress: impl Fn(DownloadProgress) + Send + Sync + Clone + 'static,
     ) -> AppResult<()> {
+        let _guard = self.hold(&inst.id)?;
         if file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json")) {
             return self.import_component(inst, &file);
         }
