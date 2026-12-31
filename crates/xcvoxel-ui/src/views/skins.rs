@@ -39,6 +39,8 @@ const PREVIEW: (u32, u32) = (520, 760);
 const THUMBNAIL: (u32, u32) = (200, 300);
 /// The player looks a bit to the side at first.
 const START_ANGLE: f32 = 0.45;
+/// How long to wait after a texture could not be loaded.
+const TRY_AGAIN: Duration = Duration::from_secs(10);
 
 /// Where a skin comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -198,10 +200,20 @@ impl SkinsPage {
         if self.requested.insert(key.to_string()) {
             let (launcher, key) = (backend::launcher(cx), key.to_string());
             let name = key.clone();
-            let work = async move { launcher.texture(&key).await };
-            backend::run(cx, work, move |this: &mut Self, texture, _| {
-                if let Ok(texture) = texture {
+            let work = async move {
+                let texture = launcher.texture(&key).await;
+                if texture.is_err() {
+                    tokio::time::sleep(TRY_AGAIN).await;
+                }
+                texture
+            };
+            backend::run(cx, work, move |this: &mut Self, texture, _| match texture {
+                Ok(texture) => {
                     this.textures.insert(name, Arc::new(texture));
+                }
+                // The page is drawn now and asks for it again.
+                Err(_) => {
+                    this.requested.remove(&name);
                 }
             })
             .detach();
@@ -271,7 +283,9 @@ impl SkinsPage {
             loop {
                 cx.background_executor().timer(Duration::from_millis(40)).await;
                 let keep = this.update(cx, |this, cx| {
-                    if !this.animating || this.shell.read(cx).state.config.motion == Motion::None {
+                    let state = &this.shell.read(cx).state;
+                    let is_shown = *state.page() == Page::Skins;
+                    if !this.animating || !is_shown || state.config.motion == Motion::None {
                         this.stop_animation();
                         return false;
                     }

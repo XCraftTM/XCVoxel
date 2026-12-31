@@ -20,8 +20,8 @@ use xcvoxel_meta::{LoaderVersion, loader_versions, preferred_version};
 use super::{form_body, form_footer};
 use crate::backend;
 use crate::components::{
-    HoverUnless as _, ListScroll as _, badge, button, hint, notice_box, pick_box, pressable,
-    small_icon, switch, u,
+    Disableable as _, HoverUnless as _, ListScroll as _, badge, button, hint, notice_box, pick_box,
+    pressable, small_icon, switch, u,
 };
 use crate::shell::XcVoxelShell;
 use crate::skeleton;
@@ -34,6 +34,7 @@ struct ChangeVersion {
     shell: Entity<XcVoxelShell>,
     id: String,
     picker: Entity<VersionPicker>,
+    has_worlds: bool,
     _subscription: Subscription,
 }
 
@@ -44,10 +45,15 @@ pub fn open(shell: &Entity<XcVoxelShell>, id: &str, window: &mut Window, cx: &mu
         return;
     };
     let current = (inst.mc_version.clone(), inst.loader, inst.loader_version.clone());
+    let worlds = std::fs::read_dir(state.game_dir(inst).join("saves"));
+    let has_worlds = worlds.is_ok_and(|mut all| {
+        all.any(|entry| entry.is_ok_and(|entry| entry.path().join("level.dat").is_file()))
+    });
     let picker = cx.new(|cx| VersionPicker::new(shell, Some(current), window, cx));
     let form = cx.new(|cx| ChangeVersion {
         shell: shell.clone(),
         id: id.to_string(),
+        has_worlds,
         _subscription: cx.subscribe(&picker, |_, _, _: &VersionPicked, cx| cx.notify()),
         picker,
     });
@@ -80,27 +86,56 @@ impl Render for ChangeVersion {
         let state = &self.shell.read(cx).state;
         let p = state.palette;
         let picker = self.picker.read(cx);
-        let warning = state.instance(&self.id).zip(picker.version()).and_then(|(inst, version)| {
+        let warnings = state.instance(&self.id).map(|inst| {
+            let Some(version) = picker.version() else {
+                let names =
+                    [("loader", picker.loader().display_name()), ("version", &inst.mc_version)];
+                return vec![(p.status_warn, state.tf("instance.not_supported", &names))];
+            };
             let parse = |version: &str| version.parse::<McVersion>().ok();
-            let is_other = version.as_ref() != inst.mc_version || picker.loader() != inst.loader;
+            let is_other_version = version.as_ref() != inst.mc_version;
+            let is_other = is_other_version || picker.loader() != inst.loader;
             if parse(version) < parse(&inst.mc_version) {
-                Some((p.status_danger, state.t("instance.older_version")))
-            } else if is_other && inst.loader != LoaderKind::Vanilla {
-                Some((p.status_warn, state.t("instance.mods_stay")))
-            } else {
-                None
+                return vec![(p.status_danger, state.t("instance.older_version"))];
             }
+            let worlds = (self.has_worlds && is_other_version)
+                .then(|| (p.status_warn, state.t("instance.worlds_change")));
+            let mods = (is_other && inst.loader != LoaderKind::Vanilla)
+                .then(|| (p.status_warn, state.t("instance.mods_stay")));
+            worlds.into_iter().chain(mods).collect()
         });
+        let warnings = warnings.unwrap_or_default().into_iter();
+        let has_version = picker.version().is_some();
         let submit = cx.entity();
         form_body()
             .child(self.picker.clone())
             .children(
-                warning
+                warnings
                     .map(|(color, text)| notice_box(IconName::TriangleAlert, color, text, None, p)),
             )
-            .child(form_footer(state.t("action.cancel"), state.t("action.change"), move |_, cx| {
-                submit.update(cx, |form, cx| form.submit(cx))
-            }))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap(u(8.0))
+                    .pt(u(8.0))
+                    .child(
+                        button("cancel")
+                            .ghost()
+                            .label(state.t("action.cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        button("confirm")
+                            .primary()
+                            .label(state.t("action.change"))
+                            .disabled(!has_version)
+                            .on_click(move |_, window, cx| {
+                                if submit.update(cx, |form, cx| form.submit(cx)) {
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                    ),
+            )
     }
 }
 

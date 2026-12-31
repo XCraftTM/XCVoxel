@@ -38,12 +38,12 @@ pub fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let view = cx.new(|cx| Lightbox {
-        shell: shell.clone(),
-        pictures,
-        index,
-        actions,
-        focus: cx.focus_handle(),
+    let view = cx.new(|cx| {
+        cx.on_release(|this: &mut Lightbox, cx| {
+            this.pictures.iter().for_each(|picture| picture.source.remove_asset(cx));
+        })
+        .detach();
+        Lightbox { shell: shell.clone(), pictures, index, actions, focus: cx.focus_handle() }
     });
     let focus = view.read(cx).focus.clone();
     window.open_dialog(cx, move |dialog, window, _| {
@@ -56,7 +56,13 @@ pub fn open(
 impl Lightbox {
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let count = self.pictures.len();
-        self.index = if forward { self.index + 1 } else { self.index + count - 1 } % count;
+        let next = |index, forward| if forward { index + 1 } else { index + count - 1 } % count;
+        // Large pictures need much memory, so only the way back to the last one stays short.
+        let left = next(self.index, !forward);
+        self.index = next(self.index, forward);
+        if left != self.index {
+            self.pictures[left].source.remove_asset(cx);
+        }
         cx.notify();
     }
 }

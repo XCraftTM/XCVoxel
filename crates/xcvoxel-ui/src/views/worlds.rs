@@ -14,18 +14,16 @@ use gpui_kit::{
     Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, HighlightStyle,
     Image, ImageFormat, SharedString, StyledText, Task, Window, div, rgb,
 };
-use xcvoxel_app::AppError;
+use xcvoxel_app::{AppError, AppResult, Launcher};
 use xcvoxel_core::{InstanceRecord, McVersion};
 use xcvoxel_instance::worlds::{self, GameMode};
-use xcvoxel_instance::{
-    InstanceResult, ServerEntry, ServerList, ServerStatus, WorldInfo, ping_server,
-};
+use xcvoxel_instance::{ServerEntry, ServerList, ServerStatus, WorldInfo, ping_server};
 use xcvoxel_launch::QuickPlay;
 
 use crate::backend;
 use crate::components::{
-    Menu, MenuItem, button, card, card_row, cover, empty_state, exact_time, hint, icon_button,
-    local_icon, more_button, play_icon_button, segmented, small_icon, u,
+    Disableable as _, Menu, MenuItem, button, card, card_row, cover, empty_state, exact_time, hint,
+    icon_button, local_icon, more_button, play_icon_button, segmented, small_icon, u,
 };
 use crate::dialogs::prompt::{self, Prompt};
 use crate::dialogs::{self, confirm, pick_files};
@@ -128,11 +126,6 @@ impl WorldsTab {
             shell.state.notify_error(key, &err);
             cx.notify();
         });
-    }
-
-    fn game_dir(&self, cx: &App) -> Option<PathBuf> {
-        let state = &self.shell.read(cx).state;
-        state.instance(&self.id).map(|inst| state.game_dir(inst))
     }
 
     // ---- Servers ----------------------------------------------------------------------------
@@ -387,36 +380,30 @@ impl WorldsTab {
 
     // ---- Worlds -----------------------------------------------------------------------------
 
-    /// Run something slow with a world's files as a job.
-    fn world_job<T: Send + 'static>(
+    /// Change the files of worlds as a job.
+    fn world_job<F: Future<Output = AppResult<()>> + Send + 'static>(
         &self,
         title: SharedString,
-        work: impl FnOnce() -> InstanceResult<T> + Send + 'static,
+        work: impl FnOnce(Launcher, String) -> F,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = self.id.clone();
         self.shell.update(cx, |shell, cx| {
             let job = shell.new_job(title, Some(&id));
-            shell.start_job(
-                job,
-                |_, _| async move {
-                    let done = tokio::task::spawn_blocking(work).await;
-                    done.map_err(|err| AppError::Other(err.to_string()))?.map_err(AppError::from)
-                },
-                |_, _, _, _| {},
-                window,
-                cx,
-            );
+            shell.start_job(job, |launcher, _| work(launcher, id), |_, (), _, _| {}, window, cx);
         });
     }
 
-    fn import(&self, archive: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(game_dir) = self.game_dir(cx) else {
-            return;
-        };
+    fn import(&self, archives: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.shell.read(cx).state.t("worlds.importing");
-        self.world_job(title, move || worlds::import_world(&archive, &game_dir), window, cx);
+        let import = |launcher: Launcher, id: String| async move {
+            for archive in archives {
+                launcher.import_world(&id, archive).await?;
+            }
+            Ok(())
+        };
+        self.world_job(title, import, window, cx);
     }
 
     fn worlds_list(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
@@ -600,8 +587,9 @@ fn world_menu(
     let Some(world) = this.worlds.as_ref().and_then(|worlds| worlds.get(ix)).cloned() else {
         return menu;
     };
-    let (p, active) = (state.palette, state.is_active(&this.id));
-    let changing = state.is_changing(&this.id);
+    let p = state.palette;
+    // The game writes these files while it runs, and a copy or backup may not be done yet.
+    let locked = state.is_active(&this.id) || state.is_changing(&this.id);
     let has_other_instance = state.instances.len() > 1;
     let [details, open, data_packs, rename, duplicate, copy_to, backups, reset, delete] = [
         "worlds.details",
@@ -637,14 +625,13 @@ fn world_menu(
     }))
     .map(|menu| shortcut_menu(menu, &shell, &id, Some(goal), window, cx))
     .separator()
-    // The game writes these files while it runs.
-    .item(menu_item(rename, IconName::Pencil).disabled(active).on_click(with_world(rename_world)))
+    .item(menu_item(rename, IconName::Pencil).disabled(locked).on_click(with_world(rename_world)))
     .item(
-        menu_item(duplicate, IconName::Copy).disabled(active).on_click(with_world(duplicate_world)),
+        menu_item(duplicate, IconName::Copy).disabled(locked).on_click(with_world(duplicate_world)),
     )
     .item(
         menu_item(copy_to, IconName::FolderOutput)
-            .disabled(active || !has_other_instance)
+            .disabled(locked || !has_other_instance)
             .on_click({
                 let (shell, id, world) = (shell.clone(), id.clone(), world.clone());
                 move |_, window, cx| {
@@ -658,24 +645,23 @@ fn world_menu(
                 }
             }),
     )
-    .item(menu_item(backups, IconName::Archive).disabled(active).on_click({
+    .item(menu_item(backups, IconName::Archive).disabled(locked).on_click({
         let (shell, id, world) = (shell.clone(), id.clone(), world.clone());
         move |_, window, cx| {
             dialogs::world_tools::open_backups(&shell, &id, world.clone(), window, cx);
         }
     }))
     .separator()
-    .item(menu_item(reset, IconName::RotateCcw).disabled(active || changing).on_click({
+    .item(menu_item(reset, IconName::RotateCcw).disabled(locked).on_click({
         let (shell, id, world) = (shell.clone(), id.clone(), world.clone());
         move |_, window, cx| {
             dialogs::world_tools::open_reset(&shell, &id, world.clone(), window, cx);
         }
     }))
     .item(
-        // A copy or backup of it may not be done yet.
         menu_item(delete, IconName::Trash)
             .danger(p)
-            .disabled(active || changing)
+            .disabled(locked)
             .on_click(with_world(delete_world)),
     )
 }
@@ -693,14 +679,16 @@ fn rename_world(
         confirm: state.t("action.rename"),
         ..Prompt::default()
     };
-    let shell = this.shell.clone();
+    let (tab, title) = (cx.entity(), prompt.title.clone());
     prompt::open(
         &this.shell,
         prompt,
-        move |name, _, cx| {
-            worlds::rename_world(&world.path, name)
-                .map_err(|err| SharedString::from(err.to_string()))?;
-            shell.update(cx, |shell, cx| shell.files_changed(cx));
+        move |name, window, cx| {
+            let (world, name) = (world.path.clone(), name.to_string());
+            let rename = |launcher: Launcher, id: String| async move {
+                launcher.rename_world(&id, world, name).await
+            };
+            tab.update(cx, |this, cx| this.world_job(title.clone(), rename, window, cx));
             Ok(())
         },
         window,
@@ -717,7 +705,10 @@ fn duplicate_world(
     let state = &this.shell.read(cx).state;
     let name = state.tf("instance.copy_name", &[("name", &world.name)]);
     let copy = name.to_string();
-    this.world_job(name, move || worlds::clone_world(&world.path, &copy), window, cx);
+    let duplicate = |launcher: Launcher, id: String| async move {
+        launcher.clone_world(&id, world.path, copy).await.map(drop)
+    };
+    this.world_job(name, duplicate, window, cx);
 }
 
 fn delete_world(
@@ -782,14 +773,11 @@ impl Render for WorldsTab {
                 button("import-world")
                     .icon(small_icon(IconName::Import))
                     .label(state.t("worlds.import"))
+                    .disabled(state.is_active(&self.id) || state.is_changing(&self.id))
                     .on_click(move |_, window, cx| {
                         let this = this.clone();
                         pick_files(true, window, cx, move |files, window, cx| {
-                            this.update(cx, |this, cx| {
-                                for file in files {
-                                    this.import(file, window, cx);
-                                }
-                            });
+                            this.update(cx, |this, cx| this.import(files, window, cx));
                         });
                     }),
             )

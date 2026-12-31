@@ -38,7 +38,7 @@ pub fn render(found: &Diagnosis, shown: &Shown<'_>, cx: &Context<LogTab>) -> Any
     let sections = [
         Some(headline(found, shown)),
         advice(found, shown.state),
-        suspects(found, shown),
+        suspects(found, shown, cx),
         changes(found, shown.state),
         error(found, shown.state, cx),
         messages(found, shown, cx),
@@ -123,7 +123,7 @@ fn reason_text(reason: &Reason, state: &LauncherState) -> SharedString {
     }
 }
 
-fn suspects(found: &Diagnosis, shown: &Shown<'_>) -> Option<AnyElement> {
+fn suspects(found: &Diagnosis, shown: &Shown<'_>, cx: &Context<LogTab>) -> Option<AnyElement> {
     let (state, p) = (shown.state, shown.state.palette);
     if found.suspects.is_empty() && !may_search(found) {
         return None;
@@ -142,7 +142,7 @@ fn suspects(found: &Diagnosis, shown: &Shown<'_>) -> Option<AnyElement> {
             })
     });
     let rows = found.suspects.iter().enumerate();
-    let rows: Vec<Div> = rows.map(|(ix, one)| suspect_row(ix, one, shown)).collect();
+    let rows: Vec<Div> = rows.map(|(ix, one)| suspect_row(ix, one, shown, cx)).collect();
     let content = match rows.is_empty() {
         true => card(p).child(card_row(p).child(hint(state.t("diagnosis.no_suspects"), p))),
         false => card(p).children(rows),
@@ -158,7 +158,7 @@ fn may_search(found: &Diagnosis) -> bool {
     has_mods && found.crashed && found.causes.first().is_none_or(|cause| cause.may_be_a_mod())
 }
 
-fn suspect_row(ix: usize, one: &Suspect, shown: &Shown<'_>) -> Div {
+fn suspect_row(ix: usize, one: &Suspect, shown: &Shown<'_>, cx: &Context<LogTab>) -> Div {
     let (state, p) = (shown.state, shown.state.palette);
     let item = one.item.as_ref();
     let blocked = state.is_active(shown.id)
@@ -186,14 +186,11 @@ fn suspect_row(ix: usize, one: &Suspect, shown: &Shown<'_>) -> Div {
             })
     });
     let toggle = item.map(|item| {
-        let (shell, item) = (shown.shell.clone(), item.clone());
         switch(("suspect-on", ix))
             .accessibility_label(name.clone())
             .checked(item.enabled)
             .disabled(blocked)
-            .on_click(move |on: &bool, _, cx| {
-                shell.update(cx, |shell, cx| shell.switch_content(vec![item.clone()], *on, cx));
-            })
+            .on_click(cx.listener(move |this, on: &bool, _, cx| this.switch_suspect(ix, *on, cx)))
     });
     let icon = item.and_then(|item| item.icon.as_deref());
     card_row(p)
