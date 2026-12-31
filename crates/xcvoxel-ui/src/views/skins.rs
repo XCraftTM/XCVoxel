@@ -15,11 +15,11 @@ use gpui_kit::{
     MouseMoveEvent, Pixels, RenderImage, SharedString, Task, Window, div, img,
 };
 use image::RgbaImage;
-use xcvoxel_app::AppResult;
 use xcvoxel_app::default_skins::{DEFAULT_SKINS, DefaultSkin, default_skin};
 use xcvoxel_app::skins::SavedSkin;
+use xcvoxel_app::{AppError, AppResult};
 use xcvoxel_app::{render_player, render_player_posed};
-use xcvoxel_auth::PlayerProfile;
+use xcvoxel_auth::{AuthError, PlayerProfile};
 use xcvoxel_core::Motion;
 
 use crate::backend;
@@ -773,29 +773,33 @@ impl SkinsPage {
 
     fn account_notice(&self, state: &LauncherState, cx: &Context<Self>) -> Option<Div> {
         let p = state.palette;
+        let shell = self.shell.clone();
+        let manage =
+            button("skins-sign-in").label(state.t("accounts.manage")).on_click(move |_, _, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.open_page(Page::Settings(SettingsSection::Accounts), cx)
+                });
+            });
         if let Some(Err(err)) = &self.profile {
             let error = hint(state.explain(err), p);
             let text = v_flex().child(state.t("skins.profile_failed")).child(error);
             let retry = button("retry")
                 .label(state.t("action.retry"))
-                .on_click(cx.listener(|this, _, _, cx| this.load_profile(cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.load_profile(cx)));
+            let must_sign_in = matches!(err, AppError::Auth(AuthError::ReauthRequired));
+            let actions = h_flex()
+                .gap(u(8.0))
+                .children(must_sign_in.then_some(manage))
+                .child(retry)
                 .into_any_element();
-            return Some(notice_box(IconName::CircleAlert, p.status_warn, text, Some(retry), p));
+            return Some(notice_box(IconName::CircleAlert, p.status_warn, text, Some(actions), p));
         }
         if self.account.is_some() {
             return None;
         }
-        let shell = self.shell.clone();
-        let sign_in = button("skins-sign-in")
-            .label(state.t("accounts.manage"))
-            .on_click(move |_, _, cx| {
-                shell.update(cx, |shell, cx| {
-                    shell.open_page(Page::Settings(SettingsSection::Accounts), cx)
-                });
-            })
-            .into_any_element();
         let text = state.t("skins.account_needed");
-        Some(notice_box(IconName::Info, p.accent_aqua, text, Some(sign_in), p))
+        let manage = Some(manage.into_any_element());
+        Some(notice_box(IconName::Info, p.accent_aqua, text, manage, p))
     }
 }
 

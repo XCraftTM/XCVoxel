@@ -2361,7 +2361,11 @@ impl XcVoxelShell {
             if let Some(run) = self.state.runs.get_mut(id) {
                 run.error = Some(text.clone());
             }
-            self.report_failure("notice.launch_failed", id, Some(text), true, cx);
+            let must_sign_in = matches!(err, AppError::Auth(AuthError::ReauthRequired));
+            self.report_failure("notice.launch_failed", id, Some(text), !must_sign_in, cx);
+            if must_sign_in {
+                self.open_page(Page::Settings(SettingsSection::Accounts), cx);
+            }
         }
         cx.notify();
     }
