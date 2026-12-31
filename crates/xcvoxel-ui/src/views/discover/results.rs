@@ -231,6 +231,9 @@ impl DiscoverPage {
             if stream.stores.iter().any(|store| store.error.is_some()) {
                 return div().into_any_element();
             }
+            if let Some(error) = &stream.failed {
+                return self.failed_row(error, state, cx);
+            }
             if stream.stores.is_empty() {
                 return empty_state(
                     IconName::Store,
@@ -263,7 +266,7 @@ impl DiscoverPage {
         let shape = self.shape(state, window);
         let item_rows = visible.len().div_ceil(shape.columns);
         let loading_more = infinite && self.more_task.is_some();
-        let row_count = item_rows + usize::from(loading_more);
+        let row_count = item_rows + usize::from(loading_more || stream.failed.is_some());
         div()
             .id("results")
             .role(Role::ListBox)
@@ -286,7 +289,10 @@ impl DiscoverPage {
                             && this.task.is_none()
                             && this.more_task.is_none()
                             && !this.more_queued
-                            && this.stream.as_ref().is_some_and(|s| !s.exhausted)
+                            && this
+                                .stream
+                                .as_ref()
+                                .is_some_and(|s| !s.exhausted && s.failed.is_none())
                             && range.end + 4 >= item_rows
                         {
                             this.more_queued = true;
@@ -301,10 +307,14 @@ impl DiscoverPage {
                         let at = this.keys.highlighted(window);
                         range
                             .map(|line| {
-                                if line >= item_rows {
-                                    this.loading_row(shape, &this.shell.read(cx).state)
-                                } else {
-                                    this.line(line, shape, at, cx)
+                                if line < item_rows {
+                                    return this.line(line, shape, at, cx);
+                                }
+                                let state = &this.shell.read(cx).state;
+                                let stream = this.stream.as_ref();
+                                match stream.and_then(|stream| stream.failed.as_ref()) {
+                                    Some(error) => this.failed_row(error, state, cx),
+                                    None => this.loading_row(shape, state),
                                 }
                             })
                             .collect::<Vec<_>>()
@@ -315,6 +325,20 @@ impl DiscoverPage {
             )
             .list_scrollbar(&self.scroll, ScrollbarAxis::Vertical)
             .into_any_element()
+    }
+
+    /// Takes the place of results that could not be loaded.
+    fn failed_row(&self, error: &str, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
+        let p = state.palette;
+        let title = state.t("discover.more_failed");
+        let text = v_flex().child(title).child(hint(state.explain(&error), p));
+        let retry = button("retry-more")
+            .label(state.t("action.retry"))
+            .needs_internet(state)
+            .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
+            .into_any_element();
+        let row = notice_box(kind_icon(self.shown.content), p.status_warn, text, Some(retry), p);
+        div().w_full().pr(u(SCROLLBAR)).child(row).into_any_element()
     }
 
     /// Single uniform-height skeleton row shown at the bottom of infinite scroll while loading.

@@ -11,11 +11,11 @@ use gpui_kit::base::{TextView, TextViewStyle};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, FontWeight, HighlightStyle, SharedString, StyleRefinement, Window, div, px,
-    rems,
+    AnyElement, App, FontWeight, HighlightStyle, ImageCacheError, ImageSource, SharedString,
+    StyleRefinement, Window, div, px, rems,
 };
 use regex::{Captures, Regex};
-use xcvoxel_store::FormattedText;
+use xcvoxel_store::{FormattedText, StoreProvider};
 
 use crate::components::{cover, pressable, u};
 use crate::main_window::open_link;
@@ -216,12 +216,22 @@ fn plain(html: &str) -> String {
 pub struct RichTextView {
     id: &'static str,
     text: RichText,
+    store: Option<Arc<dyn StoreProvider>>,
     p: XcPalette,
 }
 
 /// Show formatted text.
 pub fn rich_text(id: &'static str, text: &RichText, p: XcPalette) -> RichTextView {
-    RichTextView { id, text: text.clone(), p }
+    RichTextView { id, text: text.clone(), store: None, p }
+}
+
+/// A picture in a text. Plugins only get those they are allowed to load.
+fn picture(store: Option<&Arc<dyn StoreProvider>>, url: String, size: u32) -> ImageSource {
+    if store.is_some_and(|store| !store.may_show(&url)) {
+        let refused = ImageCacheError::Asset("the plugin may not use this server".into());
+        return ImageSource::Custom(Arc::new(move |_, _| Some(Err(refused.clone()))));
+    }
+    web_image(url, size)
 }
 
 impl RenderOnce for RichTextView {
@@ -233,6 +243,11 @@ impl RenderOnce for RichTextView {
 }
 
 impl RichTextView {
+    /// The store the text comes from.
+    pub fn of_store(self, store: Option<Arc<dyn StoreProvider>>) -> Self {
+        Self { store, ..self }
+    }
+
     fn blocks(
         &self,
         blocks: &[Block],
@@ -243,12 +258,15 @@ impl RichTextView {
         let draw = |(ix, block): (usize, &Block)| {
             let id = SharedString::from(format!("{path}-{ix}"));
             match block {
-                Block::Text(html) => TextView::html(id, html.clone())
-                    .style(text_style(self.p))
-                    .image_source(|url| web_image(url.to_string(), 1200))
-                    .on_link_click(|address, _, window, cx| open_link(address, window, cx))
-                    .selectable(true)
-                    .into_any_element(),
+                Block::Text(html) => {
+                    let store = self.store.clone();
+                    TextView::html(id, html.clone())
+                        .style(text_style(self.p))
+                        .image_source(move |url| picture(store.as_ref(), url.to_string(), 1200))
+                        .on_link_click(|address, _, window, cx| open_link(address, window, cx))
+                        .selectable(true)
+                        .into_any_element()
+                }
                 Block::Fold(title, body) => self.fold(id, title, body, window, cx),
                 Block::Video(video, centered) => self.video(id, video, *centered),
             }
@@ -304,7 +322,8 @@ impl RichTextView {
     fn video(&self, id: SharedString, video: &str, centered: bool) -> AnyElement {
         let p = self.p;
         let address = format!("https://www.youtube.com/watch?v={video}");
-        let picture = format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg");
+        let still = format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg");
+        let still = picture(self.store.as_ref(), still, 960);
         let play = div()
             .p(u(16.0))
             .rounded_full()
@@ -319,7 +338,7 @@ impl RichTextView {
             .overflow_hidden()
             .bg(p.bg_surface)
             .hover(move |s| s.border_color(p.border_strong))
-            .child(cover(web_image(picture, 960), p.radius_md))
+            .child(cover(still, p.radius_md))
             .child(h_flex().absolute().inset_0().justify_center().child(play))
             .on_click(move |_, window, cx| open_link(&address, window, cx));
         h_flex().w_full().when(centered, |row| row.justify_center()).child(video).into_any_element()
