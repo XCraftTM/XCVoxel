@@ -116,6 +116,16 @@ pub struct PreparedPack {
     pub icon: Option<Vec<u8>>,
     pub link: Option<LinkedPack>,
     pub notices: Vec<Notice>,
+    /// It contains a whole instance, with files its user added. Nobody knows which are the pack's.
+    pub is_instance: bool,
     /// Keeps a downloaded archive alive until the pack is installed.
     pub(crate) temp: Option<tempfile::TempDir>,
+}
+
+impl PreparedPack {
+    /// Paths of the optional files the pack itself leaves off.
+    pub fn declined_by_default(&self) -> HashSet<String> {
+        let off = self.plan.files.iter().filter(|file| file.optional && !file.enabled);
+        off.map(|file| file.path.clone()).collect()
+    }
 }

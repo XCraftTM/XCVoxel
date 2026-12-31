@@ -1,7 +1,6 @@
 //! Installs real packs into temporary folders. Run with
 //! `cargo test -p xcvoxel-pack --test live_packs -- --ignored --nocapture`.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use xcvoxel_core::{LoaderKind, StoreConfigRecord, StoreKind, StoreTrustTier, list_files};
@@ -50,7 +49,8 @@ async fn install(net: &NetClient, pack: PreparedPack, dir: &Path) -> InstalledPa
         net,
         dirs: InstanceDirs { instance: dir, game: &game_dir, staging: &staging },
         concurrency: 12,
-        declined: HashSet::new(),
+        declined: pack.declined_by_default(),
+        is_update: false,
     };
     let downloaded = download_pack(request, pack, |_| {}).await.expect("download");
     let installed = downloaded.install(&|| true).expect("install");
