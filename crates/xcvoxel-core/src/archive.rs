@@ -101,7 +101,8 @@ impl<R: Read + Seek> ZipReader<R> {
         Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
     }
 
-    /// Unpack one entry to an exact target path.
+    /// Unpack one entry to an exact target path. A file that is there is replaced, not written
+    /// into: it may be a link to a file others use as well.
     pub fn extract(&mut self, name: &str, target: &Path) -> CoreResult<()> {
         let index = self.index_of(name)?;
         let source = self.source.clone();
@@ -110,20 +111,27 @@ impl<R: Read + Seek> ZipReader<R> {
         if entry.is_symlink() {
             return Err(CoreError::UnsafePath(name.to_string()));
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(io_error)?;
+        let folder = target.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(folder).map_err(io_error)?;
+        let copy = |out: &mut File| {
+            let written = io::copy(&mut entry.take(MAX_ENTRY_BYTES + 1), out).map_err(io_error)?;
+            if written > MAX_ENTRY_BYTES {
+                let message = format!("'{name}' is too large");
+                return Err(CoreError::Archive { path: source, message });
+            }
+            Ok(())
+        };
+        match File::create_new(target) {
+            Ok(mut file) => copy(&mut file).inspect_err(|_| {
+                let _ = fs::remove_file(target);
+            }),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let mut file = new_file_in(folder).map_err(io_error)?;
+                copy(file.as_file_mut())?;
+                file.persist(target).map(drop).map_err(|err| io_error(err.error))
+            }
+            Err(err) => Err(io_error(err)),
         }
-        let mut out = File::create(target).map_err(io_error)?;
-        let written = io::copy(&mut entry.take(MAX_ENTRY_BYTES + 1), &mut out).map_err(io_error)?;
-        if written > MAX_ENTRY_BYTES {
-            drop(out);
-            let _ = fs::remove_file(target);
-            return Err(CoreError::Archive {
-                path: source,
-                message: format!("'{name}' is too large"),
-            });
-        }
-        Ok(())
     }
 
     /// Unpack everything below `prefix` into `target_dir` and return the relative paths.
@@ -165,14 +173,7 @@ impl ZipBuilder {
         let folder = path.parent().unwrap_or_else(|| Path::new("."));
         let io_error = |source| CoreError::Io { path: folder.to_path_buf(), source };
         fs::create_dir_all(folder).map_err(io_error)?;
-        // Temporary files are private otherwise, but archives are often made to be shared.
-        #[cfg(unix)]
-        let file = tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
-            .tempfile_in(folder);
-        #[cfg(not(unix))]
-        let file = NamedTempFile::new_in(folder);
-        let writer = zip::ZipWriter::new(file.map_err(io_error)?);
+        let writer = zip::ZipWriter::new(new_file_in(folder).map_err(io_error)?);
         Ok(Self { writer, path: path.to_path_buf() })
     }
 
@@ -213,6 +214,15 @@ impl ZipBuilder {
             Err(err) => Err(CoreError::Io { path, source: err.error }),
         }
     }
+}
+
+/// A file that gets its name once it is complete, with the usual permissions: temporary files are
+/// private otherwise.
+fn new_file_in(folder: &Path) -> io::Result<NamedTempFile> {
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.tempfile_in(folder)
 }
 
 /// All regular files below `dir` as `(relative path with forward slashes, full path)`, sorted.
@@ -272,6 +282,23 @@ mod tests {
         files.sort();
         assert_eq!(files, ["level.dat", "region/r.0.0.mca"]);
         assert_eq!(fs::read(target.join("region/r.0.0.mca")).expect("read"), b"chunk");
+    }
+
+    #[test]
+    fn unpacking_replaces_links_instead_of_writing_through_them() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (shared, target) = (tmp.path().join("shared.jar"), tmp.path().join("copy/mod.jar"));
+        fs::write(&shared, b"genuine").expect("write");
+        fs::create_dir_all(tmp.path().join("copy")).expect("dir");
+        fs::hard_link(&shared, &target).expect("link");
+        let zip = tmp.path().join("a.zip");
+        let mut builder = ZipBuilder::create(&zip).expect("create");
+        builder.add_bytes("mod.jar", b"other").expect("add");
+        builder.finish().expect("finish");
+        ZipReader::open(&zip).expect("open").extract("mod.jar", &target).expect("extract");
+        assert_eq!(fs::read(&target).expect("read"), b"other");
+        assert_eq!(fs::read(&shared).expect("read"), b"genuine");
+        assert_eq!(fs::read_dir(tmp.path().join("copy")).expect("dir").count(), 1);
     }
 
     #[test]

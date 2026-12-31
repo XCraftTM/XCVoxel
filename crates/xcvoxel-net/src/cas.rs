@@ -50,8 +50,19 @@ impl CasStore {
         Ok(dest)
     }
 
+    /// Whether a file can share its content with others: JARs, ZIPs and assets, which nobody
+    /// writes into. A game that saves a linked configuration would change it in every instance.
+    pub fn is_shareable(dest: &Path, hash: &str) -> bool {
+        let name = dest.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let name = name.strip_suffix(".disabled").unwrap_or(&name);
+        let is_archive = [".jar", ".zip", ".litemod"].iter().any(|ending| name.ends_with(ending));
+        // Assets have no other name than their checksum.
+        is_archive || name.eq_ignore_ascii_case(hash)
+    }
+
     /// Materialize a CAS blob to `dest` via CoW reflink / OS hardlink when enabled,
-    /// falling back transparently to a regular file copy across mount points.
+    /// falling back transparently to a regular file copy across mount points. Files that may
+    /// change later are never hardlinks.
     pub fn materialize(blob_path: &Path, dest: &Path, use_hardlinks: bool) -> NetResult<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
@@ -65,7 +76,8 @@ impl CasStore {
             if reflink_copy::reflink(blob_path, dest).is_ok() {
                 return Ok(());
             }
-            if fs::hard_link(blob_path, dest).is_ok() {
+            let hash = blob_path.file_name().unwrap_or_default().to_string_lossy();
+            if Self::is_shareable(dest, &hash) && fs::hard_link(blob_path, dest).is_ok() {
                 return Ok(());
             }
         }
@@ -121,6 +133,32 @@ mod tests {
         let dest = tmp.path().join("out/library.jar");
         CasStore::materialize(&blob, &dest, true).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), data);
+    }
+
+    #[test]
+    fn only_files_that_never_change_are_shared() {
+        let tmp = TempDir::new().unwrap();
+        let cas = CasStore::new(tmp.path().join("blobs"));
+        let expected = ExpectedHash::sha1(hash_bytes(b"a = 1", HashAlgorithm::Sha1));
+        let staging = tmp.path().join("staging.tmp");
+        fs::write(&staging, b"a = 1").unwrap();
+        let blob = cas.commit_file(&staging, &expected).unwrap();
+
+        let configs = ["a/mod.toml", "b/mod.toml"].map(|name| tmp.path().join(name));
+        for config in &configs {
+            CasStore::materialize(&blob, config, true).unwrap();
+        }
+        fs::write(&configs[0], b"a = 2").unwrap();
+        assert_eq!(fs::read(&configs[1]).unwrap(), b"a = 1");
+        assert_eq!(fs::read(&blob).unwrap(), b"a = 1");
+
+        let is_shareable = |name: &str| CasStore::is_shareable(Path::new(name), "ab12");
+        assert!(
+            ["mods/A.JAR", "mods/a.jar.disabled", "p.zip", "ab/ab12"].map(is_shareable)[..]
+                .iter()
+                .all(|shared| *shared)
+        );
+        assert!(!["config/a.json", "mods/jar", "a.disabled"].map(is_shareable).contains(&true));
     }
 
     #[test]
