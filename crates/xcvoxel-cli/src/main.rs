@@ -1,6 +1,7 @@
 //! Look after Minecraft instances and start them without a window.
 
 mod actions;
+mod limits;
 mod mcp;
 mod tools;
 
