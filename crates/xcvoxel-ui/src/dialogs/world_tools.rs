@@ -8,7 +8,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Task, Window, div, px};
-use xcvoxel_app::AppError;
+use xcvoxel_app::Launcher;
 use xcvoxel_instance::WorldInfo;
 use xcvoxel_instance::worlds::{self, WorldBackup, WorldResetScope};
 
@@ -29,7 +29,8 @@ struct CopyWorldDialog {
     shell: Entity<XcVoxelShell>,
     source_id: String,
     world: WorldInfo,
-    targets: Vec<(String, String, PathBuf)>,
+    /// Ids and names.
+    targets: Vec<(String, String)>,
     selected: usize,
 }
 
@@ -41,14 +42,11 @@ pub fn open_copy_to_instance(
     cx: &mut App,
 ) {
     let state = &shell.read(cx).state;
-    let targets: Vec<(String, String, PathBuf)> = state
+    let targets: Vec<(String, String)> = state
         .instances
         .iter()
         .filter(|inst| inst.id != source_id)
-        .map(|inst| {
-            let label = format!("{} ({})", inst.name, inst.mc_version);
-            (inst.id.clone(), label, state.game_dir(inst))
-        })
+        .map(|inst| (inst.id.clone(), format!("{} ({})", inst.name, inst.mc_version)))
         .collect();
     if targets.is_empty() {
         return;
@@ -68,8 +66,7 @@ pub fn open_copy_to_instance(
 
 impl CopyWorldDialog {
     fn submit(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((target_id, target_label, target_dir)) = self.targets.get(self.selected).cloned()
-        else {
+        let Some((target_id, target_label)) = self.targets.get(self.selected).cloned() else {
             return;
         };
         let (world_path, world_name) = (self.world.path.clone(), self.world.name.clone());
@@ -81,22 +78,14 @@ impl CopyWorldDialog {
             let done_text = shell
                 .state
                 .tf("worlds.copied_to", &[("name", &world_name), ("instance", &target_label)]);
-            let job = shell.new_job(title, Some(&source_id));
+            let mut job = shell.new_job(title, Some(&source_id));
+            job.instances.push(target_id.clone());
             shell.start_job(
                 job,
-                |_, _| async move {
-                    let done = tokio::task::spawn_blocking(move || {
-                        worlds::copy_world_to_instance(&world_path, &target_dir)
-                    })
-                    .await;
-                    done.map_err(|err| AppError::Other(err.to_string()))?
-                        .map_err(AppError::from)?;
-                    Ok(target_id)
+                |launcher, _| async move {
+                    launcher.copy_world(&source_id, world_path, &target_id).await
                 },
-                move |shell, _, _, cx| {
-                    shell.files_changed(cx);
-                    shell.state.notify(NoticeKind::Success, done_text, None);
-                },
+                move |shell, _, _, _| shell.state.notify(NoticeKind::Success, done_text, None),
                 window,
                 cx,
             );
@@ -109,7 +98,7 @@ impl Render for CopyWorldDialog {
         let state = &self.shell.read(cx).state;
         let p = state.palette;
         let options: Vec<SharedString> =
-            self.targets.iter().map(|(_, label, _)| label.clone().into()).collect();
+            self.targets.iter().map(|(_, label)| label.clone().into()).collect();
         let this = cx.entity();
         let picker = choice(
             "copy-world-target",
@@ -190,11 +179,6 @@ pub fn open_reset(
 
 impl ResetWorldDialog {
     fn submit(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = &self.shell.read(cx).state;
-        let Some(inst) = state.instance(&self.instance_id) else {
-            return;
-        };
-        let game_dir = state.game_dir(inst);
         let (world_path, world_name) = (self.world.path.clone(), self.world.name.clone());
         let (scope, backup_first) = (self.scope, self.backup_first);
         let instance_id = self.instance_id.clone();
@@ -206,24 +190,10 @@ impl ResetWorldDialog {
             let job = shell.new_job(title, Some(&instance_id));
             shell.start_job(
                 job,
-                |_, _| async move {
-                    let done = tokio::task::spawn_blocking(move || {
-                        if backup_first {
-                            worlds::create_managed_backup(
-                                &world_path,
-                                &game_dir,
-                                Some("before-reset"),
-                            )?;
-                        }
-                        worlds::reset_world(&world_path, scope)
-                    })
-                    .await;
-                    done.map_err(|err| AppError::Other(err.to_string()))?.map_err(AppError::from)
+                |launcher, _| async move {
+                    launcher.reset_world(&instance_id, world_path, scope, backup_first).await
                 },
-                move |shell, (), _, cx| {
-                    shell.files_changed(cx);
-                    shell.state.notify(NoticeKind::Success, done_text, None);
-                },
+                move |shell, (), _, _| shell.state.notify(NoticeKind::Success, done_text, None),
                 window,
                 cx,
             );
@@ -290,7 +260,7 @@ struct WorldBackupsDialog {
     instance_id: String,
     world: WorldInfo,
     backups: Option<Vec<WorldBackup>>,
-    busy: bool,
+    seen: Option<u64>,
     _scan: Option<Task<()>>,
 }
 
@@ -302,17 +272,13 @@ pub fn open_backups(
     cx: &mut App,
 ) {
     let title = shell.read(cx).state.tf("worlds.backups_title", &[("name", &world.name)]);
-    let view = cx.new(|cx| {
-        let mut dialog = WorldBackupsDialog {
-            shell: shell.clone(),
-            instance_id: instance_id.to_string(),
-            world,
-            backups: None,
-            busy: false,
-            _scan: None,
-        };
-        dialog.reload(cx);
-        dialog
+    let view = cx.new(|_| WorldBackupsDialog {
+        shell: shell.clone(),
+        instance_id: instance_id.to_string(),
+        world,
+        backups: None,
+        seen: None,
+        _scan: None,
     });
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.title(title.clone()).w(px(580.0)).child(view.clone())
@@ -325,7 +291,12 @@ impl WorldBackupsDialog {
         state.instance(&self.instance_id).map(|inst| state.game_dir(inst))
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    /// Each job ends with a new revision.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let revision = self.shell.read(cx).state.files_revision;
+        if self.seen.replace(revision) == Some(revision) {
+            return;
+        }
         let Some(game_dir) = self.game_dir(cx) else {
             self.backups = Some(Vec::new());
             return;
@@ -338,38 +309,23 @@ impl WorldBackupsDialog {
         ));
     }
 
-    fn create_backup(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let Some(game_dir) = self.game_dir(cx) else {
-            return;
-        };
-        self.busy = true;
-        let (world_path, world_name) = (self.world.path.clone(), self.world.name.clone());
-        backend::run_blocking(
-            cx,
-            move |_| worlds::create_managed_backup(&world_path, &game_dir, None),
-            move |this: &mut Self, result, cx| {
-                this.busy = false;
-                match result {
-                    Ok(_) => {
-                        this.reload(cx);
-                        this.shell.update(cx, |shell, cx| {
-                            let msg = shell.state.tf("worlds.backed_up", &[("name", &world_name)]);
-                            shell.state.notify(NoticeKind::Success, msg, None);
-                            cx.notify();
-                        });
-                    }
-                    Err(err) => this.shell.update(cx, |shell, cx| {
-                        shell.state.check::<()>(Err(err.into()));
-                        cx.notify();
-                    }),
-                }
-            },
-        )
-        .detach();
-        cx.notify();
+    fn create_backup(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (id, world, name) =
+            (self.instance_id.clone(), self.world.path.clone(), self.world.name.clone());
+        self.shell.update(cx, |shell, cx| {
+            let job =
+                shell.new_job(shell.state.tf("worlds.backing_up", &[("name", &name)]), Some(&id));
+            shell.start_job(
+                job,
+                |launcher, _| async move { launcher.back_up_world(&id, world).await },
+                move |shell, _, _, _| {
+                    let done = shell.state.tf("worlds.backed_up", &[("name", &name)]);
+                    shell.state.notify(NoticeKind::Success, done, None);
+                },
+                window,
+                cx,
+            );
+        });
     }
 
     fn export_zip(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -391,13 +347,8 @@ impl WorldBackupsDialog {
                     let file = target.clone();
                     shell.start_job(
                         job,
-                        |_, _| async move {
-                            let done = tokio::task::spawn_blocking(move || {
-                                worlds::backup_world(&world_path, &file)
-                            })
-                            .await;
-                            done.map_err(|err| AppError::Other(err.to_string()))?
-                                .map_err(AppError::from)
+                        |launcher, _| async move {
+                            launcher.back_up_world_to(&id, world_path, file).await
                         },
                         move |shell, (), _, cx| {
                             let detail = Some(target.display().to_string());
@@ -412,7 +363,7 @@ impl WorldBackupsDialog {
         );
     }
 
-    fn restore_backup(&mut self, backup: WorldBackup, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_backup(&self, backup: WorldBackup, window: &mut Window, cx: &mut Context<Self>) {
         let state = &self.shell.read(cx).state;
         let title = state.tf("worlds.restore_title", &[("name", &self.world.name)]);
         let body = state.tf("worlds.restore_body", &[("backup", &backup.name)]);
@@ -423,50 +374,34 @@ impl WorldBackupsDialog {
             body,
             ok,
             cancel,
-            move |_, cx| {
-                this.update(cx, |this, cx| this.run_restore(backup.clone(), cx));
+            move |window, cx| {
+                this.update(cx, |this, cx| this.run_restore(backup.path.clone(), window, cx));
             },
             window,
             cx,
         );
     }
 
-    fn run_restore(&mut self, backup: WorldBackup, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let Some(game_dir) = self.game_dir(cx) else {
-            return;
-        };
-        self.busy = true;
-        let (world_path, world_name) = (self.world.path.clone(), self.world.name.clone());
-        let backup_path = backup.path;
-        backend::run_blocking(
-            cx,
-            move |_| worlds::restore_world_backup(&world_path, &game_dir, &backup_path),
-            move |this: &mut Self, result, cx| {
-                this.busy = false;
-                match result {
-                    Ok(_) => {
-                        this.reload(cx);
-                        this.shell.update(cx, |shell, cx| {
-                            shell.files_changed(cx);
-                            let msg = shell.state.tf("worlds.restored", &[("name", &world_name)]);
-                            shell.state.notify(NoticeKind::Success, msg, None);
-                        });
-                    }
-                    Err(err) => this.shell.update(cx, |shell, cx| {
-                        shell.state.check::<()>(Err(err.into()));
-                        cx.notify();
-                    }),
-                }
-            },
-        )
-        .detach();
-        cx.notify();
+    fn run_restore(&self, backup: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let (id, world, name) =
+            (self.instance_id.clone(), self.world.path.clone(), self.world.name.clone());
+        self.shell.update(cx, |shell, cx| {
+            let job =
+                shell.new_job(shell.state.tf("worlds.restoring", &[("name", &name)]), Some(&id));
+            shell.start_job(
+                job,
+                |launcher, _| async move { launcher.restore_world(&id, world, backup).await },
+                move |shell, _, _, _| {
+                    let done = shell.state.tf("worlds.restored", &[("name", &name)]);
+                    shell.state.notify(NoticeKind::Success, done, None);
+                },
+                window,
+                cx,
+            );
+        });
     }
 
-    fn delete_backup(&mut self, backup: WorldBackup, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_backup(&self, backup: WorldBackup, window: &mut Window, cx: &mut Context<Self>) {
         let state = &self.shell.read(cx).state;
         let title = state.tf("worlds.delete_backup_title", &[("name", &backup.name)]);
         let (body, ok, cancel) = (
@@ -474,21 +409,26 @@ impl WorldBackupsDialog {
             state.t("action.delete"),
             state.t("action.cancel"),
         );
-        let this = cx.entity();
+        let (shell, id) = (self.shell.clone(), self.instance_id.clone());
         confirm(
             title,
             body,
             ok,
             cancel,
             move |_, cx| {
-                let path = backup.path.clone();
-                this.update(cx, |this, cx| {
-                    let result = worlds::delete_world_backup(&path);
-                    this.shell.update(cx, |shell, cx| {
-                        shell.state.check(result.map_err(Into::into));
-                        cx.notify();
-                    });
-                    this.reload(cx);
+                let (launcher, id, path) = (backend::launcher(cx), id.clone(), backup.path.clone());
+                let work = async move {
+                    let delete = move |_: &Launcher, _: &dyn Fn() -> bool| {
+                        Ok(worlds::delete_world_backup(&path)?)
+                    };
+                    launcher.change(&id, delete).await
+                };
+                shell.update(cx, |_, cx| {
+                    backend::run(cx, work, |shell: &mut XcVoxelShell, result, cx| {
+                        shell.state.check(result);
+                        shell.files_changed(cx);
+                    })
+                    .detach();
                 });
             },
             window,
@@ -499,10 +439,11 @@ impl WorldBackupsDialog {
 
 impl Render for WorldBackupsDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh(cx);
         let state = &self.shell.read(cx).state;
         let p = state.palette;
-        let active = state.is_active(&self.instance_id);
-        let locked = self.busy || active;
+        let changing = state.is_changing(&self.instance_id);
+        let locked = changing || state.is_active(&self.instance_id);
 
         let list: AnyElement = match &self.backups {
             None => div().h(u(220.0)).child(skeleton::rows(4, 44.0, 0.0, p)).into_any_element(),
@@ -583,9 +524,11 @@ impl Render for WorldBackupsDialog {
                             .primary()
                             .icon(small_icon(IconName::Archive))
                             .label(state.t("worlds.back_up"))
-                            .loading(self.busy)
+                            .loading(changing)
                             .disabled(locked)
-                            .on_click(cx.listener(|this, _, _, cx| this.create_backup(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_backup(window, cx);
+                            })),
                     )
                     .child(
                         button("export-world-zip")
