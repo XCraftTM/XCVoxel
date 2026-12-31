@@ -85,8 +85,7 @@ impl Restart {
 
 impl Installation {
     pub fn detect() -> Self {
-        let app_image = std::env::var_os("APPIMAGE").map(PathBuf::from);
-        std::env::current_exe().map_or(Self::Managed, |program| Self::of(&program, app_image))
+        std::env::current_exe().map_or(Self::Managed, |program| Self::of(&program, app_image()))
     }
 
     fn of(program: &Path, app_image: Option<PathBuf>) -> Self {
@@ -216,6 +215,21 @@ impl Installation {
             Self::Managed => Err(UpdateError::NoFile),
         }
     }
+}
+
+/// The AppImage this program is part of.
+pub fn app_image() -> Option<PathBuf> {
+    let [folder, image] = ["APPDIR", "APPIMAGE"].map(std::env::var_os);
+    let program = std::env::current_exe().ok()?;
+    is_inside(&program, Path::new(&folder?)).then_some(image?.into())
+}
+
+/// Whether the variables of an AppImage are about this program. It inherits those of another
+/// AppImage that started it.
+fn is_inside(program: &Path, folder: &Path) -> bool {
+    let [program, folder] =
+        [program, folder].map(|path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    folder.parent().is_some() && program.starts_with(folder)
 }
 
 fn program_name() -> String {
@@ -462,6 +476,21 @@ mod tests {
         Installation::MacApp(bundle.clone()).replace_with(&package).expect("update");
         assert_eq!(names(&bundle), ["Contents/Info.plist", &program["XCVoxel.app/".len()..]]);
         assert_eq!(names(tmp.path()).len(), 2);
+    }
+
+    #[test]
+    fn variables_of_another_app_image_do_not_count() {
+        let tmp = TempDir::new().expect("temp dir");
+        let [own, other] = ["own", "other"].map(|name| tmp.path().join(name));
+        for folder in [&own, &other] {
+            fs::create_dir_all(folder.join("usr/bin")).expect("dirs");
+        }
+        let program = own.join("usr/bin").join(program_name());
+        fs::write(&program, "").expect("write");
+        assert!(is_inside(&program, &own));
+        assert!(!is_inside(&program, &other));
+        assert!(!is_inside(&program, Path::new("")));
+        assert!(!is_inside(Path::new("/usr/bin/xcvoxel"), Path::new("/")));
     }
 
     #[test]

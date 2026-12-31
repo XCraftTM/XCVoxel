@@ -122,33 +122,63 @@ Function CreateDesktopEntry
   ApplicationID::Set "${DESKTOP_ENTRY}" "{{identifier}}"
 FunctionEnd
 
-; Terminate every running instance of an executable image name.
-!macro KILL_PROCESS IMAGE_NAME
+; Count the running programs of this folder whose name starts with NAME in $0, which includes those
+; with ".oldN" behind it. ACTION is "count" or "end". Launchers in other folders, for example
+; portable ones, are none of our business.
+!macro OWN_PROCESSES ACTION NAME
+  StrCpy $0 0
+  StrLen $5 "$INSTDIR\${NAME}"
+  System::Alloc 65536
+  Pop $4
+  System::Call "psapi::EnumProcesses(p r4, i 65536, *i .r6)"
+  IntOp $6 $6 / 4
+  ${For} $7 1 $6
+    IntOp $8 $7 - 1
+    IntOp $8 $8 * 4
+    IntOp $8 $4 + $8
+    System::Call "*$8(i .r8)"
+    ; PROCESS_QUERY_LIMITED_INFORMATION
+    System::Call "kernel32::OpenProcess(i 0x1000, i 0, i r8) p .R0"
+    ${If} $R0 <> 0
+      System::Call "kernel32::QueryFullProcessImageNameW(p R0, i 0, w .r9, *i ${NSIS_MAX_STRLEN})"
+      System::Call "kernel32::CloseHandle(p R0)"
+      StrCpy $9 $9 $5
+      ${If} $9 == "$INSTDIR\${NAME}"
+        IntOp $0 $0 + 1
+        !if "${ACTION}" == "end"
+          ; SYNCHRONIZE | PROCESS_TERMINATE
+          System::Call "kernel32::OpenProcess(i 0x100001, i 0, i r8) p .R0"
+          System::Call "kernel32::TerminateProcess(p R0, i 1)"
+          System::Call "kernel32::WaitForSingleObject(p R0, i 3000)"
+          System::Call "kernel32::CloseHandle(p R0)"
+        !endif
+      ${EndIf}
+    ${EndIf}
+  ${Next}
+  System::Free $4
+!macroend
+
+; End them, also if something starts them again right away. $0 is 0 if that worked.
+!macro END_PROCESSES NAME
   ${For} $2 1 10
-    nsis_tauri_utils::FindProcess "${IMAGE_NAME}"
-    Pop $0
-    ${If} $0 <> 0
+    !insertmacro OWN_PROCESSES "end" "${NAME}"
+    ${If} $0 = 0
       ${ExitFor}
     ${EndIf}
-    nsis_tauri_utils::KillProcess "${IMAGE_NAME}"
-    Pop $0
     Sleep 250
   ${Next}
 !macroend
 
 ; The programs cannot be replaced or removed while they run.
 !macro CLOSE_LAUNCHER
-  nsis_tauri_utils::FindProcess "${PROGRAM}"
-  Pop $0
-  ${If} $0 = 0
+  !insertmacro OWN_PROCESSES "count" "${PROGRAM}"
+  ${If} $0 > 0
     ${If} $IsPassive != 1
       MessageBox MB_OKCANCEL|MB_ICONINFORMATION "$(isRunning)" /SD IDOK IDOK +2
       Abort
     ${EndIf}
-    !insertmacro KILL_PROCESS "${PROGRAM}"
-    nsis_tauri_utils::FindProcess "${PROGRAM}"
-    Pop $0
-    ${If} $0 = 0
+    !insertmacro END_PROCESSES "${PROGRAM}"
+    ${If} $0 > 0
       SetErrorLevel 2
       Abort "$(cannotClose)"
     ${EndIf}
@@ -157,17 +187,9 @@ FunctionEnd
 
 ; Stop running command-line / MCP server processes and remove leftover .oldN binaries.
 !macro CLOSE_COMMAND_LINE
-  !insertmacro KILL_PROCESS "${COMMAND_LINE}"
-  ${For} $1 0 9
-    ${If} ${FileExists} "$INSTDIR\${PROGRAM}.old$1"
-      !insertmacro KILL_PROCESS "${PROGRAM}.old$1"
-      Delete "$INSTDIR\${PROGRAM}.old$1"
-    ${EndIf}
-    ${If} ${FileExists} "$INSTDIR\${COMMAND_LINE}.old$1"
-      !insertmacro KILL_PROCESS "${COMMAND_LINE}.old$1"
-      Delete "$INSTDIR\${COMMAND_LINE}.old$1"
-    ${EndIf}
-  ${Next}
+  !insertmacro END_PROCESSES "${COMMAND_LINE}"
+  Delete "$INSTDIR\${PROGRAM}.old?"
+  Delete "$INSTDIR\${COMMAND_LINE}.old?"
 !macroend
 
 ; Another program that opens such files already keeps them. XCVoxel then only shows up under
@@ -268,9 +290,8 @@ Section Install
   ${IfNot} ${Errors}
     ; Give the launcher ten seconds to end by itself.
     ${For} $1 1 50
-      nsis_tauri_utils::FindProcess "${PROGRAM}"
-      Pop $0
-      ${If} $0 <> 0
+      !insertmacro OWN_PROCESSES "count" "${PROGRAM}"
+      ${If} $0 = 0
         ${ExitFor}
       ${EndIf}
       Sleep 200

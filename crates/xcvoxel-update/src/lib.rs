@@ -15,7 +15,7 @@ use url::{Host, Url};
 use xcvoxel_core::{CoreError, UpdateChannel, utc_time};
 use xcvoxel_net::{NetClient, NetError, verify_signature};
 
-pub use installation::{Installation, Restart, StagedUpdate, clean_up};
+pub use installation::{Installation, Restart, StagedUpdate, app_image, clean_up};
 pub use release::{FORMAT_VERSION, PackageKind, Release, ReleaseFile};
 
 pub type UpdateResult<T> = Result<T, UpdateError>;

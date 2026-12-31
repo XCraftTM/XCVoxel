@@ -129,11 +129,12 @@ mod system {
 
 #[cfg(target_os = "linux")]
 mod system {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
     use std::{env, fs};
 
     use directories::BaseDirs;
+    use xcvoxel_update::app_image;
 
     use super::{io, is_flatpak};
     use crate::shortcuts::quoted;
@@ -164,8 +165,7 @@ mod system {
         if is_flatpak() {
             return Ok("flatpak run dev.xcrafttm.xcvoxel".into());
         }
-        let app_image = env::var_os("APPIMAGE").map(|app_image| Ok(app_image.into()));
-        let program: PathBuf = app_image.unwrap_or_else(env::current_exe)?;
+        let program = app_image().map_or_else(env::current_exe, Ok)?;
         Ok(quoted(&program.display().to_string()))
     }
 

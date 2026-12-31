@@ -3,6 +3,7 @@
 use std::{env, io};
 
 use xcvoxel_core::is_flatpak;
+use xcvoxel_update::app_image;
 
 /// Program and arguments that start the command line from anywhere.
 pub fn command_line() -> io::Result<Vec<String>> {
@@ -11,7 +12,7 @@ pub fn command_line() -> io::Result<Vec<String>> {
         return Ok(words.map(String::from).to_vec());
     }
     // The files in an AppImage have another path each time, so the image itself starts it.
-    if let Some(image) = env::var_os("APPIMAGE") {
+    if let Some(image) = app_image() {
         return Ok(vec![image.to_string_lossy().into_owned(), "cli".into()]);
     }
     let program =

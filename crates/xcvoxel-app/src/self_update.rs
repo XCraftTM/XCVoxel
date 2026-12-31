@@ -4,11 +4,9 @@ use std::time::Duration;
 
 use xcvoxel_core::UpdateChannel;
 use xcvoxel_net::DownloadProgress;
-use xcvoxel_update::{
-    CurrentBuild, Installation, Release, Restart, StagedUpdate, UpdateError, UpdateSource,
-};
+use xcvoxel_update::{CurrentBuild, Installation, Release, Restart, StagedUpdate, UpdateSource};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult, blocking};
 use crate::launcher::Launcher;
 
 /// Package version from `Cargo.toml`.
@@ -68,12 +66,18 @@ impl Launcher {
         Ok(Installation::detect().download(self.net(), release, &folder, on_progress).await?)
     }
 
-    /// Put a verified staged update into place and return how to restart into it.
+    /// Put a verified staged update into place and return how to restart into it. This ends the
+    /// command line and MCP, so it fails with [`AppError::Busy`] while they or games still need
+    /// the files of an instance.
     pub async fn apply_update(&self, staged: StagedUpdate) -> AppResult<Restart> {
-        let restart = tokio::task::spawn_blocking(move || staged.apply())
-            .await
-            .unwrap_or_else(|err| Err(UpdateError::BadRelease(err.to_string())))?;
-        Ok(restart)
+        let launcher = self.clone();
+        blocking(move || {
+            if launcher.is_any_busy()? {
+                return Err(AppError::Busy);
+            }
+            Ok(staged.apply()?)
+        })
+        .await
     }
 
     /// Remove what the last update left behind.
@@ -91,5 +95,51 @@ impl Launcher {
             }
         }
         xcvoxel_update::clean_up();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use xcvoxel_core::ZipBuilder;
+    use xcvoxel_net::{HashAlgorithm, hash_file};
+
+    use super::*;
+    use crate::instances::tests::{fabric, launcher};
+
+    #[tokio::test]
+    async fn an_update_waits_for_work_of_other_programs() {
+        let (tmp, launcher) = launcher();
+        let inst = launcher.create_instance(fabric("Test")).expect("create");
+        let program = format!("xcvoxel{}", std::env::consts::EXE_SUFFIX);
+        let folder = tmp.path().join("program");
+        std::fs::create_dir(&folder).expect("dir");
+        // It is there already, so nothing is downloaded.
+        let downloads = launcher.paths().update_dir();
+        std::fs::create_dir_all(&downloads).expect("dirs");
+        let package = downloads.join("new.zip");
+        let mut zip = ZipBuilder::create(&package).expect("create");
+        zip.add_bytes(&program, b"new").expect("add");
+        zip.finish().expect("finish");
+        let release = json!({
+            "formatVersion": 1, "version": "9.0.0", "page": "",
+            "files": [{
+                "kind": "portable", "name": "new.zip", "url": "", "size": 1,
+                "targets": [format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)],
+                "sha256": hash_file(&package, HashAlgorithm::Sha256).expect("hash"),
+            }],
+        });
+        let release = Release::parse(release.to_string().as_bytes()).expect("release");
+        let installation = Installation::Portable(folder.clone());
+        let staged = installation.download(launcher.net(), &release, &downloads, |_| {});
+        let staged = staged.await.expect("staged");
+
+        let work = launcher.hold(&inst.id).expect("free");
+        let refused = launcher.apply_update(staged.clone()).await;
+        assert!(matches!(refused, Err(AppError::Busy)), "{refused:?}");
+        assert!(!folder.join(&program).exists());
+        drop(work);
+        launcher.apply_update(staged).await.expect("applied");
+        assert!(folder.join(&program).exists());
     }
 }
