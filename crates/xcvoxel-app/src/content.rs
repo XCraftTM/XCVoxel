@@ -356,6 +356,9 @@ impl Launcher {
         P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
     {
         let _guard = self.hold(&inst.id)?;
+        if items.iter().any(|item| item.kind == ContentKind::Mod) {
+            self.refuse_during_search(inst)?;
+        }
         let staging = self.staging()?;
         let dirs = InstanceDirs {
             instance: &self.instance_dir(inst),
@@ -534,7 +537,11 @@ impl Launcher {
         items: Vec<ContentItem>,
         on: bool,
     ) -> AppResult<()> {
-        self.change(&inst.id, move |_, _| {
+        let of = inst.clone();
+        self.change(&inst.id, move |launcher, _| {
+            if items.iter().any(|item| item.kind == ContentKind::Mod) {
+                launcher.refuse_during_search(&of)?;
+            }
             let mut others = items.iter().filter(|item| item.enabled != on);
             Ok(others.try_for_each(|item| set_enabled(&item.path, on).map(drop))?)
         })
@@ -551,7 +558,11 @@ impl Launcher {
     pub async fn go_back(&self, inst: &InstanceRecord, items: Vec<ContentItem>) -> AppResult<()> {
         let (staging, instance, game) =
             (self.staging()?, self.instance_dir(inst), self.game_dir(inst));
-        self.change(&inst.id, move |_, _| {
+        let of = inst.clone();
+        self.change(&inst.id, move |launcher, _| {
+            if items.iter().any(|item| item.kind == ContentKind::Mod) {
+                launcher.refuse_during_search(&of)?;
+            }
             let dirs = InstanceDirs { instance: &instance, game: &game, staging: staging.path() };
             for item in &items {
                 if let Some(tracked) = &item.tracked {
@@ -574,7 +585,11 @@ impl Launcher {
             .unwrap_or_default()
     }
 
-    fn save_manual(&self, inst: &InstanceRecord, list: Vec<ManualDownload>) -> AppResult<()> {
+    pub(crate) fn save_manual(
+        &self,
+        inst: &InstanceRecord,
+        list: Vec<ManualDownload>,
+    ) -> AppResult<()> {
         let path = self.instance_dir(inst).join(MANUAL_FILE);
         if list.is_empty() {
             let _ = std::fs::remove_file(path);

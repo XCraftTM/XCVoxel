@@ -7,16 +7,38 @@ use base64::Engine as _;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
+use tracing::warn;
 use url::Url;
 use xcvoxel_core::{InstanceOverview, Screenshot, ScreenshotUploadConfig, ScreenshotUploadKind};
 
 use crate::error::{AppError, AppResult, blocking};
 use crate::launcher::Launcher;
 
-const UPLOAD_SECRET_KEY: &str = "screenshot_upload_secret";
+/// Where the key was when all services shared one.
+const OLD_SECRET_KEY: &str = "screenshot_upload_secret";
 const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 const IMGBB_ENDPOINT: &str = "https://api.imgbb.com/1/upload";
 const IMGUR_ENDPOINT: &str = "https://api.imgur.com/3/image";
+
+/// Where the key of a service is. Each has its own, so none gets that of another one. Your own
+/// servers are told apart by their address.
+fn secret_key(upload: &ScreenshotUploadConfig) -> Option<String> {
+    let service = match upload.kind {
+        ScreenshotUploadKind::None => return None,
+        ScreenshotUploadKind::ImgBb => "imgbb".to_string(),
+        ScreenshotUploadKind::Imgur => "imgur".to_string(),
+        ScreenshotUploadKind::CustomHttp => {
+            Url::parse(upload.endpoint_url.trim()).ok()?.origin().ascii_serialization()
+        }
+    };
+    Some(format!("screenshot_upload:{service}"))
+}
+
+/// Addresses can contain keys, so they are no part of messages.
+fn failed(err: reqwest::Error) -> AppError {
+    let err = err.without_url();
+    AppError::Other(format!("upload failed: {err}"))
+}
 
 /// A screenshot paired with the instance it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,25 +67,53 @@ impl Launcher {
         Ok(all)
     }
 
-    /// Whether a screenshot upload API key / token is stored in the OS keyring.
-    pub fn has_screenshot_upload_secret(&self) -> bool {
-        self.secret(UPLOAD_SECRET_KEY).is_some()
+    /// The key for a service from the OS keyring.
+    fn upload_secret(&self, upload: &ScreenshotUploadConfig) -> Option<String> {
+        if let Err(err) = self.move_old_upload_secret() {
+            warn!(%err, "could not move the key for screenshots");
+        }
+        self.secret(&secret_key(upload)?)
     }
 
-    /// Save screenshot upload settings and optionally update or clear the OS keyring secret.
-    ///
-    /// - `secret == Some("")` removes any stored secret.
-    /// - `secret == Some(raw)` stores `raw` in the OS keyring.
-    /// - `secret == None` keeps the existing secret untouched.
+    /// The one key there was belongs to the service that is set up now.
+    fn move_old_upload_secret(&self) -> AppResult<()> {
+        let Some(secret) = self.secret(OLD_SECRET_KEY) else { return Ok(()) };
+        // Without a service, nobody knows whose key it is.
+        if let Some(key) = secret_key(&self.config().screenshot_upload) {
+            self.inner.vault.set_secret(&key, &secret)?;
+        }
+        Ok(self.inner.vault.delete_secret(OLD_SECRET_KEY)?)
+    }
+
+    /// Whether the key or token for a service is stored in the OS keyring.
+    pub fn has_screenshot_upload_secret(&self, upload: &ScreenshotUploadConfig) -> bool {
+        self.upload_secret(upload).is_some()
+    }
+
+    /// Remove the key or token for a service from the OS keyring.
+    pub fn forget_screenshot_upload_secret(
+        &self,
+        upload: &ScreenshotUploadConfig,
+    ) -> AppResult<()> {
+        self.move_old_upload_secret()?;
+        match secret_key(upload) {
+            Some(key) => Ok(self.inner.vault.delete_secret(&key)?),
+            None => Ok(()),
+        }
+    }
+
+    /// Save which service is used, and a new key or token for it in the OS keyring. `None` keeps
+    /// the one the service has.
     pub fn set_screenshot_upload(
         &self,
         upload: ScreenshotUploadConfig,
         secret: Option<&str>,
     ) -> AppResult<()> {
-        match secret {
-            Some("") => self.inner.vault.delete_secret(UPLOAD_SECRET_KEY)?,
-            Some(raw) => self.inner.vault.set_secret(UPLOAD_SECRET_KEY, raw)?,
-            None => {}
+        self.move_old_upload_secret()?;
+        if let Some(secret) = secret {
+            let key = secret_key(&upload)
+                .ok_or_else(|| AppError::Other("invalid upload endpoint URL".into()))?;
+            self.inner.vault.set_secret(&key, secret)?;
         }
         let mut config = self.config();
         config.screenshot_upload = upload;
@@ -73,7 +123,7 @@ impl Launcher {
     /// Upload a screenshot using the user's configured endpoint and return its public URL.
     pub async fn upload_screenshot(&self, path: &Path) -> AppResult<String> {
         let upload = self.config().screenshot_upload;
-        let secret = self.secret(UPLOAD_SECRET_KEY);
+        let secret = self.upload_secret(&upload);
         self.upload_screenshot_with(
             path,
             &upload,
@@ -113,83 +163,73 @@ impl Launcher {
         let mime = if bytes.starts_with(&[0xFF, 0xD8]) { "image/jpeg" } else { "image/png" };
         let http = self.net().raw_client();
 
-        let (resp, json_path): (reqwest::Response, &str) =
-            match upload.kind {
-                ScreenshotUploadKind::None => unreachable!(),
-                ScreenshotUploadKind::CustomHttp => {
-                    let endpoint = validate_endpoint(&upload.endpoint_url)?;
-                    let field = match upload.field_name.trim() {
-                        "" => "file",
+        let (resp, json_path): (reqwest::Response, &str) = match upload.kind {
+            ScreenshotUploadKind::None => unreachable!(),
+            ScreenshotUploadKind::CustomHttp => {
+                let endpoint = validate_endpoint(&upload.endpoint_url)?;
+                let field = match upload.field_name.trim() {
+                    "" => "file",
+                    custom => custom,
+                };
+                let part = Part::bytes(bytes)
+                    .file_name(file_name)
+                    .mime_str(mime)
+                    .map_err(|err| AppError::Other(err.to_string()))?;
+                let form = Form::new().part(field.to_string(), part);
+                let mut req = http.post(endpoint).multipart(form);
+                if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+                    let header_name = match upload.auth_header_name.trim() {
+                        "" => "Authorization",
                         custom => custom,
                     };
-                    let part = Part::bytes(bytes)
-                        .file_name(file_name)
-                        .mime_str(mime)
-                        .map_err(|err| AppError::Other(err.to_string()))?;
-                    let form = Form::new().part(field.to_string(), part);
-                    let mut req = http.post(endpoint).multipart(form);
-                    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-                        let header_name = match upload.auth_header_name.trim() {
-                            "" => "Authorization",
-                            custom => custom,
-                        };
-                        let name = HeaderName::from_bytes(header_name.as_bytes())
-                            .map_err(|_| AppError::Other("invalid auth header name".into()))?;
-                        let value = HeaderValue::from_str(secret)
-                            .map_err(|_| AppError::Other("invalid auth header value".into()))?;
-                        req = req.header(name, value);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .map_err(|err| AppError::Other(format!("upload failed: {err}")))?;
-                    (resp, upload.response_json_path.as_str())
+                    let name = HeaderName::from_bytes(header_name.as_bytes())
+                        .map_err(|_| AppError::Other("invalid auth header name".into()))?;
+                    let value = HeaderValue::from_str(secret)
+                        .map_err(|_| AppError::Other("invalid auth header value".into()))?;
+                    req = req.header(name, value);
                 }
-                ScreenshotUploadKind::ImgBb => {
-                    let key = secret
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| AppError::Other("ImgBB API key is required".into()))?;
-                    let mut url = Url::parse(imgbb_endpoint)
-                        .map_err(|_| AppError::Other("invalid ImgBB endpoint".into()))?;
-                    url.query_pairs_mut().append_pair("key", key);
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    let form = Form::new().text("image", encoded);
-                    let resp =
-                        http.post(url).multipart(form).send().await.map_err(|err| {
-                            AppError::Other(format!("ImgBB upload failed: {err}"))
-                        })?;
-                    (resp, "data.url")
-                }
-                ScreenshotUploadKind::Imgur => {
-                    let token = secret.filter(|s| !s.is_empty()).ok_or_else(|| {
-                        AppError::Other("Imgur Client-ID or token is required".into())
-                    })?;
-                    let auth = if token.contains(' ') {
-                        token.to_string()
-                    } else {
-                        format!("Client-ID {token}")
-                    };
-                    let part = Part::bytes(bytes)
-                        .file_name(file_name)
-                        .mime_str(mime)
-                        .map_err(|err| AppError::Other(err.to_string()))?;
-                    let form = Form::new().part("image", part);
-                    let resp = http
-                        .post(imgur_endpoint)
-                        .header("Authorization", auth)
-                        .multipart(form)
-                        .send()
-                        .await
-                        .map_err(|err| AppError::Other(format!("Imgur upload failed: {err}")))?;
-                    (resp, "data.link")
-                }
-            };
+                let resp = req.send().await.map_err(failed)?;
+                (resp, upload.response_json_path.as_str())
+            }
+            ScreenshotUploadKind::ImgBb => {
+                let key = secret
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Other("ImgBB API key is required".into()))?;
+                let mut url = Url::parse(imgbb_endpoint)
+                    .map_err(|_| AppError::Other("invalid ImgBB endpoint".into()))?;
+                url.query_pairs_mut().append_pair("key", key);
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let form = Form::new().text("image", encoded);
+                let resp = http.post(url).multipart(form).send().await.map_err(failed)?;
+                (resp, "data.url")
+            }
+            ScreenshotUploadKind::Imgur => {
+                let token = secret.filter(|s| !s.is_empty()).ok_or_else(|| {
+                    AppError::Other("Imgur Client-ID or token is required".into())
+                })?;
+                let auth = if token.contains(' ') {
+                    token.to_string()
+                } else {
+                    format!("Client-ID {token}")
+                };
+                let part = Part::bytes(bytes)
+                    .file_name(file_name)
+                    .mime_str(mime)
+                    .map_err(|err| AppError::Other(err.to_string()))?;
+                let form = Form::new().part("image", part);
+                let resp = http
+                    .post(imgur_endpoint)
+                    .header("Authorization", auth)
+                    .multipart(form)
+                    .send()
+                    .await
+                    .map_err(failed)?;
+                (resp, "data.link")
+            }
+        };
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|err| AppError::Other(format!("could not read upload response: {err}")))?;
+        let body = resp.text().await.map_err(failed)?;
         if !status.is_success() {
             return Err(AppError::Other(format!(
                 "upload server returned HTTP {}",
@@ -255,6 +295,7 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+    use xcvoxel_core::LauncherConfig;
 
     use super::*;
     use crate::instances::tests::{fabric, launcher};
@@ -298,6 +339,51 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].instance_name, "Beta");
         assert_eq!(all[1].instance_name, "Alpha");
+    }
+
+    #[test]
+    fn every_service_has_its_own_key() {
+        let (_tmp, launcher) = launcher();
+        let with = |kind, address: &str| ScreenshotUploadConfig {
+            kind,
+            endpoint_url: address.into(),
+            ..ScreenshotUploadConfig::default()
+        };
+        let imgbb = with(ScreenshotUploadKind::ImgBb, "");
+        let imgur = with(ScreenshotUploadKind::Imgur, "");
+        let own = with(ScreenshotUploadKind::CustomHttp, "https://a.example.org/upload");
+        let other = with(ScreenshotUploadKind::CustomHttp, "https://b.example.org/upload");
+        let secret = |upload: &ScreenshotUploadConfig| launcher.upload_secret(upload);
+
+        // From before: one key, which belongs to the service in use.
+        let config = LauncherConfig { screenshot_upload: imgbb.clone(), ..launcher.config() };
+        launcher.save_config(&config).expect("config");
+        launcher.inner.vault.set_secret(OLD_SECRET_KEY, "old").expect("secret");
+        launcher.set_screenshot_upload(own.clone(), Some("mine")).expect("save");
+        assert_eq!(launcher.secret(OLD_SECRET_KEY), None);
+        assert_eq!(secret(&imgbb).as_deref(), Some("old"));
+        assert_eq!(secret(&own).as_deref(), Some("mine"));
+        assert_eq!((secret(&imgur), secret(&other)), (None, None));
+
+        launcher.forget_screenshot_upload_secret(&imgbb).expect("forget");
+        assert_eq!((secret(&imgbb), secret(&own).as_deref()), (None, Some("mine")));
+        assert_eq!(launcher.config().screenshot_upload, own);
+    }
+
+    #[tokio::test]
+    async fn errors_do_not_contain_the_key() {
+        let (tmp, launcher) = launcher();
+        let shot = tmp.path().join("shot.png");
+        fs::write(&shot, "png").expect("write");
+        let imgbb = ScreenshotUploadConfig {
+            kind: ScreenshotUploadKind::ImgBb,
+            ..ScreenshotUploadConfig::default()
+        };
+        // Nothing listens there.
+        let nowhere = "http://127.0.0.1:9/upload";
+        let result = launcher.upload_screenshot_with(&shot, &imgbb, Some("bb-key"), nowhere, "");
+        let message = result.await.expect_err("no server").to_string();
+        assert!(message.starts_with("upload failed") && !message.contains("bb-key"), "{message}");
     }
 
     #[tokio::test]

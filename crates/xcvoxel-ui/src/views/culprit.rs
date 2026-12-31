@@ -82,8 +82,13 @@ impl XcVoxelShell {
         let id = inst.id.clone();
         let work = async move { launcher.end_culprit_search(&inst, for_work, without).await };
         backend::run(cx, work, move |shell: &mut Self, result, cx| {
-            if shell.state.check(result).is_some() {
+            if let Some(problems) = shell.state.check(result) {
                 shell.state.culprit_searches.remove(&id);
+                if !problems.is_empty() {
+                    let title = shell.state.t("culprit.not_switched");
+                    let problems = problems.join("\n");
+                    shell.state.notify(NoticeKind::Error, title, Some(problems));
+                }
                 if let Some(culprit) = without {
                     let mut off = search.depending_on(culprit);
                     off.sort_by_key(|ix| *ix != culprit);

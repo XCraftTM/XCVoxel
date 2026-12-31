@@ -11,13 +11,16 @@ use xcvoxel_app::{
 use xcvoxel_core::{
     ContentType, GraphicsBackend, InstanceRecord, LoaderKind, MemoryOptions, local_time,
 };
+use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{
-    ContentItem, ContentKind, ContentProblem, content, find_problems_for, logs, worlds,
+    ContentItem, ContentKind, ContentProblem, WorldInfo, find_problems_for, logs, worlds,
 };
-use xcvoxel_launch::{CrashHint, CrashKind, MessageGroup};
+use xcvoxel_launch::{CrashHint, CrashKind, MessageGroup, scrub_log};
 use xcvoxel_net::DownloadProgress;
 use xcvoxel_pack::{ExportFormat, ExportOptions, suggested_files};
-use xcvoxel_store::{FormattedText, ProjectSummary, SearchQuery, StoreError, Version};
+use xcvoxel_store::{
+    FormattedText, ManualDownload, PlannedItem, ProjectSummary, SearchQuery, StoreError, Version,
+};
 
 /// Enough of a description to understand a project.
 const MAX_DESCRIPTION: usize = 6000;
@@ -160,10 +163,7 @@ pub async fn show_instance(launcher: &Launcher, name: &str) -> AppResult<Value> 
             "content": counts,
             "missingLocalFiles": missing_local,
             "problems": problems.iter().map(problem_text).collect::<Vec<_>>(),
-            "browserDownloads": manual
-                .iter()
-                .map(|file| json!({ "file": file.file_name, "page": file.page_url }))
-                .collect::<Vec<_>>(),
+            "browserDownloads": in_browser(&manual),
         }))
     })
     .await?;
@@ -177,6 +177,14 @@ fn merge(into: &mut Value, more: Value) {
     }
 }
 
+/// The version a name stands for. Whether it exists is checked later.
+async fn minecraft(launcher: &Launcher, name: &str) -> AppResult<String> {
+    Ok(match name.trim() {
+        "latest" => launcher.minecraft_versions().await?.latest.release,
+        version => version.to_string(),
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Create {
     pub name: String,
@@ -188,22 +196,19 @@ pub struct Create {
 }
 
 pub async fn create_instance(launcher: &Launcher, create: Create) -> AppResult<Value> {
-    let known = launcher.minecraft_versions().await?;
-    let mc_version = match create.minecraft.trim() {
-        "" | "latest" => known.latest.release.clone(),
-        version => version.to_string(),
+    let loader = match create.loader.as_str() {
+        "" => LoaderKind::Vanilla,
+        name => loader(name)?,
     };
-    if known.versions.iter().all(|version| version.id != mc_version) {
-        return Err(error(format!("there is no Minecraft '{mc_version}'")));
-    }
+    let mc_version = match create.minecraft.trim() {
+        "" => minecraft(launcher, "latest").await?,
+        name => minecraft(launcher, name).await?,
+    };
+    launcher.check_versions(&mc_version, loader, create.loader_version.as_deref()).await?;
     let inst = launcher.create_instance(NewInstance {
         name: create.name,
         mc_version,
-        loader: if create.loader.is_empty() {
-            LoaderKind::Vanilla
-        } else {
-            loader(&create.loader)?
-        },
+        loader,
         loader_version: create.loader_version,
         group: create.category,
         ..NewInstance::default()
@@ -228,19 +233,23 @@ pub struct Configure {
 
 pub async fn configure(launcher: &Launcher, name: &str, change: Configure) -> AppResult<Value> {
     let mut inst = launcher.find_instance(name)?;
-    if launcher.is_active(&inst.id) {
-        return Err(AppError::AlreadyRunning);
-    }
-    if change.minecraft.is_some() || change.loader.is_some() || change.loader_version.is_some() {
-        let mc_version = change.minecraft.unwrap_or_else(|| inst.mc_version.clone());
-        let new_loader = change.loader.as_deref().map_or(Ok(inst.loader), loader)?;
-        // A build belongs to one loader and one Minecraft version.
-        let same = new_loader == inst.loader && mc_version == inst.mc_version;
-        let build = change.loader_version.or_else(|| inst.loader_version.clone().filter(|_| same));
-        inst = launcher.change_version(&inst.id, &mc_version, new_loader, build)?;
-    }
+    // Everything is checked before anything is saved.
     let name = change.name.map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
     let backend = change.graphics.as_deref().map(graphics).transpose()?;
+    let new_loader = change.loader.as_deref().map_or(Ok(inst.loader), loader)?;
+    let mc_version = match &change.minecraft {
+        Some(name) => minecraft(launcher, name).await?,
+        None => inst.mc_version.clone(),
+    };
+    // A build belongs to one loader and one Minecraft version.
+    let same = new_loader == inst.loader && mc_version == inst.mc_version;
+    let build = change.loader_version.or_else(|| inst.loader_version.clone().filter(|_| same));
+    let mut switched_off = Vec::new();
+    if !same || build != inst.loader_version {
+        launcher.check_versions(&mc_version, new_loader, build.as_deref()).await?;
+        (inst, switched_off) = launcher.change_version(&inst.id, &mc_version, new_loader, build)?;
+    }
+    let guard = launcher.hold(&inst.id)?;
     if name.is_some() || backend.is_some() {
         inst = launcher.edit_instance(&inst.id, |inst| {
             inst.name = name.unwrap_or_else(|| inst.name.clone());
@@ -272,7 +281,12 @@ pub async fn configure(launcher: &Launcher, name: &str, change: Configure) -> Ap
     if settings != before {
         launcher.save_settings(&inst, &settings)?;
     }
-    show_instance(launcher, &inst.id).await
+    drop(guard);
+    let mut out = show_instance(launcher, &inst.id).await?;
+    if !switched_off.is_empty() {
+        merge(&mut out, json!({ "switchedOffComponents": switched_off }));
+    }
+    Ok(out)
 }
 
 // ---- Content -----------------------------------------------------------------------------------
@@ -290,6 +304,11 @@ fn item_json(item: &ContentItem) -> Value {
         "project": tracked.map(|file| &file.project_id),
         "keepsVersion": tracked.is_some_and(|file| file.pinned),
     })
+}
+
+/// Files the user has to fetch.
+fn in_browser(files: &[ManualDownload]) -> Value {
+    files.iter().map(|file| json!({ "file": file.file_name, "page": file.page_url })).collect()
 }
 
 fn kinds(kind: Option<&str>) -> AppResult<Vec<ContentKind>> {
@@ -346,12 +365,9 @@ pub async fn set_enabled(
 ) -> AppResult<Value> {
     let inst = launcher.find_instance(name)?;
     let items = pick_items(items_of(launcher, &inst, None).await?, files)?;
-    let mut changed = Vec::new();
-    for item in items {
-        let path = content::set_enabled(&item.path, enabled)?;
-        changed.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
-    }
-    Ok(json!({ "files": changed, "enabled": enabled }))
+    let changed: Vec<_> = items.iter().map(|item| enabled_name(&item.file_name).into()).collect();
+    launcher.switch_content(&inst, items, enabled).await?;
+    Ok(json!({ "files": Value::Array(changed), "enabled": enabled }))
 }
 
 pub async fn remove_content(launcher: &Launcher, name: &str, files: &[String]) -> AppResult<Value> {
@@ -401,13 +417,15 @@ where
     P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
 {
     let inst = launcher.find_instance(name)?;
-    if launcher.is_active(&inst.id) {
-        return Err(AppError::AlreadyRunning);
-    }
+    // Nobody has to wait for the stores to hear that it does not work now.
+    drop(launcher.hold(&inst.id)?);
     let wanted = pick_items(items_of(launcher, &inst, None).await?, files)?;
-    let mut updated = Vec::new();
+    let mut items: Vec<PlannedItem> = Vec::new();
+    let mut errors = Vec::new();
     for kind in ContentKind::ALL {
-        let mut updates = launcher.check_updates(&inst, kind).await?.updates;
+        let found = launcher.check_updates(&inst, kind).await?;
+        errors.extend(found.errors);
+        let mut updates = found.updates;
         if !files.is_empty() {
             updates.retain(|update| wanted.iter().any(|item| item.file_name == update.file_name));
         }
@@ -415,10 +433,24 @@ where
             continue;
         }
         let plan = launcher.plan_updates(&inst, kind.content_type(), updates).await?;
-        let report = launcher.install_content(&inst, &plan.items, on_progress.clone()).await?;
-        updated.extend(report.installed.into_iter().map(|(_, file)| file));
+        for item in plan.items {
+            let version = &item.version;
+            let is_same = |known: &PlannedItem| {
+                known.version.store_id == version.store_id
+                    && known.version.project_id == version.project_id
+            };
+            // Things of two kinds can need the same mod.
+            if !items.iter().any(is_same) {
+                items.push(item);
+            }
+        }
     }
-    Ok(json!({ "installed": updated }))
+    let report = launcher.install_content(&inst, &items, on_progress).await?;
+    Ok(json!({
+        "installed": report.installed.iter().map(|(_, file)| file).collect::<Vec<_>>(),
+        "downloadInBrowser": in_browser(&report.manual),
+        "errors": errors,
+    }))
 }
 
 // ---- Stores ------------------------------------------------------------------------------------
@@ -554,9 +586,7 @@ where
     P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
 {
     let inst = launcher.find_instance(&want.instance)?;
-    if launcher.is_active(&inst.id) {
-        return Err(AppError::AlreadyRunning);
-    }
+    drop(launcher.hold(&inst.id)?);
     let project = find_project(launcher, want.store.as_deref(), &want.project).await?.summary;
     let version = match &want.version {
         Some(version) => {
@@ -580,11 +610,7 @@ where
     let report = launcher.install_content(&inst, &plan.items, on_progress).await?;
     Ok(json!({
         "installed": report.installed.iter().map(|(_, file)| file).collect::<Vec<_>>(),
-        "downloadInBrowser": report
-            .manual
-            .iter()
-            .map(|file| json!({ "file": file.file_name, "page": file.page_url }))
-            .collect::<Vec<_>>(),
+        "downloadInBrowser": in_browser(&report.manual),
         "warnings": warnings,
     }))
 }
@@ -617,12 +643,7 @@ where
     let options = PackOptions { name, group: category, ..PackOptions::default() };
     let (inst, installed) = launcher.install_pack(pack, options, on_progress).await?;
     let mut out = instance_json(launcher, &inst);
-    let manual: Vec<_> = installed
-        .manual
-        .iter()
-        .map(|file| json!({ "file": file.file_name, "page": file.page_url }))
-        .collect();
-    merge(&mut out, json!({ "downloadInBrowser": manual }));
+    merge(&mut out, json!({ "downloadInBrowser": in_browser(&installed.manual) }));
     Ok(out)
 }
 
@@ -666,6 +687,15 @@ pub fn list_worlds(launcher: &Launcher, name: &str) -> AppResult<Value> {
         .collect())
 }
 
+/// A world by its folder or name.
+pub fn find_world(launcher: &Launcher, inst: &InstanceRecord, world: &str) -> AppResult<WorldInfo> {
+    worlds::list_worlds(&launcher.game_dir(inst))
+        .into_iter()
+        .find(|known| known.folder == world || known.name == world)
+        .ok_or_else(|| error(format!("there is no world '{world}'")))
+}
+
+/// Without a target, the backup is one of those the window shows.
 pub async fn back_up_world(
     launcher: &Launcher,
     name: &str,
@@ -673,27 +703,18 @@ pub async fn back_up_world(
     target: Option<PathBuf>,
 ) -> AppResult<Value> {
     let inst = launcher.find_instance(name)?;
-    if launcher.is_active(&inst.id) {
-        return Err(AppError::AlreadyRunning);
-    }
-    let game_dir = launcher.game_dir(&inst);
-    let found = worlds::list_worlds(&game_dir)
-        .into_iter()
-        .find(|known| known.folder == world || known.name == world)
-        .ok_or_else(|| error(format!("there is no world '{world}'")))?;
-    let target = target.unwrap_or_else(|| {
-        let seconds = xcvoxel_core::unix_now();
-        game_dir.join("backups").join(format!("{}-{seconds}.zip", found.folder))
-    });
-    let file = target.clone();
-    blocking(launcher, move |_| {
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder).map_err(|err| error(err.to_string()))?;
+    let world = find_world(launcher, &inst, world)?.path;
+    let file = match target {
+        Some(file) => {
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder).map_err(|err| error(err.to_string()))?;
+            }
+            launcher.back_up_world_to(&inst.id, world, file.clone()).await?;
+            file
         }
-        Ok(worlds::backup_world(&found.path, &file)?)
-    })
-    .await?;
-    Ok(json!({ "file": target }))
+        None => launcher.back_up_world(&inst.id, world).await?.path,
+    };
+    Ok(json!({ "file": file }))
 }
 
 pub fn crash_json(hint: &CrashHint) -> Value {
@@ -743,6 +764,18 @@ pub fn crash_json(hint: &CrashHint) -> Value {
     json!({ "cause": cause, "evidence": hint.evidence })
 }
 
+/// Take tokens, names of users and addresses out of everything a game wrote.
+pub fn without_secrets(value: Value) -> Value {
+    match value {
+        Value::String(text) => scrub_log(&text, &[]).into(),
+        Value::Array(list) => list.into_iter().map(without_secrets).collect(),
+        Value::Object(map) => {
+            map.into_iter().map(|(key, value)| (key, without_secrets(value))).collect()
+        }
+        other => other,
+    }
+}
+
 /// The end of a log, the newest one unless a file is named, and what it says about problems.
 pub async fn read_log(
     launcher: &Launcher,
@@ -784,7 +817,7 @@ pub async fn read_log(
         let line = message.line + 1;
         json!({ "text": message.text, "count": message.count, "line": line, "mod": owner })
     };
-    Ok(json!({
+    Ok(without_secrets(json!({
         "file": log.name,
         "date": date(log.modified),
         "crashed": found.crashed,
@@ -795,5 +828,5 @@ pub async fn read_log(
         "problems": messages.take(MAX_VERSIONS).map(message).collect::<Vec<_>>(),
         "otherLogs": names,
         "lines": tail,
-    }))
+    })))
 }

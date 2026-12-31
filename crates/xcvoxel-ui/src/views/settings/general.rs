@@ -970,7 +970,7 @@ fn screenshot_upload_section(
 ) -> impl IntoElement + use<> {
     let state = &shell.state;
     let p = state.palette;
-    let kind = state.config.screenshot_upload.kind;
+    let kind = state.upload_kind;
     let is_custom = kind == ScreenshotUploadKind::CustomHttp;
     let needs_config = kind != ScreenshotUploadKind::None;
 
@@ -979,8 +979,8 @@ fn screenshot_upload_section(
         UPLOAD_KINDS.map(|(_, key)| state.t(key)),
         UPLOAD_KINDS.iter().position(|(k, _)| *k == kind),
         p,
-        cx.listener(|this, ix: &usize, _, cx| {
-            this.set_upload_kind(UPLOAD_KINDS[*ix].0, cx);
+        cx.listener(|this, ix: &usize, window, cx| {
+            this.set_upload_kind(UPLOAD_KINDS[*ix].0, window, cx);
         }),
     );
 

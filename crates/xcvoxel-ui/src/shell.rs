@@ -869,7 +869,14 @@ impl XcVoxelShell {
         let before = self.state.instance(id).map(|inst| (inst.mc_version.clone(), inst.loader));
         let launcher = backend::launcher(cx);
         let result = launcher.change_version(id, mc_version, loader, build);
-        let updated = self.state.check(result);
+        let updated = self.state.check(result).map(|(inst, switched_off)| {
+            if !switched_off.is_empty() {
+                let title = self.state.t("parts.switched_off");
+                let names = switched_off.join(", ");
+                self.state.notify(NoticeKind::Info, title, Some(names));
+            }
+            inst
+        });
         self.state.refresh_instances();
         self.files_changed(cx);
         if let (Some((old_mc, old_loader)), Some(inst)) = (before, updated)
@@ -1467,17 +1474,35 @@ impl XcVoxelShell {
     // Screenshot upload
     // -------------------------------------------------------------------------
 
-    pub fn set_upload_kind(&mut self, kind: ScreenshotUploadKind, cx: &mut Context<Self>) {
-        self.state.config.screenshot_upload.kind = kind;
-        if kind == ScreenshotUploadKind::None {
-            let cfg = self.state.config.screenshot_upload.clone();
-            let _ = self.state.check(backend::launcher(cx).set_screenshot_upload(cfg, None));
+    /// Show the settings of a service. It is used once they are saved.
+    pub fn set_upload_kind(
+        &mut self,
+        kind: ScreenshotUploadKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.upload_kind = kind;
+        // What was typed is the key for another service.
+        self.upload_secret.update(cx, |input, cx| input.set_value("", window, cx));
+        let cfg = self.shown_upload();
+        let launcher = backend::launcher(cx);
+        self.state.upload_has_secret = launcher.has_screenshot_upload_secret(&cfg);
+        if kind == ScreenshotUploadKind::None
+            && self.state.check(launcher.set_screenshot_upload(cfg.clone(), None)).is_some()
+        {
+            self.state.config.screenshot_upload = cfg;
         }
         cx.notify();
     }
 
+    /// The saved settings, but for the service that is shown.
+    fn shown_upload(&self) -> ScreenshotUploadConfig {
+        let kind = self.state.upload_kind;
+        ScreenshotUploadConfig { kind, ..self.state.config.screenshot_upload.clone() }
+    }
+
     pub fn save_screenshot_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.state.config.screenshot_upload.kind;
+        let kind = self.state.upload_kind;
         let endpoint_url = self.upload_endpoint.read(cx).value().trim().to_string();
         let field_name = match self.upload_field.read(cx).value().trim() {
             "" => "file".to_string(),
@@ -1504,8 +1529,8 @@ impl XcVoxelShell {
             .check(launcher.set_screenshot_upload(cfg.clone(), secret.as_deref()))
             .is_some()
         {
+            self.state.upload_has_secret = launcher.has_screenshot_upload_secret(&cfg);
             self.state.config.screenshot_upload = cfg;
-            self.state.upload_has_secret = launcher.has_screenshot_upload_secret();
             if secret.is_some() {
                 self.upload_secret.update(cx, |input, cx| input.set_value("", window, cx));
             }
@@ -1516,9 +1541,9 @@ impl XcVoxelShell {
     }
 
     pub fn clear_upload_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.state.config.screenshot_upload.clone();
+        let cfg = self.shown_upload();
         let launcher = backend::launcher(cx);
-        if self.state.check(launcher.set_screenshot_upload(cfg, Some(""))).is_some() {
+        if self.state.check(launcher.forget_screenshot_upload_secret(&cfg)).is_some() {
             self.state.upload_has_secret = false;
             self.upload_secret.update(cx, |input, cx| input.set_value("", window, cx));
         }

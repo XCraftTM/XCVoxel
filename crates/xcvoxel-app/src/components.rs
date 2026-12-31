@@ -14,9 +14,9 @@ use xcvoxel_meta::{
 use xcvoxel_net::{DownloadProgress, DownloadRequest, ExpectedHash};
 
 use crate::deletion::{Deletion, delete};
-use crate::error::{AppError, AppResult, blocking};
+use crate::error::{AppError, AppResult};
 use crate::launcher::Launcher;
-use crate::optifine::OptiFine;
+use crate::optifine::{OPTIFINE_UID, OptiFine};
 
 /// A part every game has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,25 @@ pub fn part_of(inst: &InstanceRecord, component: &Component) -> Option<Part> {
     let uid = component.patch.file.strip_suffix(".json")?;
     let parts = [Part::Lwjgl, Part::Minecraft, Part::Loader];
     parts.into_iter().find(|part| part_uid(inst, *part) == Some(uid))
+}
+
+/// Whether a component was made for a part of the game that `new` has another version of.
+pub(crate) fn is_outdated(old: &InstanceRecord, new: &InstanceRecord, one: &Component) -> bool {
+    let uid = one.patch.file.strip_suffix(".json");
+    let is_in_game = matches!(one.jar, Some(JarUse::InsideGame | JarUse::InsteadOfGame));
+    let is_game = is_in_game || [MINECRAFT_UID, LWJGL2_UID, LWJGL3_UID].map(Some).contains(&uid);
+    let is_loader = uid == Some(OPTIFINE_UID)
+        || uid.is_some() && LoaderKind::ALL.iter().any(|loader| loader.component_uid() == uid);
+    if old.mc_version != new.mc_version {
+        is_game || is_loader
+    } else if old.loader != new.loader {
+        is_loader
+    } else {
+        // LiteLoader next to Forge has nothing to do with the build of Forge.
+        old.loader_version != new.loader_version
+            && uid.is_some()
+            && uid == old.loader.component_uid()
+    }
 }
 
 impl Launcher {
@@ -89,7 +108,7 @@ impl Launcher {
         }
         let manifest = zip.read_text("META-INF/MANIFEST.MF").unwrap_or_default();
         let is_agent = manifest.lines().any(|line| line.starts_with("Premain-Class:"));
-        self.add_jar(inst, &file, if is_agent { JarUse::Agent } else { JarUse::InsideGame })
+        self.put_jar(inst, &file, if is_agent { JarUse::Agent } else { JarUse::InsideGame })
     }
 
     fn import_component(&self, inst: &InstanceRecord, file: &Path) -> AppResult<()> {
@@ -103,6 +122,7 @@ impl Launcher {
 
     /// Add a component that changes nothing yet. Returns the file the user can fill.
     pub fn new_component(&self, inst: &InstanceRecord, name: &str) -> AppResult<PathBuf> {
+        let _guard = self.hold(&inst.id)?;
         let uid = format!("custom.{}", uuid::Uuid::new_v4());
         let content = json!({
             "formatVersion": 1,
@@ -117,6 +137,17 @@ impl Launcher {
     }
 
     pub fn add_jar(&self, inst: &InstanceRecord, file: &Path, usage: JarUse) -> AppResult<()> {
+        let _guard = self.hold(&inst.id)?;
+        self.put_jar(inst, file, usage)
+    }
+
+    /// Add a JAR to an instance that is held already.
+    pub(crate) fn put_jar(
+        &self,
+        inst: &InstanceRecord,
+        file: &Path,
+        usage: JarUse,
+    ) -> AppResult<()> {
         let name = file.file_stem().unwrap_or_default().to_string_lossy();
         let mut settings = self.settings(inst)?;
         settings.add_jar(&self.instance_dir(inst), file, &name, usage)?;
@@ -129,6 +160,7 @@ impl Launcher {
         file: &str,
         argument: &str,
     ) -> AppResult<()> {
+        let _guard = self.hold(&inst.id)?;
         Ok(set_agent_argument(&self.instance_dir(inst), file, argument)?)
     }
 
@@ -139,11 +171,13 @@ impl Launcher {
         file: &str,
         deletion: Deletion,
     ) -> AppResult<()> {
-        let (mut settings, dir) = (self.settings(inst)?, self.instance_dir(inst));
-        let files = settings.remove_component(&dir, file);
-        blocking(move || {
+        let (inst, file) = (inst.clone(), file.to_string());
+        let id = inst.id.clone();
+        self.change(&id, move |launcher, _| {
+            let mut settings = launcher.settings(&inst)?;
+            let files = settings.remove_component(&launcher.instance_dir(&inst), &file);
             delete(&files, deletion)?;
-            Ok(settings.save(&dir)?)
+            launcher.save_settings(&inst, &settings)
         })
         .await
     }
@@ -176,6 +210,7 @@ impl Launcher {
         };
         (patch.uid, patch.name, patch.version) =
             (uid.to_string(), Some(name.to_string()), Some(version));
+        let _guard = self.hold(&inst.id)?;
         self.put_patch(inst, &patch)
     }
 
@@ -190,6 +225,7 @@ impl Launcher {
         let mut patch = self.loader_component(inst, loader, &version.version).await?;
         patch.name = Some(loader.display_name().to_string());
         patch.uid = loader.component_uid().unwrap_or_default().to_string();
+        let _guard = self.hold(&inst.id)?;
         self.put_patch(inst, &patch)?;
         Ok(())
     }
@@ -253,6 +289,37 @@ mod tests {
 
     use super::*;
     use crate::instances::tests::{fabric, launcher};
+
+    #[test]
+    fn components_for_other_versions_are_switched_off() {
+        let (tmp, launcher) = launcher();
+        let jar = tmp.path().join("a.jar");
+        fs::write(&jar, "jar").expect("jar");
+        // What is still on after changing from Fabric for 1.21.1 to other versions.
+        let still_on = |mc_version: &str, loader, build: Option<&str>| {
+            let inst = launcher.create_instance(fabric("A")).expect("create");
+            for uid in ["net.minecraft", "org.lwjgl3", "net.fabricmc.fabric-loader", "mine"] {
+                launcher.put_component(&inst, uid, uid, b"{}").expect("put");
+            }
+            launcher.add_jar(&inst, &jar, JarUse::InsideGame).expect("add");
+            let build = build.map(str::to_string);
+            let result = launcher.change_version(&inst.id, mc_version, loader, build);
+            let (inst, off) = result.expect("change");
+            let all = launcher.components(&inst).expect("components");
+            let (on, now_off): (Vec<_>, Vec<_>) = all.iter().partition(|one| one.patch.enabled);
+            let names = |list: Vec<&Component>| -> Vec<String> {
+                list.into_iter().map(|one| one.patch.name.clone()).collect()
+            };
+            assert_eq!(names(now_off), off);
+            names(on)
+        };
+        let all = ["net.minecraft", "org.lwjgl3", "net.fabricmc.fabric-loader", "mine", "a"];
+        assert_eq!(still_on("1.21.1", LoaderKind::Fabric, None), all);
+        let without_loader = ["net.minecraft", "org.lwjgl3", "mine", "a"];
+        assert_eq!(still_on("1.21.1", LoaderKind::Fabric, Some("0.16.0")), without_loader);
+        assert_eq!(still_on("1.21.1", LoaderKind::Forge, None), without_loader);
+        assert_eq!(still_on("1.21.4", LoaderKind::Fabric, None), ["mine"]);
+    }
 
     #[tokio::test]
     async fn components_are_added_and_know_what_they_replace() {

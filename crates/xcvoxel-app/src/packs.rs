@@ -110,6 +110,7 @@ impl Launcher {
     {
         let guard = self.hold(id)?;
         let record = self.instance(id)?;
+        self.refuse_during_search(&record)?;
         let (staging, pack) =
             self.download_pack(&record, pack, HashSet::new(), on_progress).await?;
         let launcher = self.clone();
