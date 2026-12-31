@@ -35,6 +35,53 @@ enum ReleaseStage {
     Stable,
 }
 
+/// The releases that weekly snapshots led to, as year and week of the last snapshot, and the
+/// second and third number of the release.
+const SNAPSHOTS: [((u16, u16), u16, u16); 42] = [
+    ((12, 1), 1, 0),
+    ((12, 8), 2, 1),
+    ((12, 30), 3, 1),
+    ((12, 42), 4, 2),
+    ((12, 50), 4, 6),
+    ((13, 10), 5, 0),
+    ((13, 12), 5, 1),
+    ((13, 26), 6, 1),
+    ((13, 43), 7, 2),
+    ((13, 49), 7, 4),
+    ((14, 34), 8, 0),
+    ((16, 7), 9, 0),
+    ((16, 15), 9, 3),
+    ((16, 21), 10, 0),
+    ((16, 44), 11, 0),
+    ((16, 50), 11, 1),
+    ((17, 18), 12, 0),
+    ((17, 31), 12, 1),
+    ((18, 22), 13, 0),
+    ((18, 33), 13, 1),
+    ((19, 14), 14, 0),
+    ((19, 46), 15, 0),
+    ((20, 22), 16, 0),
+    ((20, 30), 16, 2),
+    ((21, 20), 17, 0),
+    ((21, 44), 18, 0),
+    ((22, 7), 18, 2),
+    ((22, 19), 19, 0),
+    ((22, 24), 19, 1),
+    ((22, 46), 19, 3),
+    ((23, 7), 19, 4),
+    ((23, 18), 20, 0),
+    ((23, 35), 20, 2),
+    ((23, 46), 20, 3),
+    ((24, 14), 20, 5),
+    ((24, 21), 21, 0),
+    ((24, 40), 21, 2),
+    ((24, 46), 21, 4),
+    ((25, 10), 21, 5),
+    ((25, 21), 21, 6),
+    ((25, 37), 21, 9),
+    ((25, 46), 21, 11),
+];
+
 impl McVersion {
     pub fn raw(&self) -> &str {
         &self.raw
@@ -93,17 +140,24 @@ impl McVersion {
         }
     }
 
-    fn sort_key(&self) -> (u8, u16, u16, u16, ReleaseStage, &str) {
+    /// The three numbers of the release, how close to it this is, and the order of weekly
+    /// snapshots and old versions.
+    fn sort_key(&self) -> ([u16; 3], ReleaseStage, (u16, u16, char), &str) {
+        let no_week = (0, 0, ' ');
         match &self.kind {
-            VersionKind::Legacy(s) => (0, 0, 0, 0, ReleaseStage::Snapshot(0), s.as_str()),
-            VersionKind::Classic { minor, patch, stage } => (1, 1, *minor, *patch, *stage, ""),
+            VersionKind::Legacy(s) => ([0; 3], ReleaseStage::Snapshot(0), no_week, s),
+            VersionKind::Classic { minor, patch, stage } => {
+                ([1, *minor, *patch], *stage, no_week, "")
+            }
             VersionKind::WeeklySnapshot { year, week, letter } => {
-                // Classic snapshots up through 25wXX precede 26.1 year-based drops.
-                let bucket = if *year >= 26 { 3 } else { 2 };
-                (bucket, *year, *week, u16::from(*letter as u8), ReleaseStage::Snapshot(0), "")
+                let release = SNAPSHOTS.iter().find(|(last, ..)| (*year, *week) <= *last);
+                // Those without a release are newer than all of 1.x.
+                let numbers =
+                    release.map_or([*year, 0, 0], |(_, minor, patch)| [1, *minor, *patch]);
+                (numbers, ReleaseStage::Snapshot(0), (*year, *week, *letter), "")
             }
             VersionKind::YearBased { year, drop, patch, stage } => {
-                (3, *year, *drop, *patch, *stage, "")
+                ([*year, *drop, *patch], *stage, no_week, "")
             }
         }
     }
@@ -243,8 +297,8 @@ mod tests {
                 "b1.7.3",
                 "1.7.10",
                 "1.20.4",
-                "1.21.11",
                 "25w45a",
+                "1.21.11",
                 "26.1",
                 "26.4-snapshot-2",
                 "26.4-pre1",
@@ -252,6 +306,32 @@ mod tests {
                 "26.4",
             ]
         );
+    }
+
+    #[test]
+    fn snapshots_come_right_before_their_release() {
+        let ordered = [
+            "1.12.2",
+            "17w43a",
+            "18w22c",
+            "1.13-pre1",
+            "1.13",
+            "1.20.4",
+            "23w51a",
+            "24w14a",
+            "1.20.5-pre1",
+            "1.20.5",
+            "24w21a",
+            "24w21b",
+            "1.21",
+            "25w41a",
+            "1.21.11",
+            "26.1",
+        ];
+        for pair in ordered.windows(2) {
+            let parse = |raw: &str| raw.parse::<McVersion>().expect("version");
+            assert!(parse(pair[0]) < parse(pair[1]), "{} < {}", pair[0], pair[1]);
+        }
     }
 
     #[test]

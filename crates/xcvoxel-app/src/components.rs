@@ -26,10 +26,10 @@ pub enum Part {
     Loader,
 }
 
-/// Minecraft moved to LWJGL 3 with 1.13. The two cannot replace each other.
+/// Minecraft moved to LWJGL 3 with the first snapshot of 1.13. The two cannot replace each other.
 fn lwjgl_uid(mc_version: &str) -> &'static str {
     let parse = |version: &str| version.parse::<McVersion>().ok();
-    if parse(mc_version) < parse("1.13") { LWJGL2_UID } else { LWJGL3_UID }
+    if parse(mc_version) < parse("17w43a") { LWJGL2_UID } else { LWJGL3_UID }
 }
 
 /// The component an instance uses instead of the published `part`, if it has one.
@@ -253,6 +253,16 @@ mod tests {
 
     use super::*;
     use crate::instances::tests::{fabric, launcher};
+
+    #[test]
+    fn snapshots_get_the_lwjgl_they_were_made_with() {
+        for old in ["1.7.10", "13w43a", "17w31a", "1.12.2"] {
+            assert_eq!(lwjgl_uid(old), LWJGL2_UID, "{old}");
+        }
+        for new in ["17w43a", "18w22c", "1.13-pre1", "1.13", "26.4"] {
+            assert_eq!(lwjgl_uid(new), LWJGL3_UID, "{new}");
+        }
+    }
 
     #[tokio::test]
     async fn components_are_added_and_know_what_they_replace() {

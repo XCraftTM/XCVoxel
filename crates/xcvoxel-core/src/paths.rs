@@ -76,6 +76,11 @@ impl LauncherPaths {
         self.root.join("cache")
     }
 
+    /// Answers of stores and other servers.
+    pub fn http_cache_file(&self) -> PathBuf {
+        self.cache_dir().join("http.db")
+    }
+
     pub fn blobs_dir(&self) -> PathBuf {
         self.cache_dir().join("blobs")
     }
@@ -185,30 +190,43 @@ pub fn clean_file_name(name: &str) -> String {
     name.trim_start().trim_end_matches(['.', ' ']).to_string()
 }
 
-/// Safely join a relative untrusted archive/manifest path under `base`, rejecting
-/// absolute paths, Windows drive prefixes, or `..` traversal components.
-pub fn safe_join(base: &Path, relative: &str) -> CoreResult<PathBuf> {
-    let rel_path = Path::new(relative);
-    if rel_path.is_absolute() {
-        return Err(CoreError::UnsafePath(relative.to_string()));
-    }
+/// Whether Windows takes a name for something else than a file in its folder: `a:b` is a drive or
+/// a hidden stream, `nul.txt` a device, and `a.` the same as `a`.
+fn is_special_on_windows(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_uppercase();
+    let is_port = ["COM", "LPT"].iter().any(|port| {
+        let number = stem.strip_prefix(port).map(|rest| rest.chars().collect::<Vec<_>>());
+        matches!(number.as_deref(), Some(['0'..='9' | '¹' | '²' | '³']))
+    });
+    name.contains(':') || name.ends_with(['.', ' ']) || is_port || DEVICES.contains(&&*stem)
+}
 
-    let mut clean = PathBuf::new();
-    for component in rel_path.components() {
+/// Safely join a relative untrusted archive/manifest path under `base`, rejecting
+/// absolute paths, `..` traversal components, and what Windows does not take for a plain name.
+pub fn safe_join(base: &Path, relative: &str) -> CoreResult<PathBuf> {
+    let refused = || CoreError::UnsafePath(relative.to_string());
+    let mut joined = base.to_path_buf();
+    let mut is_empty = true;
+    for component in Path::new(relative).components() {
         match component {
-            Component::Normal(part) => clean.push(part),
+            Component::Normal(part) => {
+                if cfg!(windows) && is_special_on_windows(&part.to_string_lossy()) {
+                    return Err(refused());
+                }
+                joined.push(part);
+                is_empty = false;
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(CoreError::UnsafePath(relative.to_string()));
+                return Err(refused());
             }
         }
     }
-
-    if clean.as_os_str().is_empty() {
-        return Err(CoreError::UnsafePath(relative.to_string()));
+    if is_empty || !joined.starts_with(base) {
+        return Err(refused());
     }
-
-    Ok(base.join(clean))
+    Ok(joined)
 }
 
 /// Atomically write bytes to `target` by flushing a temporary file in the same directory
@@ -274,5 +292,26 @@ mod tests {
         assert!(safe_join(base, "mods/../../escape.jar").is_err());
         assert!(safe_join(base, "/etc/passwd").is_err());
         assert!(safe_join(base, "").is_err());
+    }
+
+    #[test]
+    fn names_with_a_meaning_on_windows_are_refused_there() {
+        let base = Path::new("instances/test/minecraft");
+        for name in [
+            "mods/C:evil.dll",
+            "mods/D:/a.txt",
+            "mods/x.jar:stream",
+            "nul",
+            "config/Aux.json",
+            "config/com1 .txt",
+            "config/lpt¹",
+            "config./a.txt",
+            "config/a ",
+        ] {
+            assert_eq!(safe_join(base, name).is_err(), cfg!(windows), "{name}");
+        }
+        for name in ["config/console.txt", "config/com10", "config/.nul", "config/a b.c.txt"] {
+            assert!(safe_join(base, name).is_ok(), "{name}");
+        }
     }
 }
