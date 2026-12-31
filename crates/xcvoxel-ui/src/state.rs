@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui_kit::SharedString;
@@ -198,19 +199,15 @@ pub struct FinishedTask {
     pub error: Option<String>,
 }
 
-/// Lines of a log. Old ones are dropped once there are very many.
+/// Lines of a log. Old ones are dropped once there are very many. A line keeps its number then.
 #[derive(Debug, Clone, Default)]
 pub struct LogBuffer {
     lines: VecDeque<(LogStream, SharedString)>,
+    /// How many are gone.
+    dropped: usize,
 }
 
 impl LogBuffer {
-    const MAX_LINES: usize = 100_000;
-
-    pub fn push(&mut self, stream: LogStream, line: impl Into<SharedString>) {
-        self.push_with_limit(stream, line, Self::MAX_LINES);
-    }
-
     /// Push a line while honoring a configurable maximum (`0` = unlimited).
     pub fn push_with_limit(
         &mut self,
@@ -223,20 +220,22 @@ impl LogBuffer {
             let excess = self.lines.len().saturating_sub(max_lines);
             let drop = (excess + chunk).min(self.lines.len());
             self.lines.drain(..drop);
+            self.dropped += drop;
         }
         self.lines.push_back((stream, line.into()));
     }
 
-    pub fn len(&self) -> usize {
-        self.lines.len()
+    /// Numbers of the lines that are still there.
+    pub fn numbers(&self) -> Range<usize> {
+        self.dropped..self.dropped + self.lines.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
 
-    pub fn get(&self, index: usize) -> Option<&(LogStream, SharedString)> {
-        self.lines.get(index)
+    pub fn get(&self, number: usize) -> Option<&(LogStream, SharedString)> {
+        self.lines.get(number.checked_sub(self.dropped)?)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(LogStream, SharedString)> {
@@ -1477,13 +1476,18 @@ pub mod tests {
         for i in 0..25 {
             buf.push_with_limit(LogStream::Stdout, format!("line {i}"), 10);
         }
-        assert!(buf.len() <= 10);
-        assert_eq!(buf.get(buf.len() - 1).map(|(_, s)| s.as_ref()), Some("line 24"));
+        assert!(buf.numbers().len() <= 10);
+        assert_eq!(buf.numbers().end, 25);
+        for number in buf.numbers() {
+            let line = buf.get(number).map(|(_, line)| line.to_string());
+            assert_eq!(line, Some(format!("line {number}")));
+        }
+        assert!(buf.get(0).is_none(), "dropped");
 
         let mut unlimited = LogBuffer::default();
         for i in 0..50 {
             unlimited.push_with_limit(LogStream::Stdout, format!("u {i}"), 0);
         }
-        assert_eq!(unlimited.len(), 50);
+        assert_eq!(unlimited.numbers(), 0..50);
     }
 }

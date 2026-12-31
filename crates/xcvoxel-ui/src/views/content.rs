@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 use xcvoxel_app::Launcher;
 use xcvoxel_core::{ContentSort, ContentType, InstanceRecord, LoaderKind, ModUpdateChannel};
-use xcvoxel_instance::content::{ContentProblem, find_problems_for, set_enabled};
+use xcvoxel_instance::content::{ContentProblem, DISABLED_SUFFIX, find_problems_for};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{ContentIndex, ContentItem, ContentKind, TrackedFile};
 use xcvoxel_store::{ContentUpdates, ManualDownload, UpdateCandidate};
@@ -184,15 +184,36 @@ fn matches(item: &ContentItem, query: &str) -> bool {
             .is_some_and(|meta| has(&meta.id) || meta.authors.iter().any(|a| has(a)))
 }
 
+/// Show an item the way it is once it was switched on or off. The next click needs its new path.
+pub fn show_switched(item: &mut ContentItem, on: bool) {
+    let name = enabled_name(&item.file_name);
+    let name = if on { name.to_string() } else { format!("{name}{DISABLED_SUFFIX}") };
+    item.path.set_file_name(&name);
+    (item.file_name, item.enabled) = (name, on);
+}
+
 impl XcVoxelShell {
     /// Switch mods or packs on or off.
-    pub fn switch_content(&mut self, items: Vec<ContentItem>, on: bool, cx: &mut Context<Self>) {
-        let work = move |_| {
-            let mut others = items.iter().filter(|item| item.enabled != on);
-            others.try_for_each(|item| set_enabled(&item.path, on).map(drop))
+    pub fn switch_content(
+        &mut self,
+        id: &str,
+        items: Vec<ContentItem>,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        /// Quick clicks wait for each other, because only one change at a time is possible.
+        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        let Some(inst) = self.state.instance(id).cloned() else {
+            return;
         };
-        backend::run_blocking(cx, work, |shell: &mut Self, result, cx| {
-            shell.state.check(result.map_err(Into::into));
+        let launcher = backend::launcher(cx);
+        let work = async move {
+            let _turn = TURN.lock().await;
+            launcher.switch_content(&inst, items, on).await
+        };
+        backend::run(cx, work, |shell: &mut Self, result, cx| {
+            shell.state.check(result);
             shell.files_changed(cx);
         })
         .detach();
@@ -343,18 +364,20 @@ impl ContentTab {
         state.instance(&self.id)
     }
 
-    /// A running game needs its mods, and so does a search for one that causes a problem.
+    /// A running game needs its files, and a search for the mod that causes a problem its mods.
     fn is_locked(&self, state: &LauncherState) -> bool {
-        let is_needed = state.is_active(&self.id) || state.culprit_searches.contains_key(&self.id);
-        self.kind == ContentKind::Mod && is_needed
+        let is_searching = state.culprit_searches.contains_key(&self.id);
+        state.is_active(&self.id)
+            || state.is_changing(&self.id)
+            || self.kind == ContentKind::Mod && is_searching
     }
 
     fn items(&self) -> &[ContentItem] {
         self.folder.as_ref().map_or(&[], |folder| &folder.items[&self.kind])
     }
 
-    fn marked(&self) -> Vec<ContentItem> {
-        self.items().iter().filter(|item| self.selected.contains(key(item))).cloned().collect()
+    fn marked(&self) -> impl Iterator<Item = &ContentItem> {
+        self.items().iter().filter(|item| self.selected.contains(key(item)))
     }
 
     fn found_updates(&self) -> &[UpdateCandidate] {
@@ -440,12 +463,14 @@ impl ContentTab {
         if let Some(folder) = &mut self.folder {
             for item in folder.items.get_mut(&self.kind).into_iter().flatten() {
                 if items.iter().any(|changed| changed.path == item.path) {
-                    item.enabled = enabled;
+                    show_switched(item, enabled);
                 }
             }
         }
         cx.notify();
-        self.shell.update(cx, |shell, cx| shell.switch_content(items, enabled, cx));
+        self.shell.update(cx, |shell, cx| {
+            shell.switch_content(&self.id, items, enabled, cx);
+        });
     }
 
     fn set_pinned(&mut self, item: &ContentItem, pinned: bool, cx: &mut Context<Self>) {
@@ -618,7 +643,7 @@ impl ContentTab {
             }
             None => match event.keystroke.key.as_str() {
                 "delete" if !self.selected.is_empty() => {
-                    let marked = self.marked();
+                    let marked = self.marked().cloned().collect();
                     self.remove(marked, window, cx);
                 }
                 "escape" if !self.selected.is_empty() => self.selected.clear(),
@@ -700,14 +725,14 @@ impl ContentTab {
                 })
         });
         let export_list = (self.kind == ContentKind::Mod && !self.items().is_empty()).then(|| {
-            let (shell, name, items) =
-                (self.shell.clone(), inst.name.clone(), self.items().to_vec());
+            let name = inst.name.clone();
             button("export-mod-list")
                 .icon(small_icon(IconName::FileText))
                 .tooltip(state.t("content.export_list"))
-                .on_click(move |_, window, cx| {
-                    export_mods::open(&shell, name.clone(), items.clone(), window, cx);
-                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let items = this.items().to_vec();
+                    export_mods::open(&this.shell, name.clone(), items, window, cx);
+                }))
         });
         h_flex()
             .justify_between()
@@ -746,8 +771,7 @@ impl ContentTab {
 
     fn filter_row(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
-        let blocked =
-            state.is_active(&self.id) || state.is_changing(&self.id) || self.is_locked(state);
+        let blocked = self.is_locked(state);
         let updates = self.found_updates();
         let status = match self.updates.get(&self.kind) {
             Some(UpdateCheck::Running(_)) => {
@@ -874,17 +898,16 @@ impl ContentTab {
     /// Replaces the search while rows are marked.
     fn selection_row(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
         let p = state.palette;
-        let (marked, running) = (self.marked(), self.is_locked(state));
-        let updates: Vec<_> =
-            marked.iter().filter_map(|item| self.update_of(item).cloned()).collect();
-        let updated = marked.iter().filter(|item| self.previous_of(item).is_some());
-        let updated: Vec<_> = updated.cloned().collect();
+        let locked = self.is_locked(state);
+        let marked: Vec<_> = self.marked().collect();
+        let has_update = marked.iter().any(|item| self.update_of(item).is_some());
+        let has_previous = marked.iter().any(|item| self.previous_of(item).is_some());
         let button = |id: &'static str, key: &str, icon: IconName| {
             button(id).ghost().icon(small_icon(icon)).label(state.t(key))
         };
         let switch = |on: bool| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                let marked = this.marked();
+                let marked = this.marked().cloned().collect();
                 this.switch(marked, on, cx);
             })
         };
@@ -904,45 +927,49 @@ impl ContentTab {
                     .flex_1()
                     .child(state.tf("content.selected", &[("n", &marked.len().to_string())])),
             )
-            .when(!updates.is_empty(), |row| {
+            .when(has_update, |row| {
                 row.child(
                     button("update-marked", "content.update", IconName::CircleArrowUp)
-                        .disabled(running)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.install_updates(updates.clone(), window, cx);
+                        .disabled(locked)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let updates = this.marked().filter_map(|item| this.update_of(item));
+                            let updates = updates.cloned().collect();
+                            this.install_updates(updates, window, cx);
                         })),
                 )
             })
-            .when(!updated.is_empty(), |row| {
+            .when(has_previous, |row| {
                 row.child(
                     button("go-back-marked", "content.go_back_marked", IconName::Undo2)
-                        .disabled(running)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.shell.update(cx, |shell, cx| {
-                                shell.go_back(&this.id, updated.clone(), cx);
-                            });
+                        .disabled(locked)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let updated =
+                                this.marked().filter(|item| this.previous_of(item).is_some());
+                            let updated = updated.cloned().collect();
+                            this.shell.update(cx, |shell, cx| shell.go_back(&this.id, updated, cx));
                         })),
                 )
             })
             .when(marked.iter().any(|item| !item.enabled), |row| {
                 row.child(
                     button("enable-marked", "content.enable", IconName::Check)
-                        .disabled(running)
+                        .disabled(locked)
                         .on_click(switch(true)),
                 )
             })
             .when(marked.iter().any(|item| item.enabled), |row| {
                 row.child(
                     button("disable-marked", "content.disable", IconName::Ban)
-                        .disabled(running)
+                        .disabled(locked)
                         .on_click(switch(false)),
                 )
             })
             .child(
                 button("delete-marked", "action.delete", IconName::Trash)
-                    .disabled(running)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.remove(marked.clone(), window, cx);
+                    .disabled(locked)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let marked = this.marked().cloned().collect();
+                        this.remove(marked, window, cx);
                     })),
             )
             .into_any_element()
@@ -1048,7 +1075,7 @@ impl ContentTab {
             let files: HashSet<String> = incompatible.into_iter().map(|(_, file)| file).collect();
             let disable = button("disable-incompatible")
                 .label(state.t("content.disable_incompatible"))
-                .disabled(self.is_locked(state) || state.is_changing(&self.id))
+                .disabled(self.is_locked(state))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let to_disable: Vec<_> = this
                         .items()
@@ -1096,7 +1123,7 @@ impl ContentTab {
         if files.is_empty() {
             return None;
         }
-        let blocked = self.is_locked(state) || state.is_changing(&self.id);
+        let blocked = self.is_locked(state);
         let names: Vec<&str> = files
             .iter()
             .map(|f| if f.name.is_empty() { f.file_name.as_str() } else { f.name.as_str() })
@@ -1664,20 +1691,32 @@ impl Render for ContentTab {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_switched_off_file_keeps_its_key() {
-        let item = |file_name: &str| ContentItem {
+    fn item(file_name: &str) -> ContentItem {
+        ContentItem {
             kind: ContentKind::Mod,
             file_name: file_name.into(),
-            path: file_name.into(),
-            enabled: !file_name.ends_with(".disabled"),
+            path: PathBuf::from("mods").join(file_name),
+            enabled: !file_name.ends_with(DISABLED_SUFFIX),
             size: 0,
             modified: 0,
             meta: None,
             pack: None,
             icon: None,
             tracked: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_switched_file_is_found_by_the_next_click() {
+        let mut sodium = item("sodium.jar");
+        for (on, name) in [(false, "sodium.jar.disabled"), (true, "sodium.jar")] {
+            show_switched(&mut sodium, on);
+            assert_eq!(sodium, item(name));
+        }
+    }
+
+    #[test]
+    fn a_switched_off_file_keeps_its_key() {
         assert_eq!(key(&item("sodium.jar")), key(&item("sodium.jar.disabled")));
         assert!(matches(&item("Sodium-0.6.jar"), "sodium"));
         assert!(!matches(&item("Sodium-0.6.jar"), "lithium"));

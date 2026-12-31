@@ -1,11 +1,14 @@
 //! Log of the running game and older log files.
 
+mod rows;
+
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{ElementExt as _, SelectableText, TextSelection};
+use gpui_kit::base::AutoScroll;
+use gpui_kit::base::input::Copy;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
@@ -13,15 +16,18 @@ use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, ListHorizontalSizingBehavior,
-    MouseButton, Pixels, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
-    Window, div, font, point, px, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, HighlightStyle,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollStrategy, SharedString, StyledText, Subscription, Task, TextStyle,
+    UniformListScrollHandle, Window, canvas, div, font, point, px, uniform_list,
 };
 use xcvoxel_app::{Diagnosis, LogToRead};
 use xcvoxel_core::{GraphicsBackend, JvmPreset, Motion};
 use xcvoxel_instance::{ContentKind, LogFile, logs};
-use xcvoxel_launch::{CrashAction, CrashKind, Header, Level, LogStream, scrub_log, share_log};
+use xcvoxel_launch::{CrashAction, CrashKind, Level, LogStream, scrub_log, share_log};
 
+use self::rows::{Filter, Place, Rows, selected_part, word_at};
+use super::content::show_switched;
 use super::diagnosis::{self, Shown};
 use crate::backend;
 use crate::components::{
@@ -38,15 +44,13 @@ use crate::state::{
 /// Older logs offered in the menu.
 const MAX_FILES: usize = 40;
 const LINE_PADDING: f32 = 16.0;
+const LIST_PADDING: f32 = 12.0;
 const LINE_HEIGHT: f32 = 20.0;
 const TEXT_SIZE: f32 = 12.5;
 /// How long a log line jumped to from Diagnosis stays highlighted.
 const HIGHLIGHT_DURATION: Duration = Duration::from_secs(5);
 /// Smooth fade-out at the end of the highlight window.
 const HIGHLIGHT_FADE: Duration = Duration::from_millis(600);
-
-/// A line of the log and the part of it that is shown.
-type Row = (usize, Range<usize>);
 
 /// What the log tab shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +76,15 @@ enum Subject {
     Game(Option<i64>, bool),
 }
 
+/// The mouse button is held down to select text.
+struct Drag {
+    mouse: Point<Pixels>,
+    /// A double click selects words, one more whole lines.
+    clicks: usize,
+    /// Goes on while the mouse is at the edge.
+    scroll: AutoScroll,
+}
+
 pub struct LogTab {
     shell: Entity<XcVoxelShell>,
     id: String,
@@ -86,34 +99,31 @@ pub struct LogTab {
     diagnosis: Option<(Subject, Option<Diagnosis>)>,
     /// Revision of the files the diagnosis is about.
     diagnosed: u64,
+    /// Number of the first line the diagnosis knows.
+    diagnosed_from: usize,
     looking: Option<Task<()>>,
     uses_zgc: bool,
     with_harmless: bool,
     /// Messages below this level are left out.
     level: Level,
-    /// Levels of all lines. Those of a stack trace have the one of their message.
-    levels: Vec<Level>,
     search: Entity<InputState>,
     use_regex: bool,
-    regex_error: Option<String>,
-    /// Keep following the bottom of the live log as new lines arrive.
+    /// Follow the live log. Scrolling up ends it, and scrolling back to the end resumes it.
     auto_scroll: bool,
-    /// What the rows show, for a log with `counted` lines. `None` while each line has its row.
-    rows: Option<Vec<Row>>,
-    /// The widest row, which decides how far the log scrolls sideways.
-    widest: Option<usize>,
-    counted: usize,
-    /// Characters in a row while long lines are broken.
-    columns: Option<usize>,
-    /// Height of the window the rows were counted for.
-    height: Pixels,
+    rows: Rows,
+    row_height: Pixels,
+    /// Where the list was scrolled to when it was drawn the last time.
+    offset: Option<Pixels>,
     /// Line to show once the rows are counted.
     wanted_line: Option<usize>,
+    /// Selected text. It is empty after a click.
+    selected: Option<Range<Place>>,
+    /// Where the selection began.
+    origin: Range<Place>,
+    drag: Option<Drag>,
     /// Line jumped to from Diagnosis and when its temporary highlight started.
     highlighted: Option<(usize, Instant)>,
     highlight_timer: Option<Task<()>>,
-    /// Clear any active window text selection on the next frame (e.g. after switching logs).
-    clear_selection: bool,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     scan: Option<Task<()>>,
@@ -130,15 +140,11 @@ impl LogTab {
     ) -> Self {
         let placeholder = shell.read(cx).state.t("log.search");
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let subscription = cx.subscribe(&search, |this, _, event, cx| {
+        let subscription = cx.subscribe(&search, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
-                this.counted = 0;
-                this.clear_selection = true;
                 cx.notify();
             }
         });
-        let scroll = UniformListScrollHandle::new();
-        scroll.scroll_to_bottom();
         Self {
             shell,
             id,
@@ -149,26 +155,25 @@ impl LogTab {
             view: None,
             diagnosis: None,
             diagnosed: 0,
+            diagnosed_from: 0,
             looking: None,
             uses_zgc: false,
             with_harmless: false,
             level: Level::Info,
-            levels: Vec::new(),
             search,
             use_regex: false,
-            regex_error: None,
             auto_scroll: true,
-            rows: None,
-            widest: None,
-            counted: 0,
-            columns: None,
-            height: px(0.0),
+            rows: Rows::default(),
+            row_height: u(LINE_HEIGHT).to_pixels(window.rem_size()),
+            offset: None,
             wanted_line: None,
+            selected: None,
+            origin: Range::default(),
+            drag: None,
             highlighted: None,
             highlight_timer: None,
-            clear_selection: false,
             focus: cx.focus_handle(),
-            scroll,
+            scroll: UniformListScrollHandle::new(),
             scan: None,
             reading: None,
             _subscription: subscription,
@@ -176,9 +181,6 @@ impl LogTab {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.clear_selection) {
-            TextSelection::clear(window, cx);
-        }
         let wanted = self.shell.update(cx, |shell, _| shell.state.focus_request.take());
         if wanted == Some(FocusTarget::Search) {
             self.search.update(cx, |search, cx| search.focus(window, cx));
@@ -198,9 +200,9 @@ impl LogTab {
             }
         }
         self.follow(cx);
-        self.count_rows(window, cx);
-        if self.view(cx) == View::Diagnosis {
-            self.diagnose(cx);
+        match self.view(cx) {
+            View::Text => self.count_rows(window, cx),
+            View::Diagnosis => self.diagnose(cx),
         }
     }
 
@@ -242,6 +244,7 @@ impl LogTab {
             started_at: run.and_then(|run| run.started_at),
             crashed: run.is_some_and(InstanceRunState::crashed),
         };
+        let from = log.numbers().start;
         self.diagnosed = state.files_revision;
         let options = self.shell.update(cx, |shell, _| shell.state.game_options(&self.id));
         self.uses_zgc = options.arguments.preset == JvmPreset::GenerationalZgc;
@@ -250,9 +253,10 @@ impl LogTab {
         }
         let launcher = backend::launcher(cx);
         let work = async move { launcher.diagnose(&inst, to_read).await };
-        self.looking = Some(backend::run(cx, work, |this, result, _| {
+        self.looking = Some(backend::run(cx, work, move |this, result, _| {
             if let (Some((_, found)), Ok(new)) = (&mut this.diagnosis, result) {
                 *found = Some(new);
+                this.diagnosed_from = from;
             }
         }));
     }
@@ -261,24 +265,33 @@ impl LogTab {
         matches!(self.diagnosis, Some((Subject::Game(_, true), _)))
     }
 
+    /// Switch the mod of a suspect on or off.
+    pub fn switch_suspect(&mut self, ix: usize, on: bool, cx: &mut Context<Self>) {
+        let found = self.diagnosis.as_mut().and_then(|(_, found)| found.as_mut());
+        let Some(item) = found.and_then(|found| found.suspects.get_mut(ix)?.item.as_mut()) else {
+            return;
+        };
+        let items = vec![item.clone()];
+        show_switched(item, on);
+        self.shell.update(cx, |shell, cx| shell.switch_content(&self.id, items, on, cx));
+        cx.notify();
+    }
+
     pub fn toggle_harmless(&mut self, cx: &mut Context<Self>) {
         self.with_harmless = !self.with_harmless;
         cx.notify();
     }
 
-    /// Show a line of the log in its text and highlight it for 5 seconds.
+    /// Show a line the diagnosis talks about in the text of the log and highlight it for 5 seconds.
     pub fn show_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.view = Some(View::Text);
         self.level = Level::Info;
         if !self.search.read(cx).value().is_empty() {
             self.search.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        if self.open.is_none() {
-            self.auto_scroll = false;
-        }
-        self.counted = 0;
+        let line = self.diagnosed_from + line;
         self.wanted_line = Some(line);
-        self.clear_selection = true;
+        self.selected = None;
         let started = Instant::now();
         self.highlighted = Some((line, started));
         let animate_fade = self.shell.read(cx).state.config.motion != Motion::None;
@@ -326,75 +339,183 @@ impl LogTab {
 
     /// Follow new lines, and keep the search result and broken lines up to date.
     fn count_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_query = self.search.read(cx).value().trim().to_string();
         let state = &self.shell.read(cx).state;
-        let columns = state.config.wrap_logs.then(|| columns(window, cx));
+        let filter = Filter {
+            query: self.search.read(cx).value().trim().to_string(),
+            use_regex: self.use_regex,
+            level: self.level,
+            columns: state.config.wrap_logs.then(|| columns(window, cx)),
+        };
         let Some(log) = shown_log(&self.open, state, &self.id) else {
             return;
         };
-        let height = window.viewport_size().height;
-        let is_same_height = std::mem::replace(&mut self.height, height) == height;
-        if log.len() == self.counted && columns == self.columns && is_same_height {
-            return;
-        }
         // The scroll handle still describes the last drawn state.
-        let handle = self.scroll.0.borrow().base_handle.clone();
-        let offset = handle.offset();
-        let top_row = (-offset.y / u(LINE_HEIGHT).to_pixels(window.rem_size())).max(0.0) as usize;
-        let top_line = self.rows.as_ref().and_then(|rows| Some(rows.get(top_row)?.0));
-
-        self.counted = log.len();
-        // Usually there are only more lines than before.
-        self.levels.truncate(if log.len() < self.levels.len() { 0 } else { usize::MAX });
-        for (stream, line) in log.iter().skip(self.levels.len()) {
-            let before = self.levels.last().copied().unwrap_or_default();
-            self.levels.push(match (stream, Header::parse(line)) {
-                (LogStream::Launcher, _) => Level::Info,
-                (_, Some(header)) => header.level,
-                (LogStream::Stderr, None) => Level::Error,
-                (LogStream::Stdout, None) => before,
-            });
-        }
-        let (matcher, regex_err) = build_matcher(&raw_query, self.use_regex);
-        self.regex_error = regex_err;
-        let is_whole = matcher.matches_all() && self.level == Level::Info;
-        self.rows = (!is_whole || columns.is_some()).then(|| {
-            let lines = log.iter().zip(&self.levels).enumerate();
-            let lines = lines.filter(|(_, (_, level))| **level >= self.level);
-            let lines = lines.map(|(ix, ((_, line), _))| (ix, line));
-            let found = lines.filter(|(_, line)| matcher.is_match(line));
-            let columns = columns.unwrap_or(usize::MAX);
-            found.flat_map(|(ix, line)| pieces(line, columns).map(move |part| (ix, part))).collect()
-        });
-        self.widest = match &self.rows {
-            Some(rows) => (0..rows.len()).max_by_key(|ix| rows[*ix].1.len()),
-            None => (0..log.len()).max_by_key(|ix| log.get(*ix).map(|(_, line)| line.len())),
+        let (list, drawn) = {
+            let scroll = self.scroll.0.borrow();
+            (scroll.base_handle.clone(), scroll.last_item_size)
         };
-        if std::mem::replace(&mut self.columns, columns) != columns {
-            // Stay at the same line. Broken lines end at the edge of the window.
-            handle.set_offset(point(px(0.0), offset.y));
-            let line = top_line.unwrap_or(top_row);
-            let row = self.rows.as_ref().map_or(line, |rows| rows.partition_point(|r| r.0 < line));
-            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
+        if let Some(drawn) = drawn.filter(|_| self.rows.len() > 0) {
+            self.row_height = drawn.contents.height / self.rows.len() as f32;
         }
+        let mut offset = list.offset();
+        if let Some(before) = self.offset {
+            let is_at_end = offset.y <= px(1.0) - list.max_offset().y;
+            if offset.y < before && is_at_end {
+                self.auto_scroll = true;
+            } else if offset.y > before && !is_at_end {
+                self.auto_scroll = false;
+            }
+        }
+        let top = self.rows.get((-offset.y / self.row_height).max(0.0) as usize);
+
+        if !self.rows.knows(log) {
+            (self.selected, self.drag) = (None, None);
+            self.auto_scroll = true;
+        }
+        let is_other_width = filter.columns != self.rows.columns();
+        let gone = self.rows.update(log, filter);
+        if is_other_width {
+            // Stay at the same line. Broken lines end at the edge of the window.
+            offset.x = px(0.0);
+            if let Some((line, _)) = top {
+                self.scroll.scroll_to_item_strict(self.rows.row_of(line), ScrollStrategy::Top);
+            }
+        } else if !self.auto_scroll || self.open.is_some() {
+            offset.y = (offset.y + self.row_height * gone).min(px(0.0));
+        }
+        list.set_offset(offset);
+        self.offset = Some(offset.y);
         if let Some(line) = self.wanted_line.take() {
-            let row = self.rows.as_ref().map_or(line, |rows| rows.partition_point(|r| r.0 < line));
-            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
-        } else if self.auto_scroll && self.open.is_none() {
+            self.auto_scroll = false;
+            self.scroll.scroll_to_item(self.rows.row_of(line), ScrollStrategy::Center);
+            // This is not the user who scrolls.
+            self.offset = None;
+        } else if self.auto_scroll && self.open.is_none() && self.drag.is_none() {
             self.scroll.scroll_to_bottom();
+        }
+        self.extend_selection(window, cx);
+    }
+
+    // ---- Selected text ----------------------------------------------------------------------
+
+    /// The place in the text that is closest to the mouse.
+    fn place_at(&self, mouse: Point<Pixels>, window: &Window, cx: &App) -> Option<Place> {
+        let log = shown_log(&self.open, &self.shell.read(cx).state, &self.id)?;
+        let list = self.scroll.0.borrow().base_handle.clone();
+        let (bounds, rem) = (list.bounds(), window.rem_size());
+        let padding = point(u(LINE_PADDING).to_pixels(rem), u(LIST_PADDING).to_pixels(rem));
+        let mouse = point(mouse.x, mouse.y.clamp(bounds.top(), bounds.bottom()));
+        let mouse = mouse - bounds.origin - list.offset() - padding;
+        let row = (mouse.y / self.row_height).max(0.0) as usize;
+        let (line, part) = self.rows.get(row.min(self.rows.len().checked_sub(1)?))?;
+        let text = shown_part(&log.get(line)?.1, &part);
+        let style =
+            TextStyle { font_family: cx.theme().mono_font_family.clone(), ..TextStyle::default() };
+        let runs = [style.to_run(text.len())];
+        let size = u(TEXT_SIZE).to_pixels(rem);
+        let shaped = window.text_system().shape_line(text, size, &runs, None);
+        Some(Place { line, at: part.start + shaped.closest_index_for_x(mouse.x) })
+    }
+
+    /// What a number of clicks at a place selects.
+    fn clicked(&self, place: Place, clicks: usize, cx: &App) -> Range<Place> {
+        let log = shown_log(&self.open, &self.shell.read(cx).state, &self.id);
+        let line = log.and_then(|log| log.get(place.line)).map_or("", |(_, line)| line.as_ref());
+        let part = match clicks {
+            0 | 1 => return place..place,
+            2 => word_at(line, place.at),
+            _ => 0..line.len(),
+        };
+        Place { at: part.start, ..place }..Place { at: part.end, ..place }
+    }
+
+    fn start_selection(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        let (mouse, clicks) = (event.position, event.click_count);
+        let Some(place) = self.place_at(mouse, window, cx) else {
+            return;
+        };
+        if self.selected.is_none() || !event.modifiers.shift {
+            self.origin = self.clicked(place, clicks, cx);
+        }
+        self.drag = Some(Drag { mouse, clicks, scroll: AutoScroll::default() });
+        cx.notify();
+    }
+
+    fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(drag) = self.drag.as_mut().filter(|_| event.dragging()) else {
+            self.drag = None;
+            return;
+        };
+        drag.mouse = event.position;
+        let bounds = self.scroll.0.borrow().base_handle.bounds();
+        let speed = AutoScroll::compute_delta(event.position.y, bounds);
+        drag.scroll.set(speed, cx, |way, this: &mut Self, cx| {
+            let list = this.scroll.0.borrow().base_handle.clone();
+            let offset = list.offset();
+            let y = (offset.y - way).clamp(-list.max_offset().y, px(0.0));
+            list.set_offset(point(offset.x, y));
+            cx.notify();
+        });
+    }
+
+    /// Up to the mouse. The text may move below it.
+    fn extend_selection(&mut self, window: &Window, cx: &App) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        if let Some(place) = self.place_at(drag.mouse, window, cx) {
+            let here = self.clicked(place, drag.clicks, cx);
+            let origin = &self.origin;
+            self.selected = Some(origin.start.min(here.start)..origin.end.max(here.end));
         }
     }
 
+    /// Selected text can be longer than what is on the screen.
+    fn selected_text(&self, cx: &App) -> Option<String> {
+        let selected = self.selected.as_ref().filter(|selected| !selected.is_empty())?;
+        let log = shown_log(&self.open, &self.shell.read(cx).state, &self.id)?;
+        Some(self.rows.text(log, selected)).filter(|text| !text.is_empty())
+    }
+
+    /// Hears about the mouse wherever it is.
+    fn drag_listener(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let this = cx.entity();
+        self.drag.is_some().then(|| {
+            let listen = move |window: &mut Window| {
+                let for_release = this.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() {
+                        this.update(cx, |this, cx| this.drag_to(event, cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase.capture() {
+                        for_release.update(cx, |this, cx| {
+                            this.drag = None;
+                            cx.notify();
+                        });
+                    }
+                });
+            };
+            canvas(|_, _, _| {}, move |_, _, window, _| listen(window)).absolute().size_0()
+        })
+    }
+
     fn show(&mut self, file: Option<LogFile>, cx: &mut Context<Self>) {
-        self.counted = 0;
-        self.levels.clear();
+        self.rows = Rows::default();
+        self.offset = None;
         self.view = None;
         self.highlighted = None;
         self.highlight_timer = None;
-        self.clear_selection = true;
         let Some(file) = file else {
             (self.open, self.reading) = (None, None);
-            self.scroll.scroll_to_bottom();
             cx.notify();
             return;
         };
@@ -405,14 +526,13 @@ impl LogTab {
                 text.map(|text| {
                     let mut lines = LogBuffer::default();
                     for line in text.lines() {
-                        lines.push(LogStream::Stdout, line.to_string());
+                        lines.push_with_limit(LogStream::Stdout, line.to_string(), 0);
                     }
                     (file, lines)
                 })
             },
             |this, result, cx| {
-                this.counted = 0;
-                this.levels.clear();
+                this.rows = Rows::default();
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 match result {
                     Ok(open) => this.open = Some(open),
@@ -521,8 +641,6 @@ impl LogTab {
             move |ix, _, cx| {
                 for_level.update(cx, |this, cx| {
                     this.level = LEVELS[ix].0;
-                    this.counted = 0;
-                    this.clear_selection = true;
                     this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 });
@@ -549,19 +667,18 @@ impl LogTab {
                 let search = Input::new(&self.search)
                     .prefix(small_icon(IconName::Search).text_color(p.text_muted))
                     .cleanable(true);
-                let regex_tip = match &self.regex_error {
+                let regex_tip = match &self.rows.regex_error {
                     Some(err) => state.tf("log.regex_invalid", &[("error", err)]),
                     None => state.t("log.regex"),
                 };
                 let regex_btn = icon_button("log-regex", regex_tip, IconName::Regex, p)
                     .aria_selected(self.use_regex)
-                    .when(self.regex_error.is_some(), |el| el.text_color(p.status_danger))
-                    .when(self.use_regex && self.regex_error.is_none(), |el| {
+                    .when(self.rows.regex_error.is_some(), |el| el.text_color(p.status_danger))
+                    .when(self.use_regex && self.rows.regex_error.is_none(), |el| {
                         el.text_color(p.accent_aqua)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.use_regex = !this.use_regex;
-                        this.counted = 0;
                         cx.notify();
                     }));
                 let search = h_flex()
@@ -588,9 +705,6 @@ impl LogTab {
                         .when(auto_scroll, |el| el.text_color(p.accent_aqua))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.auto_scroll = !this.auto_scroll;
-                            if this.auto_scroll {
-                                this.scroll.scroll_to_bottom();
-                            }
                             cx.notify();
                         })),
                     )
@@ -636,10 +750,10 @@ impl LogTab {
             })
     }
 
-    fn lines(&self, log: &LogBuffer, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn lines(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         uniform_list(
             "log-lines",
-            self.rows.as_ref().map_or(log.len(), Vec::len),
+            self.rows.len(),
             cx.processor(|this, range: Range<usize>, _, cx| {
                 let state = &this.shell.read(cx).state;
                 let p = state.palette;
@@ -652,33 +766,33 @@ impl LogTab {
                     .map(|(line, started)| (line, highlight_strength(started, fade)))
                     .filter(|(_, strength)| *strength > 0.0);
                 let row = |row: usize| {
-                    let (ix, part) = match &this.rows {
-                        Some(rows) => rows.get(row).cloned()?,
-                        None => (row, 0..usize::MAX),
-                    };
-                    let (stream, line) = log.get(ix)?;
-                    let level = this.levels.get(ix).copied();
+                    let (number, part) = this.rows.get(row)?;
+                    let (stream, line) = log.get(number)?;
+                    let level = this.rows.level(number);
                     let color = match (stream, level) {
                         (LogStream::Launcher, _) => p.accent_aqua,
-                        (_, Some(Level::Error)) => p.status_danger,
-                        (_, Some(Level::Warning)) => p.status_warn,
-                        (_, Some(Level::Info) | None) => p.text_secondary,
+                        (_, Level::Error) => p.status_danger,
+                        (_, Level::Warning) => p.status_warn,
+                        (_, Level::Info) => p.text_secondary,
                     };
                     let bar_color = match (stream, level) {
                         (LogStream::Launcher, _) => p.accent_aqua,
-                        (_, Some(Level::Error)) => p.status_danger,
-                        (_, Some(Level::Warning)) => p.status_warn,
-                        (_, Some(Level::Info) | None) => p.accent_aqua,
+                        (_, Level::Error) => p.status_danger,
+                        (_, Level::Warning) => p.status_warn,
+                        (_, Level::Info) => p.accent_aqua,
                     };
-                    // `None` for lines that are shown as a whole.
-                    let text: SharedString = line
-                        .get(part)
-                        .map(|part| part.to_string().into())
-                        .unwrap_or_else(|| line.clone());
-                    let strength = highlight.filter(|(target, _)| *target == ix).map(|(_, s)| s);
-                    let selectable = SelectableText::new(("log-row", row), text)
-                        .document_order(row as u64)
-                        .selection_color(p.accent_aqua.alpha(0.32));
+                    let strength = highlight.filter(|(target, _)| *target == number);
+                    let strength = strength.map(|(_, strength)| strength);
+                    let text = shown_part(line, &part);
+                    let marked = this.selected.as_ref().map(|selected| {
+                        let marked = selected_part(selected, number, line.len());
+                        let within = |at: usize| at.clamp(part.start, part.start + text.len());
+                        within(marked.start) - part.start..within(marked.end) - part.start
+                    });
+                    let marked = marked.filter(|marked| !marked.is_empty()).map(|marked| {
+                        let color = Some(p.accent_aqua.alpha(0.32));
+                        (marked, HighlightStyle { background_color: color, ..Default::default() })
+                    });
                     let el = div()
                         .relative()
                         .px(u(LINE_PADDING))
@@ -697,34 +811,32 @@ impl LogTab {
                                     .bg(bar_color.alpha(0.95 * s)),
                             )
                         })
-                        .child(selectable);
+                        .child(StyledText::new(text).with_highlights(marked));
                     Some(el)
                 };
                 range.filter_map(row).collect()
             }),
         )
         .track_scroll(&self.scroll)
-        .with_horizontal_sizing_behavior(match self.columns {
+        .with_horizontal_sizing_behavior(match self.rows.columns() {
             Some(_) => ListHorizontalSizingBehavior::FitList,
             None => ListHorizontalSizingBehavior::Unconstrained,
         })
-        .with_width_from_item(self.widest)
+        .with_width_from_item(self.rows.widest())
         .cursor_text()
         .size_full()
-        .py(u(12.0))
+        .py(u(LIST_PADDING))
     }
 
     fn log_context_menu(&self, cx: &Context<Self>) -> Menu {
         let (shell, log_tab) = (self.shell.clone(), cx.entity());
-        Menu::new(move |menu, window, cx| {
-            let selected = TextSelection::selected_text(window, cx);
-            let has_selection = !selected.trim().is_empty();
+        Menu::new(move |menu, _, cx| {
+            let selected = log_tab.read(cx).selected_text(cx);
             let state = &shell.read(cx).state;
             let copy_label = state.t("action.copy");
             let copy_all_label = state.t("log.copy_all");
             let (shell_copy, tab_all) = (shell.clone(), log_tab.clone());
-            menu.when(has_selection, |menu| {
-                let selected = selected.clone();
+            menu.when_some(selected, |menu, selected| {
                 menu.item(
                     MenuItem::new(copy_label.clone()).icon(small_icon(IconName::Copy)).on_click(
                         move |_, _, cx| {
@@ -767,38 +879,9 @@ fn highlight_strength_at(elapsed: Duration, fade: bool) -> f32 {
     (1.0 - t.clamp(0.0, 1.0)).powi(2)
 }
 
-enum LogMatcher {
-    All,
-    Plain(String),
-    Regex(regex::Regex),
-}
-
-impl LogMatcher {
-    fn matches_all(&self) -> bool {
-        matches!(self, Self::All)
-    }
-
-    fn is_match(&self, line: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Plain(needle) => line.to_lowercase().contains(needle),
-            Self::Regex(re) => re.is_match(line),
-        }
-    }
-}
-
-fn build_matcher(query: &str, use_regex: bool) -> (LogMatcher, Option<String>) {
-    if query.is_empty() {
-        return (LogMatcher::All, None);
-    }
-    if use_regex {
-        match regex::RegexBuilder::new(query).case_insensitive(true).size_limit(1 << 20).build() {
-            Ok(re) => (LogMatcher::Regex(re), None),
-            Err(err) => (LogMatcher::All, Some(err.to_string())),
-        }
-    } else {
-        (LogMatcher::Plain(query.to_lowercase()), None)
-    }
+/// `part` can end after the line, if all of it is shown.
+fn shown_part(line: &SharedString, part: &Range<usize>) -> SharedString {
+    line.get(part.clone()).map_or_else(|| line.clone(), |part| part.to_string().into())
 }
 
 /// Characters that fit next to each other into the window.
@@ -809,22 +892,6 @@ fn columns(window: &Window, cx: &App) -> usize {
     let fit = u(page_width(window) - 2.0 * LINE_PADDING).to_pixels(rem) / character;
     // Many lines start with a tab, which is as wide as four characters.
     (fit as usize).max(20) - 3
-}
-
-/// Cut a line into pieces of at most `columns` characters, between words where possible.
-fn pieces(line: &str, columns: usize) -> impl Iterator<Item = Range<usize>> {
-    let mut next = Some(0);
-    std::iter::from_fn(move || {
-        let start = next?;
-        let rest = &line[start..];
-        // Most lines are short, so there is no need to count their characters.
-        let too_long = (rest.len() > columns).then(|| rest.char_indices().nth(columns)).flatten();
-        next = too_long.map(|(fits, _)| {
-            let space = rest[..fits].rfind(' ').filter(|at| *at > fits / 2);
-            start + space.map_or(fits, |at| at + 1)
-        });
-        Some(start..next.unwrap_or(line.len()))
-    })
 }
 
 fn shown_log<'a>(
@@ -862,15 +929,15 @@ impl Render for LogTab {
                 }
                 _ => skeleton::text(p),
             },
-            Some(log) => {
+            Some(_) => {
                 let menu = self.log_context_menu(cx);
                 let box_el = div()
                     .id("log-box")
                     .track_focus(&self.focus)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
-                    )
+                    .on_action(cx.listener(|this, _: &Copy, _, cx| match this.selected_text(cx) {
+                        Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                        None => cx.propagate(),
+                    }))
                     .relative()
                     .size_full()
                     .rounded(p.radius_md)
@@ -882,9 +949,10 @@ impl Render for LogTab {
                     .child(
                         div()
                             .size_full()
-                            .child(self.lines(log, cx))
-                            .contain_text_selection("log-selection"),
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_selection))
+                            .child(self.lines(cx)),
                     )
+                    .children(self.drag_listener(cx))
                     .list_scrollbar(&self.scroll, ScrollbarAxis::Both);
                 menu.on(box_el).into_any_element()
             }
@@ -1031,36 +1099,6 @@ impl XcVoxelShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn long_lines_are_broken_between_words() {
-        let cut = |line: &str, columns| -> Vec<String> {
-            pieces(line, columns).map(|part| line[part].to_string()).collect()
-        };
-        assert_eq!(cut("", 5), [""]);
-        assert_eq!(cut("short", 5), ["short"]);
-        assert_eq!(cut("one two three", 9), ["one two ", "three"]);
-        // Not after the first few characters, and never inside one.
-        assert_eq!(cut("at com.example.Game", 9), ["at com.ex", "ample.Gam", "e"]);
-        assert_eq!(cut("äöüäöü", 4), ["äöüä", "öü"]);
-    }
-
-    #[test]
-    fn regex_and_plain_log_matchers_handle_valid_and_invalid_patterns() {
-        let (plain, err) = build_matcher("ERROR", false);
-        assert!(err.is_none());
-        assert!(plain.is_match("[main/error] boom"));
-        assert!(!plain.is_match("[main/info] ok"));
-
-        let (re, err) = build_matcher(r"chunk\s+\d+", true);
-        assert!(err.is_none());
-        assert!(re.is_match("Loaded CHUNK 42"));
-        assert!(!re.is_match("Loaded chunk abc"));
-
-        let (bad, err) = build_matcher(r"[unclosed", true);
-        assert!(err.is_some());
-        assert!(bad.matches_all());
-    }
 
     #[test]
     fn diagnosis_jump_highlight_holds_then_fades_over_five_seconds() {
