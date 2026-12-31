@@ -4,6 +4,63 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-31
+
+Fixes for everything a review of the whole program found. **Update if you use 0.1.1**, above all before you update a modpack or sync between computers.
+
+> [!IMPORTANT]
+> Device sync works in a new way. The first sync upgrades your sync folder, and 0.1.1 cannot use it afterwards, so update XCVoxel on every computer that syncs. Generated passphrases are stronger now: make a new sync folder if you want one.
+
+### Your files are safe
+- Device sync no longer deletes or reverts files after a restart, after something was deselected, or while a conflict is open. Worlds are synced as a whole, instances wait until their game is closed, and an instance that was deleted on another computer only goes here after you agree.
+- Updating a modpack never deletes or overwrites your worlds, screenshots, server list or own mods, also after an import from Prism Launcher. Mods you updated yourself are no longer doubled, and files fetched in the browser stay.
+- Installing a modpack can no longer change mods or configuration of other instances.
+- Cancelling "Reset world" during its backup leaves the world alone. A reset keeps the game rules, and a new End has its dragon again.
+- An instance is protected while its game runs or something changes it, no matter whether the window, the command line or an AI assistant does that, and also if the program that started the game is gone.
+- Shared settings no longer reset the controls of new instances, keep a copy of files they replace, and leave an instance's own packs alone.
+- Installing never overwrites another file of the same name.
+
+### Security
+- Archives cannot write outside of their folder on Windows.
+- Encrypted sync folders cannot be switched to unencrypted from outside, and "Encrypt" needs a passphrase.
+- AI assistants can only set harmless Java and game options and only install modpacks from stores or local files. Logs they read contain no tokens, user names or addresses.
+- A new store can no longer replace another one or get its key. Keys of Solder stores are no longer saved in the cache, and each screenshot service has a key of its own.
+- Downloads never switch from an encrypted to an unencrypted connection.
+- Updated D-Bus libraries on Linux.
+
+### Mods & Stores
+- Mods and updates whose file is really made for another Minecraft version or loader are left out, and you are told why.
+- Updates that would break another mod are held back reliably. Dependencies from another store are no longer installed twice.
+- "Install missing" finds the right mod, for example Fabric Language Kotlin, and switches on what was only disabled.
+- Mods for several loaders are checked for the loader you use, and version ranges of Forge and NeoForge are read correctly.
+- Modpacks from GitHub can be installed, and CurseForge projects show up to 500 files instead of 50.
+- Infinite scroll stops when a store fails and offers "Try again". "Hide installed items" fills its pages. The filter for release types only appears where it works.
+- Optional files of modpacks that you tick are switched on.
+- The import from the Minecraft Launcher finds "Latest release", Microsoft Store and old Forge profiles. Linked folders are copied when instances are imported.
+
+### Sign-in, Network & Updates
+- Starting an instance with its own account no longer changes the active account. An expired sign-in is explained and leads to the accounts.
+- Games also start while Microsoft's servers have problems, and signing in with a code survives short interruptions.
+- The proxy is used for updates and WebDAV too, "System" follows Windows and macOS, and addresses on this computer never go through it.
+- A downloaded update stays when the window is closed, waits until games and other work are done, and on Linux never replaces the AppImage of another program. The Windows installer only closes the XCVoxel it replaces.
+
+### Window & Log
+- Downloads and other jobs go on while the window is closed, and their result is there when it opens again.
+- "Hide XCVoxel" in the tray no longer ends the launcher, "Quit" asks if something is unfinished, and "Always minimize to tray" no longer ends after a game.
+- Lines of the log can be selected and copied, also more than fit on the screen, and a line the diagnosis leads to is highlighted.
+- The live log stays where you scrolled to. Long logs stay fast with a filter or line wrap, and very large log files show their end, where the crash is.
+- Starting large modpacks no longer slows the window down with every line of the log.
+- "Change version" no longer jumps to the newest Minecraft, warns before worlds are converted, and switches off components made for the old version.
+- Pictures and skins that could not be loaded appear once the connection is back, and large screenshots no longer stay in memory.
+- Pages no longer load again and again while you browse stores.
+
+### Games & Java
+- An instance is free as soon as its game ends, even if a command still runs afterwards, and a start can also be cancelled during the sign-in.
+- "Automatic" keeps the graphics API you chose in the game. "Repair" also builds the files of Forge and NeoForge again.
+- Looking for Java opens no console window, cannot hang, and picks the newest version correctly.
+- Minecraft 1.12.2 and older no longer get a wrong Java option on macOS.
+- XCVoxel starts even if its settings are damaged or come from a newer version, and says why if it cannot start.
+
 ## [0.1.1] - 2026-12-30
 
 ### Fixed & Improved

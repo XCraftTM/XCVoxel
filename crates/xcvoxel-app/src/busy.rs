@@ -79,7 +79,15 @@ impl Launcher {
         instance_id: &str,
         work: impl FnOnce(&Self, &dyn Fn() -> bool) -> AppResult<T> + Send + 'static,
     ) -> AppResult<T> {
-        let guard = self.hold(instance_id)?;
+        self.change_held(self.hold(instance_id)?, work).await
+    }
+
+    /// Like [`Self::change`], for an instance that is held already.
+    pub(crate) async fn change_held<T: Send + 'static>(
+        &self,
+        guard: InstanceGuard,
+        work: impl FnOnce(&Self, &dyn Fn() -> bool) -> AppResult<T> + Send + 'static,
+    ) -> AppResult<T> {
         let launcher = self.clone();
         blocking_while_wanted(move |is_wanted| {
             let _guard = guard;

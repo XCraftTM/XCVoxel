@@ -368,10 +368,9 @@ impl ContentTab {
 
     /// A running game needs its files, and a search for the mod that causes a problem its mods.
     fn is_locked(&self, state: &LauncherState) -> bool {
-        let is_searching = state.culprit_searches.contains_key(&self.id);
-        state.is_active(&self.id)
-            || state.is_changing(&self.id)
-            || self.kind == ContentKind::Mod && is_searching
+        let is_needed = state.is_active(&self.id) || state.culprit_searches.contains_key(&self.id);
+        // The game can load packs again while it runs.
+        state.is_changing(&self.id) || self.kind == ContentKind::Mod && is_needed
     }
 
     fn items(&self) -> &[ContentItem] {

@@ -38,17 +38,17 @@ To play, sign in with a Microsoft account that owns Minecraft: Java Edition (via
 
 ## Install
 
-Quick downloads for the latest release (**v0.1.1**) — or browse all packages and checksums ([`SHA256SUMS.txt`](https://github.com/XCraftTM/XCVoxel/releases/latest/download/SHA256SUMS.txt)) on the [releases page](https://github.com/XCraftTM/XCVoxel/releases/latest):
+Quick downloads for the latest release (**v0.1.2**) — or browse all packages and checksums ([`SHA256SUMS.txt`](https://github.com/XCraftTM/XCVoxel/releases/latest/download/SHA256SUMS.txt)) on the [releases page](https://github.com/XCraftTM/XCVoxel/releases/latest):
 
 | Platform | Architecture | Download | Auto-updates |
 | :--- | :--- | :--- | :---: |
-| **Windows** (Installer) | x64 / ARM64 | [x64 (.exe)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_x64-setup.exe) · [ARM64 (.exe)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_arm64-setup.exe) | Yes |
-| **Windows** (Portable) | x64 / ARM64 | [x64 (.zip)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_x64_portable.zip) · [ARM64 (.zip)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_arm64_portable.zip) | Yes |
-| **macOS** (12+) | Universal (Apple Silicon & Intel) | [Universal (.dmg)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/XCVoxel_0.1.1_universal.dmg) | Yes |
-| **Linux** (AppImage) | x86_64 / ARM64 | [x86_64 (.AppImage)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_x86_64.AppImage) · [ARM64 (.AppImage)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_aarch64.AppImage) | Yes |
-| **Linux** (Flatpak) | x86_64 / ARM64 | [x86_64 (.flatpak)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_x86_64.flatpak) · [ARM64 (.flatpak)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_aarch64.flatpak) | Manual |
-| **Linux** (Debian / Ubuntu) | amd64 / arm64 | [amd64 (.deb)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_amd64.deb) · [arm64 (.deb)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.1_arm64.deb) | Manual |
-| **Linux** (Fedora / openSUSE) | x86_64 / aarch64 | [x86_64 (.rpm)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel-0.1.1-1.x86_64.rpm) · [aarch64 (.rpm)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel-0.1.1-1.aarch64.rpm) | Manual |
+| **Windows** (Installer) | x64 / ARM64 | [x64 (.exe)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_x64-setup.exe) · [ARM64 (.exe)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_arm64-setup.exe) | Yes |
+| **Windows** (Portable) | x64 / ARM64 | [x64 (.zip)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_x64_portable.zip) · [ARM64 (.zip)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_arm64_portable.zip) | Yes |
+| **macOS** (12+) | Universal (Apple Silicon & Intel) | [Universal (.dmg)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/XCVoxel_0.1.2_universal.dmg) | Yes |
+| **Linux** (AppImage) | x86_64 / ARM64 | [x86_64 (.AppImage)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_x86_64.AppImage) · [ARM64 (.AppImage)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_aarch64.AppImage) | Yes |
+| **Linux** (Flatpak) | x86_64 / ARM64 | [x86_64 (.flatpak)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_x86_64.flatpak) · [ARM64 (.flatpak)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_aarch64.flatpak) | Manual |
+| **Linux** (Debian / Ubuntu) | amd64 / arm64 | [amd64 (.deb)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_amd64.deb) · [arm64 (.deb)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel_0.1.2_arm64.deb) | Manual |
+| **Linux** (Fedora / openSUSE) | x86_64 / aarch64 | [x86_64 (.rpm)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel-0.1.2-1.x86_64.rpm) · [aarch64 (.rpm)](https://github.com/XCraftTM/XCVoxel/releases/latest/download/xcvoxel-0.1.2-1.aarch64.rpm) | Manual |
 
 > **First run on Windows / macOS:** Packages are not signed with a paid certificate yet, so Windows SmartScreen or macOS Gatekeeper may show a warning on the first launch.
 

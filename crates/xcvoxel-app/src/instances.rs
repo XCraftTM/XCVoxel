@@ -432,24 +432,34 @@ impl Launcher {
         inst.updated_at = unix_now();
 
         let mut settings = self.settings(&inst)?;
-        let before = settings.clone();
-        if old.mc_version != inst.mc_version {
+        if old.mc_version != inst.mc_version && settings.lwjgl_version.take().is_some() {
             // Another Minecraft may need another generation of it.
-            settings.lwjgl_version = None;
+            self.save_settings(&inst, &settings)?;
         }
+        let switched_off = self.switch_off_outdated(&old, &inst)?;
+        self.save_record(&inst)?;
+        self.adjust_folders(&inst);
+        Ok((inst, switched_off))
+    }
+
+    /// Switch off components that were made for what an instance had before. Returns their names.
+    pub(crate) fn switch_off_outdated(
+        &self,
+        old: &InstanceRecord,
+        inst: &InstanceRecord,
+    ) -> AppResult<Vec<String>> {
+        let mut settings = self.settings(inst)?;
         let mut switched_off = Vec::new();
-        for (ix, component) in self.components(&inst)?.iter().enumerate() {
-            if component.patch.enabled && is_outdated(&old, &inst, component) {
+        for (ix, component) in self.components(inst)?.iter().enumerate() {
+            if component.patch.enabled && is_outdated(old, inst, component) {
                 settings.patches[ix].enabled = false;
                 switched_off.push(component.patch.name.clone());
             }
         }
-        if settings != before {
-            self.save_settings(&inst, &settings)?;
+        if !switched_off.is_empty() {
+            self.save_settings(inst, &settings)?;
         }
-        self.save_record(&inst)?;
-        self.adjust_folders(&inst);
-        Ok((inst, switched_off))
+        Ok(switched_off)
     }
 
     /// Save a picture for the look of instances, with at most `size` pixels per side, and return

@@ -13,7 +13,7 @@ How XCVoxel keeps instances on disk, and the format it uses to share them. All t
 A file called `portable.txt` next to the program makes it portable: everything stays in the folder `data` beside it. The variable `XCVOXEL_DATA_DIR` overrules both.
 
 ```text
-config.toml          settings of the launcher
+config.toml          settings of the launcher (`config.toml.broken` if they could not be read)
 xcvoxel.db           library, categories, playtime, stores (SQLite)
 accounts.json        names and ids of accounts, never tokens
 instances/           one folder per instance, see below
@@ -23,7 +23,7 @@ icons/ skins/        images the user added
 themes/ locales/     themes and translations the user added
 plugins/             installed plugins
 sync/<group>/        options.txt and servers.dat of a sync group
-cache/               can be deleted at any time
+cache/               can be deleted at any time; answers of stores are in `http.db`
 ```
 
 Tokens, passwords and API keys are only in the keyring of the system.

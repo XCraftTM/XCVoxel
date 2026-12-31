@@ -181,7 +181,8 @@ fn misfit(item: &PlannedItem, file: &Path, target: &Target) -> Option<Misfit> {
     if item.kind != ContentKind::Mod {
         return None;
     }
-    let meta = inspect_mod(file).ok().flatten()?;
+    let loader = target.loaders.first().copied().unwrap_or(LoaderKind::Vanilla);
+    let meta = inspect_mod(file, loader).ok().flatten()?;
     let contains = |id: &String| {
         meta.id == *id || meta.provides.contains(id) || meta.embedded.iter().any(|(e, _)| e == id)
     };
@@ -381,7 +382,8 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 }
 
 fn is_same_mod(a: &Path, b: &Path) -> bool {
-    let id = |path: &Path| inspect_mod(path).ok().flatten().map(|meta| meta.id);
+    let id =
+        |path: &Path| inspect_mod(path, LoaderKind::Vanilla).ok().flatten().map(|meta| meta.id);
     id(a).is_some_and(|a| id(b) == Some(a))
 }
 

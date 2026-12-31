@@ -56,6 +56,10 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 
 - **Work can be cancelled at any await.** Files go into `Launcher::staging()` first, and new instances get their folder from `new_instance_dir()`, so nothing half done is left behind (`xcvoxel-app/src/unfinished.rs`). Steps that change an instance run in one `blocking` call to their end.
 - **No way to play without an account that owns the game.** Mojang only approves launchers that make sure of this. So there are no offline accounts and no switch that turns the check off, not even for tests. Those that start real games call `xcvoxel-launch` themselves (`tests/live_launch.rs`).
+- **Whoever changes files of an instance holds it** (`xcvoxel-app/src/busy.rs`): `Launcher::change` for blocking work, `hold` for the rest. It works across programs and is not reentrant. Worlds are changed through `xcvoxel-app/src/worlds.rs`, mods and packs through `content.rs`.
+- **Files are never written through hard links.** Downloads can be links to one shared file. Unpacking and copying replace files instead of writing into them, and only files nobody edits are linked (`CasStore::is_shareable`).
+- **Downloaded mods are inspected before they are placed** (`xcvoxel-store/src/install.rs`), because stores are sometimes wrong about what a file is made for.
+- **Device sync** compares versions per device (`xcvoxel-sync/src/engine.rs`). A missing entry says nothing, only one marked as deleted does. What takes part and how it is replaced is in `xcvoxel-app/src/sync_files.rs`.
 - **CurseForge answers are never cached or saved.** Its terms forbid it.
 - **Nothing of Minecraft is part of the repository.** Icons with items and blocks are drawn on the user's computer (`xcvoxel-app/src/render.rs`, `game_pictures.rs`), skins are loaded from Mojang.
 - **Files of instances are deleted with `Deletion`** (`xcvoxel-app/src/deletion.rs`), and from the interface with `XcVoxelShell::delete`. Windows does not move a folder while a file manager shows something inside of it, so the entries are moved one by one then. Where there is no recycle bin, the user is asked first.
@@ -64,6 +68,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 - **Official builds** get `XCVOXEL_UPDATE_URL` (and optionally `XCVOXEL_NIGHTLY_UPDATE_URL`), `XCVOXEL_UPDATE_KEY`, and `XCVOXEL_BUILD_CHANNEL` / `XCVOXEL_BUILD_VERSION` / `XCVOXEL_BUILD_COMMIT` / `XCVOXEL_BUILD_TIMESTAMP` at compile time. Without URL and key, the launcher does not look for updates. CurseForge always needs a key of the user's own. `XCVOXEL_MSA_CLIENT_ID` replaces the client id for the Microsoft sign-in.
 - **Other systems:** the workflow "Try" is started by hand, uses the launcher on macOS and on ARM (`.github/try.py`), starts real games there and keeps the pictures. Processors differ in more than their name: `LaunchProfile::arch` says what a game runs as, and Java has to fit that.
 - **Flatpak** hides the folders of other programs. `user_data_dir()` knows where they are, `is_flatpak()` tells whether it matters.
+- **A new kind of loader or store needs a migration of the database**, even an empty one, so older versions refuse the data instead of misreading it.
 - **Tests that need the network** are ignored by default. Those in `xcvoxel-launch/tests/live_launch.rs` start real games:
   ```bash
   cargo test -p xcvoxel-launch --test live_launch fabric_26_4 -- --ignored --nocapture
@@ -81,12 +86,12 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `rich_text.rs` | Markdown and HTML of descriptions |
 | `state.rs` | `LauncherState`: everything the views show, without GPUI types where possible (unit tested) |
 | `shell.rs` | Root view, key bindings, jobs, background events, messages |
-| `main_window.rs` | Opens the window again while games run without it, restarts after an update |
+| `main_window.rs` | Opens the window again while games or jobs run without it, decides when the launcher ends (`ends`), restarts after an update. `XcVoxelShell` is the same for all windows; work that needs a window goes through `in_window` |
 | `tray.rs` | System tray icon (`tray-icon`, pure-Rust `ksni` on Linux), quick-launch pinned instances, close-to-tray |
 | `backend.rs` | Runs work on Tokio and brings results back to the views. `ask` is for questions to stores: the old answer from the disk comes first, then the new one |
 | `chrome.rs` | Title bar with the way to the page, left rail |
 | `components.rs` | Shared building blocks (`pressable`, `pickable_entry`, `segmented`, `card`, `setting_row`, ...). Lengths go through `u(px)` so they follow the interface size. Use `button`, `switch`, `checkbox` and `MenuItem` instead of the library's, which have no pointing hand; Clippy checks that. Texts like "3 h ago" go through `time_ago` or `exact_time`, and things to choose from get their highlight with `hover_unless`. Menus are a `Menu`, which opens behind the three dots of a `more_button` and with a right click on the whole element. Lists get their scroll bar from `list_scrollbar`, which also makes the middle mouse button work, and `tiles_per_line` tells how many tiles fit |
-| `views/`, `dialogs/` | Pages and dialogs. `views/game_options.rs` shows the options of the launcher and of single instances, `views/diagnosis.rs` what a log says about problems, `views/setup.rs` the setup that is shown until somebody signed in, `views/culprit.rs` the search for the mod behind one |
+| `views/`, `dialogs/` | Pages and dialogs. `views/game_options.rs` shows the options of the launcher and of single instances, `views/diagnosis.rs` what a log says about problems, `views/setup.rs` the setup that is shown until somebody signed in, `views/culprit.rs` the search for the mod behind one, `views/log/rows.rs` the lines and selected text of the log |
 | `plates.rs`, `assets.rs`, `web_image.rs`, `theme_bridge.rs` | Voxel textures, embedded assets, pictures from the web, theme colors |
 | `keys.rs` | Shortcuts and what users changed about them |
 | `format.rs`, `file_choice.rs` | Times, sizes and counts as text, file dialogs |

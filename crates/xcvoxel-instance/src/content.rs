@@ -183,7 +183,10 @@ impl ContentItem {
         if meta.loaders.is_empty() {
             return None;
         }
-        Some(meta.loaders.iter().any(|l| accepted.contains(l)))
+        let fits = meta.loaders.iter().any(|l| accepted.contains(l));
+        let is_unclear =
+            loader.shares_description_with().is_some_and(|l| meta.loaders.contains(&l));
+        (fits || !is_unclear).then_some(fits)
     }
 
     /// Whether a mod or pack fits at least one of the given Minecraft versions.

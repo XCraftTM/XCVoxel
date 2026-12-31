@@ -21,6 +21,7 @@ use xcvoxel_store::{
     find_updates_with_channel, plan_install, plan_missing_mods,
 };
 
+use crate::busy::InstanceGuard;
 use crate::deletion::{Deletion, delete};
 use crate::error::{AppError, AppResult, blocking};
 use crate::instances::write_json;
@@ -373,6 +374,20 @@ impl Launcher {
         Ok(plan_missing_mods(&self.registry(), ids, &self.target_of(inst), &installed).await)
     }
 
+    /// Hold an instance to change content of these kinds. Only mods need the game to be closed:
+    /// it can load packs again while it runs.
+    fn hold_for_content(
+        &self,
+        inst: &InstanceRecord,
+        kinds: impl IntoIterator<Item = ContentKind>,
+    ) -> AppResult<InstanceGuard> {
+        if kinds.into_iter().any(|kind| kind == ContentKind::Mod) {
+            self.refuse_during_search(inst)?;
+            return self.hold(&inst.id);
+        }
+        self.hold_for_start(&inst.id)
+    }
+
     /// Install planned items. Files that need the browser are remembered for later.
     pub async fn install_content<P>(
         &self,
@@ -383,10 +398,7 @@ impl Launcher {
     where
         P: Fn(DownloadProgress) + Send + Sync + Clone + 'static,
     {
-        let _guard = self.hold(&inst.id)?;
-        if items.iter().any(|item| item.kind == ContentKind::Mod) {
-            self.refuse_during_search(inst)?;
-        }
+        let _guard = self.hold_for_content(inst, items.iter().map(|item| item.kind))?;
         let staging = self.staging()?;
         let dirs = InstanceDirs {
             instance: &self.instance_dir(inst),
@@ -479,7 +491,12 @@ impl Launcher {
         paths: Vec<PathBuf>,
     ) -> AppResult<DropImportReport> {
         let game_dir = self.game_dir(inst);
-        self.change(&inst.id, move |_, _| {
+        let kinds = paths.iter().filter_map(|path| match classify_drop(path)? {
+            DroppedItem::Content(kind, _) => Some(kind),
+            _ => None,
+        });
+        let guard = self.hold_for_content(inst, kinds)?;
+        self.change_held(guard, move |_, _| {
             let mut report = DropImportReport::default();
             for path in paths {
                 match classify_drop(&path) {
@@ -517,7 +534,9 @@ impl Launcher {
         files: Vec<PathBuf>,
     ) -> AppResult<Vec<ContentKind>> {
         let game_dir = self.game_dir(inst);
-        self.change(&inst.id, move |_, _| {
+        let guard =
+            self.hold_for_content(inst, files.iter().filter_map(|file| detect_kind(file)))?;
+        self.change_held(guard, move |_, _| {
             let mut kinds = Vec::new();
             for file in files {
                 let kind = detect_kind(&file).ok_or_else(|| {
@@ -544,7 +563,8 @@ impl Launcher {
         deletion: Deletion,
     ) -> AppResult<()> {
         let index = ContentIndex::new(&self.instance_dir(inst));
-        self.change(&inst.id, move |_, _| {
+        let guard = self.hold_for_content(inst, items.iter().map(|item| item.kind))?;
+        self.change_held(guard, move |_, _| {
             let paths: Vec<_> = items.iter().map(|item| item.path.clone()).collect();
             let result = delete(&paths, deletion);
             // Even if one of them could not be deleted, the others are gone.
@@ -566,11 +586,8 @@ impl Launcher {
         items: Vec<ContentItem>,
         on: bool,
     ) -> AppResult<()> {
-        let of = inst.clone();
-        self.change(&inst.id, move |launcher, _| {
-            if items.iter().any(|item| item.kind == ContentKind::Mod) {
-                launcher.refuse_during_search(&of)?;
-            }
+        let guard = self.hold_for_content(inst, items.iter().map(|item| item.kind))?;
+        self.change_held(guard, move |_, _| {
             let mut others = items.iter().filter(|item| item.enabled != on);
             Ok(others.try_for_each(|item| set_enabled(&item.path, on).map(drop))?)
         })
@@ -587,11 +604,8 @@ impl Launcher {
     pub async fn go_back(&self, inst: &InstanceRecord, items: Vec<ContentItem>) -> AppResult<()> {
         let (staging, instance, game) =
             (self.staging()?, self.instance_dir(inst), self.game_dir(inst));
-        let of = inst.clone();
-        self.change(&inst.id, move |launcher, _| {
-            if items.iter().any(|item| item.kind == ContentKind::Mod) {
-                launcher.refuse_during_search(&of)?;
-            }
+        let guard = self.hold_for_content(inst, items.iter().map(|item| item.kind))?;
+        self.change_held(guard, move |_, _| {
             let dirs = InstanceDirs { instance: &instance, game: &game, staging: staging.path() };
             for item in &items {
                 if let Some(tracked) = &item.tracked {

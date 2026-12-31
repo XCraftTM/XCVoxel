@@ -53,6 +53,16 @@ impl LoaderKind {
         }
     }
 
+    /// Another loader whose description in a mod file may mean this one as well: NeoForge kept
+    /// Forge's file name until Minecraft 1.20.4, and Fabric's relatives use Fabric's.
+    pub fn shares_description_with(self) -> Option<Self> {
+        match self {
+            Self::NeoForge => Some(Self::Forge),
+            Self::Babric | Self::Ornithe => Some(Self::Fabric),
+            _ => None,
+        }
+    }
+
     /// Icon of an instance until the user picks another one: Minecraft's grass block or the logo
     /// of the mod loader.
     pub fn default_icon_key(self) -> &'static str {

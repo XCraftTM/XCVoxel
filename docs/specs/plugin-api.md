@@ -48,7 +48,7 @@ Unknown keys are errors, so typing mistakes are noticed.
 
 Plugins run in QuickJS. There are no files, no processes, no timers, no `import` of other modules, and no network except `xc.http`. All limits are enforced outside the plugin:
 
-- **Servers:** requests, redirects, images and downloads only work for hosts in `net_hosts`. `*.example.net` covers all subdomains, but not `example.net` itself. HTTPS is required, except for `localhost`.
+- **Servers:** requests, redirects, images (also those in descriptions) and downloads only work for hosts in `net_hosts`. `*.example.net` covers all subdomains, but not `example.net` itself. HTTPS is required, except for `localhost`.
 - **Secrets:** `xc.settings.secret("api_token")` returns a placeholder. XCVoxel puts the real value in while sending the request, and only to the listed servers. Secrets are saved in the system's keyring.
 - **Files:** a plugin only names links and checksums. XCVoxel downloads the files, checks them and decides where they go.
 - **Time and memory:** 10 seconds for each call, including the network, and 64 MB of memory. A plugin that goes beyond that is stopped and starts over with the next call. Variables are kept between calls, but nothing should depend on that.

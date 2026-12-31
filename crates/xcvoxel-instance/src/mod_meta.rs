@@ -77,7 +77,8 @@ pub(crate) fn descriptions(path: &Path) -> CoreResult<Vec<ModMetadata>> {
 /// The description a loader reads, or any if there is none for it.
 pub(crate) fn for_loader(found: &[ModMetadata], loader: LoaderKind) -> Option<&ModMetadata> {
     let of = |loader| found.iter().find(|meta| meta.loaders.first() == Some(loader));
-    loader.compatible_mod_loaders().iter().find_map(of).or(found.first())
+    let shared = loader.shares_description_with();
+    loader.compatible_mod_loaders().iter().chain(&shared).find_map(of).or(found.first())
 }
 
 fn inspect_archive<R: Read + Seek>(zip: &mut ZipReader<R>, depth: usize) -> Vec<ModMetadata> {

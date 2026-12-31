@@ -126,7 +126,9 @@ impl Launcher {
         blocking_while_wanted(move |is_wanted| {
             let _held = (guard, staging);
             let installed = pack.install(is_wanted)?;
-            launcher.edit_instance(&record.id, |record| take_versions(record, &installed))?;
+            let now =
+                launcher.edit_instance(&record.id, |record| take_versions(record, &installed))?;
+            launcher.switch_off_outdated(&record, &now)?;
             launcher.remember_manual(&record, &installed.manual)?;
             Ok(installed)
         })
