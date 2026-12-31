@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -145,8 +146,12 @@ impl BrowserAuthListener {
             let Some(target) = read_http_target(&mut stream).await else {
                 continue;
             };
-            // Ignore browser background probes like `/favicon.ico`.
-            if target.starts_with("/favicon") {
+            let query: HashMap<String, String> = Url::parse(&format!("http://localhost{target}"))
+                .map(|url| url.query_pairs().into_owned().collect())
+                .unwrap_or_default();
+            // Browsers look for an icon, and other programs try open ports. Only Microsoft's
+            // answer knows the state, so everything else must not end the sign-in.
+            if query.get("state") != Some(&self.state) {
                 let _ = stream
                     .write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -155,48 +160,19 @@ impl BrowserAuthListener {
                 let _ = stream.shutdown().await;
                 continue;
             }
-            let Ok(parsed) = Url::parse(&format!("http://localhost{target}")) else {
-                let _ =
-                    write_html_response(&mut stream, 400, &page.err_title, &page.err_body, false)
-                        .await;
-                continue;
-            };
 
-            let mut code: Option<String> = None;
-            let mut state: Option<String> = None;
-            let mut error: Option<String> = None;
-            let mut error_description: Option<String> = None;
-            for (k, v) in parsed.query_pairs() {
-                match k.as_ref() {
-                    "code" => code = Some(v.into_owned()),
-                    "state" => state = Some(v.into_owned()),
-                    "error" => error = Some(v.into_owned()),
-                    "error_description" => error_description = Some(v.into_owned()),
-                    _ => {}
-                }
-            }
-
-            if let Some(err_code) = error {
-                let detail = error_description.as_deref().unwrap_or(&err_code);
+            if let Some(err_code) = query.get("error") {
+                let detail = query.get("error_description").unwrap_or(err_code);
                 let _ =
                     write_html_response(&mut stream, 200, &page.err_title, &page.err_body, false)
                         .await;
-                return Err(classify_oauth_callback_error(&err_code, detail));
+                return Err(classify_oauth_callback_error(err_code, detail));
             }
 
-            if state.as_deref() != Some(self.state.as_str()) {
-                let _ =
-                    write_html_response(&mut stream, 400, &page.err_title, &page.err_body, false)
-                        .await;
-                return Err(AuthError::BrowserSignInFailed(
-                    "OAuth state verification failed".into(),
-                ));
-            }
-
-            if let Some(code) = code.filter(|c| !c.is_empty()) {
+            if let Some(code) = query.get("code").filter(|code| !code.is_empty()) {
                 let _ = write_html_response(&mut stream, 200, &page.ok_title, &page.ok_body, true)
                     .await;
-                return Ok(code);
+                return Ok(code.clone());
             }
 
             let _ =
@@ -395,21 +371,35 @@ pub async fn poll_device_code(
     client_id: &str,
     prompt: &DeviceCodePrompt,
 ) -> AuthResult<MsaTokenResponse> {
+    poll_device_code_at(http, MSA_TOKEN_URL, client_id, prompt).await
+}
+
+async fn poll_device_code_at(
+    http: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    prompt: &DeviceCodePrompt,
+) -> AuthResult<MsaTokenResponse> {
     let mut interval_secs = prompt.interval.max(2);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(prompt.expires_in.max(60));
 
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
 
-        let resp = http
-            .post(MSA_TOKEN_URL)
+        let sent = http
+            .post(token_url)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ("client_id", client_id),
                 ("device_code", prompt.device_code.as_str()),
             ])
             .send()
-            .await?;
+            .await;
+        // The code stays valid, and the user may be entering it on another device right now.
+        let resp = match sent.map_err(AuthError::from) {
+            Err(err) if err.is_outage() => continue,
+            sent => sent?,
+        };
 
         if resp.status().is_success() {
             return Ok(resp.json().await?);
@@ -431,7 +421,10 @@ pub async fn poll_device_code(
                 _ => return Err(AuthError::HttpStatus { status, body }),
             }
         }
-        return Err(AuthError::HttpStatus { status, body });
+        let err = AuthError::HttpStatus { status, body };
+        if !err.is_outage() {
+            return Err(err);
+        }
     }
 
     Err(AuthError::DeviceCodeExpired)
@@ -443,8 +436,17 @@ pub async fn refresh_msa_token(
     client_id: &str,
     refresh_token: &str,
 ) -> AuthResult<MsaTokenResponse> {
+    refresh_msa_token_at(http, MSA_TOKEN_URL, client_id, refresh_token).await
+}
+
+async fn refresh_msa_token_at(
+    http: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    refresh_token: &str,
+) -> AuthResult<MsaTokenResponse> {
     let resp = http
-        .post(MSA_TOKEN_URL)
+        .post(token_url)
         .form(&[
             ("client_id", client_id),
             ("grant_type", "refresh_token"),
@@ -457,6 +459,12 @@ pub async fn refresh_msa_token(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        // Too old, taken back by the user, or Microsoft wants the password once more.
+        if let Ok(OAuthErrorBody { error }) = serde_json::from_str(&body)
+            && matches!(error.as_str(), "invalid_grant" | "interaction_required")
+        {
+            return Err(AuthError::ReauthRequired);
+        }
         return Err(AuthError::HttpStatus { status: status.as_u16(), body });
     }
     Ok(resp.json().await?)
@@ -677,6 +685,9 @@ pub fn map_xsts_error(code: u64, raw_message: &str) -> AuthError {
 
 #[cfg(test)]
 mod tests {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
 
     #[test]
@@ -703,7 +714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_pkce_loopback_skips_favicon_and_verifies_state() {
+    async fn browser_pkce_loopback_only_listens_to_requests_with_its_state() {
         let listener = start_browser_auth("test-client").await.expect("start listener");
         let auth_url = Url::parse(listener.authorize_url()).expect("authorize url");
         let params: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
@@ -715,9 +726,10 @@ mod tests {
         let wait_task = tokio::spawn(async move { listener.wait_for_code(&page).await });
 
         let http = reqwest::Client::new();
-        // Browser favicon probe must be ignored cleanly.
-        let fav = http.get(format!("{redirect}/favicon.ico")).send().await.expect("favicon");
-        assert_eq!(fav.status(), 404);
+        for stray in ["favicon.ico", "", "?code=EVIL&state=wrong-state", "?error=access_denied"] {
+            let answer = http.get(format!("{redirect}/{stray}")).send().await.expect(stray);
+            assert_eq!(answer.status(), 404, "{stray}");
+        }
 
         // Real callback with matching state succeeds and renders HTML.
         let ok = http
@@ -736,14 +748,14 @@ mod tests {
     #[tokio::test]
     async fn browser_pkce_detects_missing_entra_redirect_uri() {
         let listener = start_browser_auth("test-client").await.expect("start listener");
-        let redirect = listener.redirect_uri().to_string();
+        let (redirect, state) = (listener.redirect_uri().to_string(), listener.state.clone());
         let page = BrowserCallbackPage::default();
         let wait_task = tokio::spawn(async move { listener.wait_for_code(&page).await });
 
         let http = reqwest::Client::new();
         let _ = http
             .get(format!(
-                "{redirect}/?error=invalid_request&error_description=AADSTS50011%3A+The+redirect+URI+does+not+match"
+                "{redirect}/?state={state}&error=invalid_request&error_description=AADSTS50011%3A+The+redirect+URI+does+not+match"
             ))
             .send()
             .await
@@ -753,22 +765,66 @@ mod tests {
         assert!(matches!(err, AuthError::BrowserRedirectNotConfigured));
     }
 
+    /// Answers of a token endpoint, one after the other. The last one stays.
+    async fn token_endpoint(answers: &[(u16, &str)]) -> MockServer {
+        let server = MockServer::start().await;
+        for (ix, (status, body)) in answers.iter().enumerate() {
+            let is_last = ix + 1 == answers.len();
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(*status).set_body_string(*body))
+                .up_to_n_times(if is_last { u64::MAX } else { 1 })
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    const TOKENS: &str = r#"{ "access_token": "a", "refresh_token": "r", "expires_in": 3600 }"#;
+
     #[tokio::test]
-    async fn browser_pkce_rejects_mismatched_state() {
-        let listener = start_browser_auth("test-client").await.expect("start listener");
-        let redirect = listener.redirect_uri().to_string();
-        let page = BrowserCallbackPage::default();
-        let wait_task = tokio::spawn(async move { listener.wait_for_code(&page).await });
-
+    async fn waiting_for_the_code_survives_a_short_outage() {
+        let server = token_endpoint(&[(503, "<html>"), (200, TOKENS)]).await;
+        let prompt = DeviceCodePrompt {
+            device_code: "device".into(),
+            user_code: "user".into(),
+            verification_uri: String::new(),
+            expires_in: 900,
+            interval: 2,
+            message: String::new(),
+        };
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+        let nowhere = format!("http://{}", gone.local_addr().expect("address"));
+        drop(gone);
         let http = reqwest::Client::new();
-        let resp = http
-            .get(format!("{redirect}/?code=EVIL&state=wrong-state"))
-            .send()
-            .await
-            .expect("callback");
-        assert_eq!(resp.status(), 400);
+        let refused = http.post(nowhere).send().await.expect_err("nobody listens");
+        assert!(AuthError::from(refused).is_outage());
 
-        let err = wait_task.await.expect("join").unwrap_err();
-        assert!(matches!(err, AuthError::BrowserSignInFailed(_)));
+        let tokens = poll_device_code_at(&http, &server.uri(), "client", &prompt).await;
+        assert_eq!(tokens.expect("tokens").access_token, "a");
+    }
+
+    #[tokio::test]
+    async fn an_expired_sign_in_is_told_from_an_outage() {
+        let http = reqwest::Client::new();
+        let renew = async |status, body| {
+            let server = token_endpoint(&[(status, body)]).await;
+            refresh_msa_token_at(&http, &server.uri(), "client", "old").await.map(|_| ())
+        };
+        let expired = r#"{ "error": "invalid_grant", "error_description": "AADSTS70000" }"#;
+        assert!(matches!(renew(400, expired).await, Err(AuthError::ReauthRequired)));
+        let asks = r#"{ "error": "interaction_required" }"#;
+        assert!(matches!(renew(400, asks).await, Err(AuthError::ReauthRequired)));
+        for (status, body, is_outage) in
+            [(503, "<html>", true), (429, "", true), (400, r#"{ "error": "x" }"#, false)]
+        {
+            let err = renew(status, body).await.expect_err("no tokens");
+            assert_eq!(err.is_outage(), is_outage, "{err}");
+        }
+        for err in
+            [AuthError::ReauthRequired, AuthError::NoMinecraftLicense, AuthError::AppNotApproved]
+        {
+            assert!(!err.is_outage(), "{err}");
+        }
+        renew(200, TOKENS).await.expect("tokens");
     }
 }
