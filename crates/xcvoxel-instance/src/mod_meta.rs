@@ -63,12 +63,24 @@ pub struct PackMetadata {
     pub icon: Option<String>,
 }
 
-/// Inspect a mod file. Returns `None` for archives without known metadata.
-pub fn inspect_mod(path: &Path) -> CoreResult<Option<ModMetadata>> {
+/// Inspect a mod file like `loader` does. Returns `None` for archives without known metadata.
+pub fn inspect_mod(path: &Path, loader: LoaderKind) -> CoreResult<Option<ModMetadata>> {
+    Ok(for_loader(&descriptions(path)?, loader).cloned())
+}
+
+/// What a mod file says about itself. One for several loaders has a description for each of them,
+/// often with other dependencies. The loader it is for comes first in its `loaders`.
+pub(crate) fn descriptions(path: &Path) -> CoreResult<Vec<ModMetadata>> {
     Ok(inspect_archive(&mut ZipReader::open(path)?, 0))
 }
 
-fn inspect_archive<R: Read + Seek>(zip: &mut ZipReader<R>, depth: usize) -> Option<ModMetadata> {
+/// The description a loader reads, or any if there is none for it.
+pub(crate) fn for_loader(found: &[ModMetadata], loader: LoaderKind) -> Option<&ModMetadata> {
+    let of = |loader| found.iter().find(|meta| meta.loaders.first() == Some(loader));
+    loader.compatible_mod_loaders().iter().find_map(of).or(found.first())
+}
+
+fn inspect_archive<R: Read + Seek>(zip: &mut ZipReader<R>, depth: usize) -> Vec<ModMetadata> {
     let mut found: Vec<ModMetadata> = Vec::new();
     if zip.contains("quilt.mod.json") {
         found.extend(read_json(zip, "quilt.mod.json").and_then(|json| parse_quilt(&json)));
@@ -97,27 +109,23 @@ fn inspect_archive<R: Read + Seek>(zip: &mut ZipReader<R>, depth: usize) -> Opti
         }
     }
 
-    // One file can target several loaders; the first description wins, the loaders add up.
-    let mut found = found.into_iter();
-    let mut merged = found.next()?;
-    for other in found {
-        for loader in other.loaders {
-            if !merged.loaders.contains(&loader) {
-                merged.loaders.push(loader);
-            }
-        }
-        if merged.icon.is_none() {
-            merged.icon = other.icon;
-        }
+    if found.is_empty() {
+        return found;
     }
-    merged.icon = merged
-        .icon
-        .map(|icon| icon.trim_start_matches(['.', '/']).to_string())
-        .filter(|icon| zip.contains(icon));
-    if depth < MAX_NESTING {
-        merged.embedded = embedded_mods(zip, depth);
+
+    let loaders: Vec<LoaderKind> = found.iter().flat_map(|meta| meta.loaders.clone()).collect();
+    let any_icon = found.iter().find_map(|meta| meta.icon.clone());
+    let embedded = if depth < MAX_NESTING { embedded_mods(zip, depth) } else { Vec::new() };
+    for meta in &mut found {
+        let others = loaders.iter().filter(|loader| !meta.loaders.contains(loader));
+        meta.loaders = meta.loaders.iter().chain(others).copied().collect();
+        let icon = meta.icon.take().or_else(|| any_icon.clone());
+        meta.icon = icon
+            .map(|icon| icon.trim_start_matches(['.', '/']).to_string())
+            .filter(|icon| zip.contains(icon));
+        meta.embedded.clone_from(&embedded);
     }
-    Some(merged)
+    found
 }
 
 /// Names of the JARs a mod brings along.
@@ -131,12 +139,13 @@ fn embedded_mods<R: Read + Seek>(zip: &mut ZipReader<R>, depth: usize) -> Vec<(S
     for name in nested_jars(zip) {
         let Ok(bytes) = zip.read_limited(&name, MAX_NESTED_BYTES) else { continue };
         let Ok(mut inner) = ZipReader::from_bytes(bytes, Path::new(&name)) else { continue };
-        let Some(meta) = inspect_archive(&mut inner, depth + 1) else { continue };
-        for id in &meta.provides {
-            mods.insert(id.clone(), meta.version.clone());
+        for meta in inspect_archive(&mut inner, depth + 1) {
+            for id in &meta.provides {
+                mods.insert(id.clone(), meta.version.clone());
+            }
+            mods.extend(meta.embedded);
+            mods.insert(meta.id, meta.version);
         }
-        mods.extend(meta.embedded);
-        mods.insert(meta.id, meta.version);
     }
     mods.into_iter().collect()
 }
@@ -418,7 +427,9 @@ fn parse_mods_toml(
             None => DependencyKind::Required,
         };
         if seen.insert(dep.mod_id.clone()) {
-            let versions = dep.version_range.into_iter().filter(|r| !r.trim().is_empty()).collect();
+            // A version without brackets is only a recommendation in Maven.
+            let is_range = |range: &String| range.trim_start().starts_with(['[', '(']);
+            let versions = dep.version_range.into_iter().filter(is_range).collect();
             dependencies.push(ModDependency { id: dep.mod_id, versions, kind });
         }
     }
@@ -535,7 +546,7 @@ mod tests {
                 ("META-INF/jars/inner.jar", &inner_bytes),
             ],
         );
-        let meta = inspect_mod(&outer).expect("read").expect("metadata");
+        let meta = inspect_mod(&outer, LoaderKind::Fabric).expect("read").expect("metadata");
         assert_eq!((meta.name.as_str(), meta.version.as_str()), ("Outer", "1.2"));
         assert_eq!(meta.description, "two\nlines");
         assert_eq!(meta.authors, ["One", "Two"]);
@@ -566,6 +577,9 @@ mod tests {
             [[dependencies.jei]]
             modId = "other"
             type = "incompatible"
+            [[dependencies.jei]]
+            modId = "recommended"
+            versionRange = "1.2"
         "#;
         let path = jar(
             &tmp,
@@ -576,12 +590,36 @@ mod tests {
                 ("META-INF/neoforge.mods.toml", toml),
             ],
         );
-        let meta = inspect_mod(&path).expect("read").expect("metadata");
+        let meta = inspect_mod(&path, LoaderKind::NeoForge).expect("read").expect("metadata");
         assert_eq!((meta.id.as_str(), meta.version.as_str()), ("jei", "15.2"));
         assert_eq!(meta.loaders, [LoaderKind::NeoForge, LoaderKind::Forge]);
         assert_eq!(meta.authors, ["mezz", "others"]);
         assert_eq!(meta.icon, None, "missing icon files are ignored");
         assert_eq!(meta.dependencies[1].kind, DependencyKind::Conflict);
+        assert!(meta.dependencies[2].accepts("1.1"), "no range, only a recommendation");
+    }
+
+    #[test]
+    fn every_loader_gets_its_own_description() {
+        let tmp = TempDir::new().expect("temp dir");
+        let toml = b"[[mods]]\nmodId = \"both\"\n[[dependencies.both]]\nmodId = \"neo_lib\"\n";
+        let path = jar(
+            &tmp,
+            "both.jar",
+            &[
+                ("fabric.mod.json", br#"{"id": "both", "depends": {"fabric-api": "*"}}"#),
+                ("META-INF/neoforge.mods.toml", toml),
+            ],
+        );
+        for (loader, needs) in [
+            (LoaderKind::Fabric, "fabric-api"),
+            (LoaderKind::Quilt, "fabric-api"),
+            (LoaderKind::NeoForge, "neo_lib"),
+        ] {
+            let meta = inspect_mod(&path, loader).expect("read").expect("metadata");
+            assert_eq!((meta.dependencies.len(), meta.dependencies[0].id.as_str()), (1, needs));
+            assert_eq!(meta.loaders.len(), 2);
+        }
     }
 
     #[test]
@@ -643,6 +681,6 @@ mod tests {
     fn unknown_archives_have_no_metadata() {
         let tmp = TempDir::new().expect("temp dir");
         let path = jar(&tmp, "lib.jar", &[("com/x/A.class", b"x")]);
-        assert_eq!(inspect_mod(&path).expect("read"), None);
+        assert_eq!(inspect_mod(&path, LoaderKind::Fabric).expect("read"), None);
     }
 }

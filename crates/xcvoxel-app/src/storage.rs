@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use tracing::info;
 use xcvoxel_core::{InstanceRecord, unix_now};
+use xcvoxel_db::HttpCache;
 
 use crate::error::{AppResult, blocking};
 use crate::launcher::Launcher;
@@ -86,7 +87,7 @@ impl Launcher {
                 launcher.unused_since(Duration::ZERO).iter().map(|(_, size)| size).sum();
             let pictures = fs::read_dir(launcher.web_images_dir()).into_iter().flatten().flatten();
             let pictures: u64 = pictures.filter_map(|file| Some(file.metadata().ok()?.len())).sum();
-            let answers = launcher.db().cache_size()?;
+            let answers = launcher.http_cache()?.size()?;
             Ok(Removable { unused_files, cache: pictures + answers })
         })
         .await
@@ -122,7 +123,7 @@ impl Launcher {
                 // One that is being written right now stays.
                 let _ = fs::remove_file(file.path());
             }
-            Ok(launcher.db().clear_cache()?)
+            Ok(launcher.http_cache()?.clear()?)
         })
         .await
     }
@@ -147,7 +148,11 @@ impl Launcher {
             return;
         }
         self.delete_unused_since(CLEAN_EVERY);
-        let _ = self.db().prune_cache(unix_now());
+        let _ = self.http_cache().map(|cache| cache.prune(unix_now()));
+    }
+
+    fn http_cache(&self) -> AppResult<HttpCache> {
+        Ok(HttpCache::open(&self.paths().http_cache_file())?)
     }
 
     fn unused_since(&self, age: Duration) -> Vec<(std::path::PathBuf, u64)> {
@@ -167,6 +172,10 @@ impl Launcher {
 
 #[cfg(test)]
 mod tests {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use xcvoxel_net::Headers;
+
     use super::*;
     use crate::instances::tests::launcher;
 
@@ -197,7 +206,18 @@ mod tests {
         let picture = launcher.web_images_dir().join("abc");
         fs::create_dir_all(launcher.web_images_dir()).expect("dir");
         fs::write(&picture, "picture").expect("file");
-        assert_eq!(launcher.removable().await.expect("size").cache, 7);
+        // Answers of stores count as well, but are no change that views have to notice.
+        let server = MockServer::start().await;
+        let answer = ResponseTemplate::new(200).set_body_string("answer");
+        Mock::given(method("GET")).respond_with(answer).mount(&server).await;
+        let changes = launcher.db().changes_elsewhere().expect("changes");
+        launcher
+            .net()
+            .get_bytes_cached_with(&server.uri(), &Headers::new(), 60)
+            .await
+            .expect("answer");
+        assert_eq!(launcher.db().changes_elsewhere().expect("changes"), changes);
+        assert_eq!(launcher.removable().await.expect("size").cache, 7 + 6);
         launcher.clear_cache().await.expect("clear");
         assert!(!picture.exists());
         assert_eq!(launcher.removable().await.expect("size").cache, 0);

@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use xcvoxel_core::{
-    CoreError, InstanceSyncConfig, InstanceSyncMode, OwnOptions, profile_slug, safe_join,
-    write_file_atomic,
+    CoreError, InstanceSyncConfig, InstanceSyncMode, OwnOptions, profile_slug, safe_join, save_toml,
 };
 
 use crate::error::InstanceResult;
@@ -80,8 +79,7 @@ impl InstanceSettings {
     }
 
     pub fn save(&self, instance_dir: &Path) -> InstanceResult<()> {
-        let encoded = toml::to_string_pretty(self).map_err(CoreError::from)?;
-        Ok(write_file_atomic(&instance_dir.join(SETTINGS_FILE), encoded.as_bytes())?)
+        Ok(save_toml(&instance_dir.join(SETTINGS_FILE), self)?)
     }
 
     /// Path of a custom patch file. Rejects names that leave the `patches` folder.
@@ -175,6 +173,27 @@ mod tests {
             patches: vec![CustomPatch { file: "x.json".into(), name: "X".into(), enabled: false }],
             ..Default::default()
         };
+        settings.save(tmp.path()).expect("save");
+        assert_eq!(InstanceSettings::load(tmp.path()).expect("load"), settings);
+    }
+
+    #[test]
+    fn saving_keeps_what_a_newer_version_wrote() {
+        let tmp = TempDir::new().expect("temp dir");
+        let file = tmp.path().join(SETTINGS_FILE);
+        let raw = "notes = \"old\"\nhologram = true\n\
+                   [pack]\nname = \"Pack\"\nflavor = \"new\"\n\
+                   [[patch]]\nfile = \"x.json\"\nname = \"X\"\n";
+        fs::write(&file, raw).expect("write");
+        let mut settings = InstanceSettings::load(tmp.path()).expect("load");
+        settings.notes.clear();
+        settings.save(tmp.path()).expect("save");
+        let raw = fs::read_to_string(&file).expect("read");
+        assert!(raw.contains("hologram = true") && raw.contains("flavor = \"new\""), "{raw}");
+        assert_eq!(InstanceSettings::load(tmp.path()).expect("load"), settings);
+
+        // An instance that leaves its pack does not keep a rest of it.
+        settings.pack = None;
         settings.save(tmp.path()).expect("save");
         assert_eq!(InstanceSettings::load(tmp.path()).expect("load"), settings);
     }

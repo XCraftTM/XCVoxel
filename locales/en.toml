@@ -1407,6 +1407,12 @@ name = "English"
 "accounts.remove_title" = "Remove account “{name}”?"
 "accounts.remove_body" = "XCVoxel forgets this account. Your worlds stay untouched."
 
+# Start
+"start.failed" = "XCVoxel could not start"
+"start.newer_data" = "This data was last used by a newer version of XCVoxel. Install the newest version to go on with it."
+"start.config_reset" = "Your settings start over"
+"start.config_reset_body" = "XCVoxel could not read them. The old file is next to the new one and is called config.toml.broken."
+
 # Notices
 "notice.low_memory" = "Little memory is free"
 "notice.low_memory_body" = "{free} GB are free, but the game may use up to {max} GB."
@@ -1420,6 +1426,7 @@ name = "English"
 "notice.save_failed" = "Could not save the change"
 "notice.delete_failed" = "Could not delete it"
 "notice.in_use" = "Another program still uses some of these files. Close it and try again. Others may be in the recycle bin already."
+"notice.has_links" = "A part of this world is only linked and would be missing in a copy. Move it into the folder of the world first."
 "notice.needs_rosetta" = "This version was made for Intel processors and needs Rosetta from Apple. Enter this in the Terminal: softwareupdate --install-rosetta"
 "notice.job_failed" = "That did not work"
 

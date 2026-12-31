@@ -90,7 +90,8 @@ impl Launcher {
     /// Content of one kind. Reads many files, so call it on a worker thread.
     pub fn scan_content(&self, inst: &InstanceRecord, kind: ContentKind) -> Vec<ContentItem> {
         self.learn_pack_formats(inst);
-        self.inner.scanner.scan(&self.instance_dir(inst), &self.game_dir(inst), kind)
+        let (instance_dir, game_dir) = (self.instance_dir(inst), self.game_dir(inst));
+        self.inner.scanner.scan(&instance_dir, &game_dir, kind, inst.loader)
     }
 
     /// Packs are compared with the formats of the instance's Minecraft.
@@ -104,7 +105,8 @@ impl Launcher {
     pub fn scan_world_packs(&self, inst: &InstanceRecord, world: &Path) -> Vec<ContentItem> {
         self.learn_pack_formats(inst);
         let index = ContentIndex::new(&self.instance_dir(inst));
-        self.inner.scanner.scan_dir(&world.join("datapacks"), ContentKind::DataPack, &index)
+        let folder = world.join("datapacks");
+        self.inner.scanner.scan_dir(&folder, ContentKind::DataPack, inst.loader, &index)
     }
 
     /// Everything in the instance that came from a store.

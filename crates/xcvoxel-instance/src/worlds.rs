@@ -1,5 +1,6 @@
 //! Singleplayer worlds: details, players, backups and copies.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -189,6 +190,17 @@ fn player_info(uuid: String, data: &Value) -> PlayerInfo {
 
 /// Change the name shown in the game. The folder keeps its name, like in the game itself.
 pub fn rename_world(world: &Path, name: &str) -> InstanceResult<()> {
+    edit_level(world, |data| {
+        data.insert("LevelName".to_string(), Value::String(name.trim().to_string()));
+        true
+    })
+}
+
+/// Change the data of a world. `change` says whether there is something to save.
+fn edit_level(
+    world: &Path,
+    change: impl FnOnce(&mut HashMap<String, Value>) -> bool,
+) -> InstanceResult<()> {
     let level = world.join("level.dat");
     let mut root = nbt::read_file(&level)?;
     let data = match &mut root {
@@ -198,14 +210,32 @@ pub fn rename_world(world: &Path, name: &str) -> InstanceResult<()> {
     let Some(Value::Compound(data)) = data else {
         return Err(InstanceError::Nbt { path: level, message: "no world data".to_string() });
     };
-    data.insert("LevelName".to_string(), Value::String(name.trim().to_string()));
+    if !change(data) {
+        return Ok(());
+    }
     let backup = world.join("level.dat_old");
     fs::copy(&level, &backup).map_err(InstanceError::io(&backup))?;
     nbt::write_file(&level, &root, true)
 }
 
+/// Copies leave out links, so a world with links would only be copied in part.
+fn refuse_links(dir: &Path) -> InstanceResult<()> {
+    for entry in fs::read_dir(dir).map_err(InstanceError::io(dir))? {
+        let entry = entry.map_err(InstanceError::io(dir))?;
+        let kind = entry.file_type().map_err(InstanceError::io(dir))?;
+        if kind.is_symlink() {
+            return Err(InstanceError::HasLinks(entry.path()));
+        }
+        if kind.is_dir() {
+            refuse_links(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Copy a world next to the original.
 pub fn clone_world(world: &Path, name: &str) -> InstanceResult<PathBuf> {
+    refuse_links(world)?;
     let saves = world.parent().unwrap_or(world);
     let target = saves.join(free_folder(saves, name));
     let copied = copy_game_dir(world, &target).map_err(InstanceError::from).and_then(|()| {
@@ -225,6 +255,7 @@ fn all_or_nothing(world: PathBuf, result: InstanceResult<()>) -> InstanceResult<
 
 /// Pack a world into a ZIP with the world folder at the top.
 pub fn backup_world(world: &Path, target: &Path) -> InstanceResult<()> {
+    refuse_links(world)?;
     let folder = folder_name(world);
     let mut zip = ZipBuilder::create(target)?;
     for (relative, path) in list_files(world)? {
@@ -258,6 +289,7 @@ pub fn import_world_folder(folder: &Path, game_dir: &Path) -> InstanceResult<Pat
             message: "the folder contains no world".to_string(),
         });
     }
+    refuse_links(folder)?;
     let wanted = folder_name(folder);
     let saves = game_dir.join("saves");
     let target = saves.join(free_folder(&saves, &wanted));
@@ -331,6 +363,10 @@ pub fn reset_world(world: &Path, scope: WorldResetScope) -> InstanceResult<()> {
         }
         Ok(())
     };
+    // First, because nothing is deleted yet if this fails.
+    if scope != WorldResetScope::Nether && world.join("level.dat").is_file() {
+        reset_level_dat(world, scope)?;
+    }
     match scope {
         WorldResetScope::Nether => {
             remove_dir("DIM-1")?;
@@ -359,12 +395,11 @@ pub fn reset_world(world: &Path, scope: WorldResetScope) -> InstanceResult<()> {
             if lock.is_file() {
                 let _ = fs::remove_file(lock);
             }
-            // Clear `data/` except `data/minecraft/world_gen_settings.dat` (26.x seed storage).
+            // Clear `data/` except for the seed and the rules, which 26.1 moved there.
             let data_dir = world.join("data");
             if data_dir.is_dir() {
                 clean_world_data_dir(&data_dir)?;
             }
-            reset_level_dat(world)?;
         }
     }
     Ok(())
@@ -380,7 +415,8 @@ fn clean_world_data_dir(data_dir: &Path) -> InstanceResult<()> {
         if name == "minecraft" && path.is_dir() {
             if let Ok(sub) = fs::read_dir(&path) {
                 for item in sub.flatten() {
-                    if item.file_name() == "world_gen_settings.dat" {
+                    let name = item.file_name();
+                    if name == "world_gen_settings.dat" || name == "game_rules.dat" {
                         continue;
                     }
                     let p = item.path();
@@ -400,24 +436,25 @@ fn clean_world_data_dir(data_dir: &Path) -> InstanceResult<()> {
     Ok(())
 }
 
-fn reset_level_dat(world: &Path) -> InstanceResult<()> {
-    let level = world.join("level.dat");
-    if !level.is_file() {
-        return Ok(());
-    }
-    let mut root = nbt::read_file(&level)?;
-    if let Value::Compound(map) = &mut root
-        && let Some(Value::Compound(data)) = map.get_mut("Data")
-    {
-        data.insert("Time".to_string(), Value::Long(0));
-        data.insert("DayTime".to_string(), Value::Long(0));
-        data.remove("Player");
-        data.remove("DragonFight");
-        data.remove("WanderingTraderId");
-    }
-    let backup = world.join("level.dat_old");
-    let _ = fs::copy(&level, &backup);
-    nbt::write_file(&level, &root, true)
+fn reset_level_dat(world: &Path, scope: WorldResetScope) -> InstanceResult<()> {
+    edit_level(world, |data| {
+        // A new End gets its dragon only if the old fight is forgotten. Before 1.16 it was saved
+        // with the dimension, since 26.1 it is outside of this file.
+        let mut has_changed = data.remove("DragonFight").is_some();
+        if let Some(Value::Compound(dimensions)) = data.get_mut("DimensionData")
+            && let Some(Value::Compound(end)) = dimensions.get_mut("1")
+        {
+            has_changed |= end.remove("DragonFight").is_some();
+        }
+        if scope == WorldResetScope::WholeWorld {
+            data.insert("Time".to_string(), Value::Long(0));
+            data.insert("DayTime".to_string(), Value::Long(0));
+            data.remove("Player");
+            data.remove("WanderingTraderId");
+            has_changed = true;
+        }
+        has_changed
+    })
 }
 
 /// Folder holding managed backups for one world: `<game_dir>/backups/<world_folder>/`.
@@ -502,25 +539,30 @@ pub fn restore_world_backup(
 
     let safety = create_managed_backup(world, game_dir, Some("before-restore"))?;
     let saves = world.parent().unwrap_or(world);
-    let staging = saves.join(free_folder(saves, ".xcv-restore-tmp"));
-    let unpacked = zip.extract_tree(&prefix, &staging, |relative| relative != "session.lock");
-    if let Err(err) = unpacked {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(err.into());
+    // Both versions lie deeper than worlds do, so that neither the game nor the launcher lists them
+    // if the computer stops meanwhile. The next restore of this world cleans up then.
+    let work_root = saves.join(".xcv-restore");
+    let work = work_root.join(folder_name(world));
+    if work.exists() {
+        fs::remove_dir_all(&work).map_err(InstanceError::io(&work))?;
     }
-
-    let displaced = saves.join(free_folder(saves, ".xcv-restore-old"));
-    if let Err(err) = fs::rename(world, &displaced) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(InstanceError::io(world)(err));
+    let (staging, displaced) = (work.join("new"), work.join("old"));
+    let swapped = zip
+        .extract_tree(&prefix, &staging, |relative| relative != "session.lock")
+        .map_err(InstanceError::from)
+        .and_then(|_| fs::rename(world, &displaced).map_err(InstanceError::io(world)))
+        .and_then(|()| {
+            fs::rename(&staging, world).map_err(|err| {
+                let _ = fs::rename(&displaced, world);
+                InstanceError::io(world)(err)
+            })
+        });
+    // The old world only stays here if it could not be put back.
+    if world.exists() {
+        let _ = fs::remove_dir_all(&work);
+        let _ = fs::remove_dir(&work_root);
     }
-    if let Err(err) = fs::rename(&staging, world) {
-        let _ = fs::rename(&displaced, world);
-        let _ = fs::remove_dir_all(&staging);
-        return Err(InstanceError::io(world)(err));
-    }
-    let _ = fs::remove_dir_all(&displaced);
-    Ok(safety)
+    swapped.map(|()| safety)
 }
 
 /// Remove a single managed backup archive.
@@ -688,7 +730,9 @@ mod tests {
                 "RandomSeed": 123456i64,
                 "Time": 9999i64,
                 "DayTime": 5000i64,
-                "Player": {"Health": 20.0f32}
+                "Player": {"Health": 20.0f32},
+                "DragonFight": {"DragonKilled": 1i8},
+                "DimensionData": {"1": {"DragonFight": {"DragonKilled": 1i8}, "Other": 1i8}}
             }),
         );
         fs::create_dir_all(w.join("region")).expect("region");
@@ -701,6 +745,7 @@ mod tests {
         fs::write(w.join("datapacks/my_dp/pack.mcmeta"), b"{}").expect("dp file");
         fs::create_dir_all(w.join("data/minecraft")).expect("data");
         fs::write(w.join("data/minecraft/world_gen_settings.dat"), b"seed-file").expect("wg");
+        fs::write(w.join("data/minecraft/game_rules.dat"), b"rules").expect("rules");
         fs::write(w.join("data/raids.dat"), b"raids").expect("raids");
 
         // Copy to another instance.
@@ -722,16 +767,28 @@ mod tests {
         reset_world(&w, WorldResetScope::End).expect("reset end");
         assert!(!w.join("DIM1").exists());
         assert!(w.join("region/r.0.0.mca").is_file());
+        let level = nbt::read_file(&w.join("level.dat")).expect("level");
+        assert!(get(&level, &["Data", "DragonFight"]).is_none());
+        assert!(get(&level, &["Data", "DimensionData", "1", "DragonFight"]).is_none());
+        assert!(get(&level, &["Data", "DimensionData", "1", "Other"]).is_some());
+        assert!(get(&level, &["Data", "Player"]).is_some(), "only the fight is forgotten");
 
         // Reset whole world: seed, datapacks, and world_gen_settings.dat survive; terrain & Time reset.
         reset_world(&w, WorldResetScope::WholeWorld).expect("reset whole");
         assert!(!w.join("region").exists());
         assert!(!w.join("data/raids.dat").exists());
         assert!(w.join("data/minecraft/world_gen_settings.dat").is_file());
+        assert!(w.join("data/minecraft/game_rules.dat").is_file());
         assert!(w.join("datapacks/my_dp/pack.mcmeta").is_file());
         let after_reset = read_world(&w).expect("read after reset");
         assert_eq!(after_reset.seed, Some(123456));
         assert_eq!(after_reset.ticks, 0);
+
+        // Something is left of a restore that was interrupted.
+        let left = game_a.join("saves/.xcv-restore/Survival/new");
+        fs::create_dir_all(&left).expect("left");
+        fs::copy(w.join("level.dat"), left.join("level.dat")).expect("left");
+        assert_eq!(list_worlds(&game_a).len(), 1);
 
         // Restore first backup: terrain and Nether come back, plus a safety backup was created.
         let safety = restore_world_backup(&w, &game_a, &first.path).expect("restore");
@@ -740,8 +797,27 @@ mod tests {
         assert!(w.join("DIM-1/region/r.0.0.mca").is_file());
         assert_eq!(read_world(&w).expect("restored").ticks, 9999);
         assert_eq!(list_world_backups(&game_a, "Survival").len(), 2);
+        assert!(!game_a.join("saves/.xcv-restore").exists());
 
         delete_world_backup(&safety.path).expect("delete backup");
         assert_eq!(list_world_backups(&game_a, "Survival").len(), 1);
+    }
+    #[test]
+    fn worlds_with_links_are_not_copied_in_part() {
+        let tmp = TempDir::new().expect("temp dir");
+        let linked = world(tmp.path(), "Linked", nbt!({"LevelName": "Linked"}));
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, linked.join("region")).expect("link");
+        #[cfg(windows)]
+        junction::create(&elsewhere, linked.join("region")).expect("link");
+
+        let zip = tmp.path().join("backup.zip");
+        assert!(matches!(backup_world(&linked, &zip), Err(InstanceError::HasLinks(_))));
+        assert!(!zip.exists());
+        assert!(clone_world(&linked, "Copy").is_err());
+        assert!(import_world(&linked, &tmp.path().join("other")).is_err());
+        assert_eq!(list_worlds(tmp.path()).len(), 1);
     }
 }

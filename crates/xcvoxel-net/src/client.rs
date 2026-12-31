@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, warn};
 use url::Url;
 use xcvoxel_core::{ProxyConfig, ProxyKind, unix_now};
-use xcvoxel_db::{Database, HttpCacheEntry};
+use xcvoxel_db::{HttpCache, HttpCacheEntry};
 
 use crate::cas::CasStore;
 use crate::error::{NetError, NetResult};
@@ -165,7 +165,7 @@ pub struct NetClient {
     rate_limiter: Arc<HostRateLimiter>,
     cas: Option<CasStore>,
     cache_db_path: Option<PathBuf>,
-    cache_db: Arc<Mutex<Option<Database>>>,
+    cache_db: Arc<Mutex<Option<HttpCache>>>,
     use_hardlinks: bool,
     online: Arc<watch::Sender<bool>>,
     connection_check: String,
@@ -477,7 +477,7 @@ impl NetClient {
     /// Run `action` on the shared cache database, opening it on first use.
     async fn with_db<T: Send + 'static>(
         &self,
-        action: impl FnOnce(&Database) -> xcvoxel_db::DbResult<T> + Send + 'static,
+        action: impl FnOnce(&HttpCache) -> xcvoxel_db::DbResult<T> + Send + 'static,
     ) -> NetResult<Option<T>> {
         let Some(db_path) = self.cache_db_path.clone() else {
             return Ok(None);
@@ -486,7 +486,7 @@ impl NetClient {
         tokio::task::spawn_blocking(move || {
             let mut guard = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.is_none() {
-                *guard = Some(Database::open(&db_path)?);
+                *guard = Some(HttpCache::open(&db_path)?);
             }
             match guard.as_ref() {
                 Some(db) => action(db).map(Some).map_err(NetError::from),
@@ -499,11 +499,11 @@ impl NetClient {
 
     async fn read_cache(&self, key: &str) -> NetResult<Option<HttpCacheEntry>> {
         let key = key.to_string();
-        Ok(self.with_db(move |db| db.get_cache(&key)).await?.flatten())
+        Ok(self.with_db(move |db| db.get(&key)).await?.flatten())
     }
 
     async fn write_cache(&self, entry: HttpCacheEntry) -> NetResult<()> {
-        self.with_db(move |db| db.put_cache(&entry)).await.map(|_| ())
+        self.with_db(move |db| db.put(&entry)).await.map(|_| ())
     }
 
     /// Download a single file with checksum validation, CAS blob deduplication, and retries.

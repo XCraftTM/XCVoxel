@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use tracing::warn;
 use xcvoxel_auth::{AccountManager, OsKeyringVault, SecretVault};
 use xcvoxel_core::{
-    LauncherConfig, LauncherPaths, LocaleRegistry, ProxyConfig, ThemeManifest, clean_file_name,
-    safe_join,
+    CoreError, LauncherConfig, LauncherPaths, LocaleRegistry, ProxyConfig, ThemeManifest,
+    clean_file_name, safe_join,
 };
 use xcvoxel_db::Database;
 use xcvoxel_instance::ContentScanner;
 use xcvoxel_net::NetClient;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::games::Game;
 use crate::stores::StoreSet;
 
@@ -34,6 +34,7 @@ pub(crate) struct Inner {
     pub vault: Arc<dyn SecretVault>,
     pub scanner: ContentScanner,
     pub config: RwLock<LauncherConfig>,
+    pub config_was_unreadable: bool,
     pub db: Mutex<Database>,
     pub stores: RwLock<StoreSet>,
     pub games: Mutex<HashMap<String, Game>>,
@@ -46,11 +47,25 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Language of the system, if the launcher speaks it.
-fn system_language() -> Option<String> {
+pub fn system_language() -> Option<String> {
     let full = sys_locale::get_locale()?;
     let code = full.split(['-', '_']).next()?.to_lowercase();
     let is_known = LocaleRegistry::load(None, &[]).list().iter().any(|l| l.code == code);
     is_known.then_some(code)
+}
+
+/// The settings, and whether they had to start over because nobody can read the file. It stays next
+/// to the new one.
+fn read_config(file: &Path) -> AppResult<(LauncherConfig, bool)> {
+    match LauncherConfig::load_or_default(file) {
+        Err(CoreError::TomlParse { source, .. }) => {
+            warn!(%source, "the settings cannot be read and start over");
+            let aside = file.with_extension("toml.broken");
+            fs::rename(file, &aside).map_err(AppError::io(&aside))?;
+            Ok((LauncherConfig::default(), true))
+        }
+        config => Ok((config?, false)),
+    }
 }
 
 impl Launcher {
@@ -58,7 +73,9 @@ impl Launcher {
     pub fn open(paths: LauncherPaths) -> AppResult<Self> {
         let is_first_start = !paths.config_file().exists();
         let launcher = Self::with_vault(paths, Arc::new(OsKeyringVault::new()))?;
-        if is_first_start && let Some(locale) = system_language() {
+        if (is_first_start || launcher.config_was_unreadable())
+            && let Some(locale) = system_language()
+        {
             launcher.inner.config.write().unwrap_or_else(PoisonError::into_inner).locale = locale;
         }
         Ok(launcher)
@@ -66,11 +83,14 @@ impl Launcher {
 
     pub fn with_vault(paths: LauncherPaths, vault: Arc<dyn SecretVault>) -> AppResult<Self> {
         paths.ensure_dirs()?;
-        let config = LauncherConfig::load_or_default(&paths.config_file())?;
+        let (config, config_was_unreadable) = read_config(&paths.config_file())?;
         let db = Database::open(&paths.database_file())?;
+        if let Err(err) = db.move_cache(&paths.http_cache_file()) {
+            warn!(%err, "could not move the cache out of the database");
+        }
         let net = NetClient::with_cache_db(
             Some(paths.blobs_dir()),
-            Some(paths.database_file()),
+            Some(paths.http_cache_file()),
             config.use_hardlinks,
         )?;
         let proxy_password = vault.get_secret(PROXY_PASSWORD_KEY).ok().flatten();
@@ -84,6 +104,7 @@ impl Launcher {
                 vault,
                 net,
                 config: RwLock::new(config),
+                config_was_unreadable,
                 db: Mutex::new(db),
                 stores: RwLock::default(),
                 games: Mutex::default(),
@@ -114,6 +135,11 @@ impl Launcher {
 
     pub fn config(&self) -> LauncherConfig {
         self.inner.config.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether the settings started over, because their file could not be read.
+    pub fn config_was_unreadable(&self) -> bool {
+        self.inner.config_was_unreadable
     }
 
     pub fn save_config(&self, config: &LauncherConfig) -> AppResult<()> {
@@ -204,5 +230,29 @@ impl Launcher {
 
     pub(crate) fn concurrency(&self) -> usize {
         usize::from(self.config().max_concurrent_downloads).max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xcvoxel_auth::MemoryVault;
+
+    use super::*;
+
+    #[test]
+    fn unreadable_settings_are_put_aside() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let paths = LauncherPaths::from_root(tmp.path(), true);
+        let open = || Launcher::with_vault(paths.clone(), Arc::new(MemoryVault::default()));
+        for broken in ["theme_id = ", "\0\0\0"] {
+            fs::write(paths.config_file(), broken).expect("write");
+            let launcher = open().expect("starts anyway");
+            assert!(launcher.config_was_unreadable());
+            assert_eq!(launcher.config(), LauncherConfig::default());
+            let aside = fs::read_to_string(tmp.path().join("config.toml.broken")).expect("aside");
+            assert_eq!(aside, broken);
+            launcher.save_config(&launcher.config()).expect("save");
+            assert!(!open().expect("open").config_was_unreadable());
+        }
     }
 }

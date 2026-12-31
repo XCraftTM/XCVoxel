@@ -14,6 +14,8 @@ use crate::error::{InstanceError, InstanceResult};
 
 const DEFAULT_PORT: u16 = 25565;
 const TIMEOUT: Duration = Duration::from_secs(6);
+/// The status is there already by then, so nobody has to wait long.
+const PONG_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_STATUS_BYTES: usize = 2 * 1024 * 1024;
 
 /// A piece of the server's message with one style.
@@ -59,13 +61,28 @@ pub fn split_address(address: &str) -> (String, Option<u16>) {
 }
 
 pub async fn ping_server(address: &str) -> InstanceResult<ServerStatus> {
-    tokio::time::timeout(TIMEOUT, ping_inner(address))
+    let (mut stream, mut status) = tokio::time::timeout(TIMEOUT, ask_status(address))
         .await
         .map_err(|_| InstanceError::Ping("timed out".to_string()))?
-        .map_err(|err| InstanceError::Ping(err.to_string()))
+        .map_err(|err| InstanceError::Ping(err.to_string()))?;
+    // Some servers and proxies never answer this. The status is still good, and so is the time it
+    // took.
+    if let Ok(Ok(latency_ms)) = tokio::time::timeout(PONG_TIMEOUT, latency(&mut stream)).await {
+        status.latency_ms = latency_ms;
+    }
+    Ok(status)
 }
 
-async fn ping_inner(address: &str) -> std::io::Result<ServerStatus> {
+async fn latency(stream: &mut TcpStream) -> std::io::Result<u32> {
+    let sent = Instant::now();
+    let mut ping = vec![0x01];
+    ping.extend_from_slice(&[0; 8]);
+    stream.write_all(&framed(&ping)).await?;
+    read_packet(stream).await?;
+    Ok(sent.elapsed().as_millis() as u32)
+}
+
+async fn ask_status(address: &str) -> std::io::Result<(TcpStream, ServerStatus)> {
     let (host, port) = split_address(address);
     if host.is_empty() {
         return Err(invalid("empty address"));
@@ -84,10 +101,12 @@ async fn ping_inner(address: &str) -> std::io::Result<ServerStatus> {
     handshake.extend_from_slice(host.as_bytes());
     handshake.extend_from_slice(&port.to_be_bytes());
     write_varint(&mut handshake, 1);
+    let sent = Instant::now();
     stream.write_all(&framed(&handshake)).await?;
     stream.write_all(&framed(&[0x00])).await?;
 
     let packet = read_packet(&mut stream).await?;
+    let latency_ms = sent.elapsed().as_millis() as u32;
     let mut body = packet.as_slice();
     if read_varint(&mut body).await? != 0 {
         return Err(invalid("unexpected packet"));
@@ -95,16 +114,7 @@ async fn ping_inner(address: &str) -> std::io::Result<ServerStatus> {
     let len = read_varint(&mut body).await? as usize;
     let json = body.get(..len).ok_or_else(|| invalid("incomplete status"))?;
     let json: Value = serde_json::from_slice(json).map_err(|_| invalid("status is not JSON"))?;
-
-    let sent = Instant::now();
-    let mut ping = vec![0x01];
-    ping.extend_from_slice(&[0; 8]);
-    stream.write_all(&framed(&ping)).await?;
-    // Some proxies close the connection instead of answering; the status is still good.
-    let _ = read_packet(&mut stream).await;
-    let latency_ms = sent.elapsed().as_millis() as u32;
-
-    Ok(ServerStatus { latency_ms, ..parse_status(&json) })
+    Ok((stream, ServerStatus { latency_ms, ..parse_status(&json) }))
 }
 
 /// Look up `_minecraft._tcp.<host>`.
@@ -312,8 +322,8 @@ mod tests {
         assert_eq!(status.motd[3].color, Some(0xFF5555));
     }
 
-    #[tokio::test]
-    async fn talks_to_a_server() {
+    /// Ask a server that only answers the ping if `has_pong`.
+    async fn ask_test_server(has_pong: bool) -> ServerStatus {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("address").port();
         tokio::spawn(async move {
@@ -327,10 +337,21 @@ mod tests {
             body.extend_from_slice(json);
             stream.write_all(&framed(&body)).await.expect("answer");
             let ping = read_packet(&mut stream).await.expect("ping");
-            stream.write_all(&framed(&ping)).await.expect("pong");
+            if has_pong {
+                stream.write_all(&framed(&ping)).await.expect("pong");
+            }
+            // Keep the connection open until the other side gives up.
+            let _ = stream.read_u8().await;
         });
-        let status = ping_server(&format!("127.0.0.1:{port}")).await.expect("status");
-        assert_eq!((status.online, status.max, status.motd_text().as_str()), (1, 5, "Hi"));
+        ping_server(&format!("127.0.0.1:{port}")).await.expect("status")
+    }
+
+    #[tokio::test]
+    async fn talks_to_servers_with_and_without_a_pong() {
+        for has_pong in [true, false] {
+            let status = ask_test_server(has_pong).await;
+            assert_eq!((status.online, status.max, status.motd_text().as_str()), (1, 5, "Hi"));
+        }
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use tracing::info;
 
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 
 struct Migration {
     version: i64,
@@ -11,6 +11,8 @@ struct Migration {
     sql: &'static str,
 }
 
+/// Older versions refuse a database with migrations they do not know. So a new mod loader or kind
+/// of store, which they would misread, needs one as well, even if its SQL is empty.
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -195,12 +197,17 @@ fn use_wal(conn: &Connection) -> DbResult<()> {
     }
 }
 
-/// Configure SQLite pragmas and apply all pending schema migrations atomically.
-pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
+/// What every connection needs, so that several programs can use a database at once.
+pub(crate) fn configure(conn: &Connection) -> DbResult<()> {
     conn.pragma_update(None, "busy_timeout", 5000_i64)?;
     use_wal(conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(conn.pragma_update(None, "synchronous", "NORMAL")?)
+}
+
+/// Configure SQLite pragmas and apply all pending schema migrations atomically.
+pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
+    configure(conn)?;
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -211,6 +218,10 @@ pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
     )?;
 
     let version_query = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations";
+    let current: i64 = conn.query_row(version_query, [], |row| row.get(0))?;
+    if MIGRATIONS.last().is_some_and(|newest| newest.version < current) {
+        return Err(DbError::Newer);
+    }
     for migration in MIGRATIONS {
         let current: i64 = conn.query_row(version_query, [], |row| row.get(0))?;
         if migration.version <= current {

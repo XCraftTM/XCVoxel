@@ -1407,6 +1407,12 @@ name = "Deutsch"
 "accounts.remove_title" = "Konto „{name}“ entfernen?"
 "accounts.remove_body" = "XCVoxel vergisst dieses Konto. Deine Welten bleiben erhalten."
 
+# Start
+"start.failed" = "XCVoxel konnte nicht starten"
+"start.newer_data" = "Diese Daten hat zuletzt eine neuere Version von XCVoxel benutzt. Installiere die neueste Version, um damit weiterzumachen."
+"start.config_reset" = "Deine Einstellungen beginnen von vorn"
+"start.config_reset_body" = "XCVoxel konnte sie nicht lesen. Die alte Datei liegt neben der neuen und heißt config.toml.broken."
+
 # Notices
 "notice.low_memory" = "Wenig Arbeitsspeicher frei"
 "notice.low_memory_body" = "Frei sind {free} GB, das Spiel darf bis zu {max} GB nutzen."
@@ -1420,6 +1426,7 @@ name = "Deutsch"
 "notice.save_failed" = "Die Änderung konnte nicht gespeichert werden"
 "notice.delete_failed" = "Löschen nicht möglich"
 "notice.in_use" = "Ein anderes Programm benutzt einige dieser Dateien noch. Schließe es und versuche es noch einmal. Andere sind vielleicht schon im Papierkorb."
+"notice.has_links" = "Ein Teil dieser Welt ist nur verknüpft und würde in einer Kopie fehlen. Verschiebe ihn zuerst in den Ordner der Welt."
 "notice.needs_rosetta" = "Diese Version ist für Intel-Prozessoren gemacht und braucht Rosetta von Apple. Gib im Terminal ein: softwareupdate --install-rosetta"
 "notice.job_failed" = "Das hat nicht geklappt"
 

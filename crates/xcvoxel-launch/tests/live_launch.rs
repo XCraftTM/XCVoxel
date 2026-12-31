@@ -29,8 +29,9 @@ async fn launch(loader: LoaderKind, mc_version: &str, loader_marker: &str) -> Ve
     let root = std::env::temp_dir().join("xcvoxel-e2e");
     let paths = LauncherPaths::from_root(&root, true);
     paths.ensure_dirs().expect("folders");
-    let net = NetClient::with_cache_db(Some(paths.blobs_dir()), Some(paths.database_file()), true)
-        .expect("net client");
+    let net =
+        NetClient::with_cache_db(Some(paths.blobs_dir()), Some(paths.http_cache_file()), true)
+            .expect("net client");
 
     let slug = format!("{loader:?}-{mc_version}").to_lowercase();
     let cfg = PrepareConfig {

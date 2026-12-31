@@ -44,6 +44,7 @@ impl RgbaColor {
         };
 
         match hex.len() {
+            _ if !hex.is_ascii() => Err(CoreError::InvalidHexColor { value: value.to_string() }),
             6 => Ok(Self {
                 r: parse_byte(&hex[0..2])?,
                 g: parse_byte(&hex[2..4])?,
@@ -700,6 +701,7 @@ mod tests {
             RgbaColor { r: 0x00, g: 0xE5, b: 0xFF, a: 0x1C }
         );
         assert!(RgbaColor::parse_hex("#12345").is_err());
+        assert!(RgbaColor::parse_hex("#aäb12").is_err());
         assert!(RgbaColor::parse_hex("#GGGGGG").is_err());
     }
 

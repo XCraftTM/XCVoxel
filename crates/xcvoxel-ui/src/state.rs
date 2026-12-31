@@ -19,6 +19,7 @@ use xcvoxel_core::{
     ThemeRegistry, UpdateChannel, local_time, unix_now,
 };
 use xcvoxel_db::DbResult;
+use xcvoxel_instance::HAS_LINKS;
 use xcvoxel_instance::{ContentKind, InstanceSettings};
 use xcvoxel_java::JavaInstallation;
 use xcvoxel_launch::{CrashHint, LaunchStage, LogStream, NEEDS_ROSETTA};
@@ -651,6 +652,7 @@ impl LauncherState {
         let known = [
             (OFFLINE, "offline.error"),
             (IN_USE, "notice.in_use"),
+            (HAS_LINKS, "notice.has_links"),
             (NEEDS_ROSETTA, "notice.needs_rosetta"),
             (APP_NOT_APPROVED, "accounts.not_approved"),
             (NO_LICENSE, "accounts.no_license"),

@@ -56,7 +56,7 @@ fn project_url(item: &ContentItem) -> Option<String> {
             "modrinth" if !tracked.project_id.is_empty() => {
                 return Some(format!("https://modrinth.com/project/{}", tracked.project_id));
             }
-            "github" if !tracked.project_id.is_empty() => {
+            "github-releases" if !tracked.project_id.is_empty() => {
                 return Some(format!("https://github.com/{}", tracked.project_id));
             }
             _ => {}
@@ -201,6 +201,17 @@ mod tests {
                 ..TrackedFile::default()
             }),
         }
+    }
+
+    #[test]
+    fn projects_on_github_are_linked() {
+        let mut item = sample("Tool", "1", true);
+        item.tracked = Some(TrackedFile {
+            store_id: "github-releases".into(),
+            project_id: "owner/tool".into(),
+            ..TrackedFile::default()
+        });
+        assert_eq!(project_url(&item).as_deref(), Some("https://github.com/owner/tool"));
     }
 
     #[test]

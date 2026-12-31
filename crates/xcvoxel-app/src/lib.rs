@@ -49,7 +49,7 @@ pub use error::{AppError, AppResult, IN_USE};
 pub use game_pictures::GamePicture;
 pub use games::LaunchRequest;
 pub use instances::{DuplicateGroup, DuplicateOptions, NewInstance, duplicate_entries};
-pub use launcher::Launcher;
+pub use launcher::{Launcher, system_language};
 pub use links::StoreLinks;
 pub use packs::PackOptions;
 pub use project_facts::{Repository, SecurityCheck, SecurityResult};
