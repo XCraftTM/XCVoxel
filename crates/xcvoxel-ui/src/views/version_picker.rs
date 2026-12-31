@@ -83,13 +83,33 @@ fn version_rows(
         .collect()
 }
 
+/// What to pick instead of a version the loader has no builds for: the one an instance has now, but
+/// never another one the user did not ask for. New instances start with the newest release.
+fn fallback(
+    manifest: &VersionManifestV2,
+    current: Option<&Build>,
+    supported: Option<&HashSet<String>>,
+) -> Option<SharedString> {
+    match current {
+        Some((version, ..)) => {
+            supported.is_none_or(|all| all.contains(version)).then(|| version.clone().into())
+        }
+        None => version_rows(manifest, "", false, supported).into_iter().next().map(|row| row.id),
+    }
+}
+
 /// Something else was picked.
 pub struct VersionPicked;
+
+/// Minecraft version, loader and its version.
+type Build = (String, LoaderKind, Option<String>);
 
 pub struct VersionPicker {
     shell: Entity<XcVoxelShell>,
     search: Entity<InputState>,
     snapshots: bool,
+    /// What the instance has now.
+    current: Option<Build>,
     version: Option<SharedString>,
     loader: LoaderKind,
     /// `None` follows the recommended build.
@@ -107,10 +127,10 @@ pub struct VersionPicker {
 impl EventEmitter<VersionPicked> for VersionPicker {}
 
 impl VersionPicker {
-    /// Starts with `(Minecraft version, loader, loader version)` or the newest release.
+    /// Starts with what an instance has, or with the newest release.
     pub fn new(
         shell: &Entity<XcVoxelShell>,
-        current: Option<(String, LoaderKind, Option<String>)>,
+        current: Option<Build>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -129,7 +149,7 @@ impl VersionPicker {
                 }
             }),
         ];
-        let (version, loader, loader_version) = match current {
+        let (version, loader, loader_version) = match current.clone() {
             Some((version, loader, build)) => (Some(version.into()), loader, build),
             None => (None, LoaderKind::Vanilla, None),
         };
@@ -141,6 +161,7 @@ impl VersionPicker {
             shell: shell.clone(),
             search,
             snapshots: on_snapshot,
+            current,
             version,
             loader,
             loader_version,
@@ -178,8 +199,7 @@ impl VersionPicker {
                 supported.is_none_or(|supported| supported.contains(version.as_ref()))
             };
             if !self.version.as_ref().is_some_and(fits) {
-                let releases = version_rows(manifest, "", false, supported);
-                let version = releases.into_iter().next().map(|row| row.id);
+                let version = fallback(manifest, self.current.as_ref(), supported);
                 self.pick_version(version, cx);
             }
             let picked = self.rows.iter().position(|row| Some(&row.id) == self.version.as_ref());
@@ -190,10 +210,17 @@ impl VersionPicker {
 
     fn pick_version(&mut self, version: Option<SharedString>, cx: &mut Context<Self>) {
         self.version = version;
-        self.loader_version = None;
+        self.loader_version = self.current_build();
         self.load_builds(cx);
         cx.emit(VersionPicked);
         cx.notify();
+    }
+
+    /// The version of the loader the instance has, if it fits to what is picked.
+    fn current_build(&self) -> Option<String> {
+        let (version, loader, build) = self.current.as_ref()?;
+        let is_same = self.version.as_deref() == Some(version) && self.loader == *loader;
+        build.clone().filter(|_| is_same)
     }
 
     fn pick_loader(&mut self, loader: LoaderKind, cx: &mut Context<Self>) {
@@ -201,7 +228,7 @@ impl VersionPicker {
             return;
         }
         self.loader = loader;
-        self.loader_version = None;
+        self.loader_version = self.current_build();
         self.supported = None;
         self.load_supported(cx);
         self.load_builds(cx);
@@ -413,7 +440,8 @@ impl VersionPicker {
 impl Render for VersionPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let loaders = self.loader_row(cx).into_any_element();
-        let builds = (self.loader != LoaderKind::Vanilla).then(|| self.build_row(cx));
+        let has_builds = self.loader != LoaderKind::Vanilla && self.version.is_some();
+        let builds = has_builds.then(|| self.build_row(cx));
         let versions = self.version_list(cx);
         let state = &self.shell.read(cx).state;
         let p = state.palette;
@@ -506,6 +534,18 @@ mod tests {
         let rows = version_rows(&manifest(), "", true, Some(&supported));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "1.21.11");
+    }
+
+    #[test]
+    fn existing_instances_never_jump_to_another_version() {
+        let current = ("1.8.9".to_string(), LoaderKind::Forge, None);
+        let neoforge = HashSet::from(["26.3".to_string()]);
+        let forge = HashSet::from(["26.3".to_string(), "1.8.9".to_string()]);
+        let pick = |current: Option<&Build>, supported| fallback(&manifest(), current, supported);
+        assert_eq!(pick(Some(&current), Some(&neoforge)), None);
+        assert_eq!(pick(Some(&current), Some(&forge)).as_deref(), Some("1.8.9"));
+        assert_eq!(pick(Some(&current), None).as_deref(), Some("1.8.9"));
+        assert_eq!(pick(None, Some(&neoforge)).as_deref(), Some("26.3"));
     }
 
     #[test]

@@ -528,15 +528,18 @@ impl ScreenshotsTab {
         let images: Vec<PathBuf> = self.selected.iter().cloned().collect();
         let shell = self.shell.clone();
         pick_folder(window, cx, move |folder, _, cx| {
-            let result = screenshots::export(&images, &folder);
-            shell.update(cx, |shell, cx| {
-                if let Some(count) = shell.state.check(result.map_err(Into::into)) {
-                    let n = count.to_string();
-                    let title = shell.state.tf("screenshots.exported", &[("n", &n)]);
-                    shell.state.notify(NoticeKind::Success, title, None);
-                    open_folder(&folder, cx);
-                }
-                cx.notify();
+            shell.update(cx, |_, cx| {
+                let target = folder.clone();
+                let export = move |_| screenshots::export(&images, &target);
+                backend::run_blocking(cx, export, move |shell: &mut XcVoxelShell, result, cx| {
+                    if let Some(count) = shell.state.check(result.map_err(Into::into)) {
+                        let n = count.to_string();
+                        let title = shell.state.tf("screenshots.exported", &[("n", &n)]);
+                        shell.state.notify(NoticeKind::Success, title, None);
+                        open_folder(&folder, cx);
+                    }
+                })
+                .detach();
             });
         });
     }

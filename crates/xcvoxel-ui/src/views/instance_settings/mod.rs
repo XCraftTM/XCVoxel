@@ -10,7 +10,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Task, Window, div,
+    AnyElement, Context, Entity, Focusable as _, FontWeight, SharedString, Subscription, Task,
+    Window, div,
 };
 use xcvoxel_app::InstanceStorage;
 use xcvoxel_core::{
@@ -104,14 +105,17 @@ impl SettingsTab {
         let notes =
             cx.new(|cx| TextareaState::new(window, cx).default_value(settings.notes.clone()));
         // Written while the user types, so nothing is lost when the tab closes.
-        let save = |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
-            if matches!(event, InputEvent::Change) {
-                this.save_fields(cx);
-            }
-        };
         let subscriptions = [
-            cx.subscribe(&name, move |this, _, event, cx| save(this, event, cx)),
-            cx.subscribe(&notes, move |this, _, event, cx| save(this, event, cx)),
+            cx.subscribe(&name, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.save_name(cx);
+                }
+            }),
+            cx.subscribe(&notes, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.save_notes(cx);
+                }
+            }),
         ];
         let (handle, instance) = (shell.clone(), Some(id.clone()));
         let options = cx.new(|cx| GameOptionsView::new(handle, automatic, instance, window, cx));
@@ -159,7 +163,7 @@ impl SettingsTab {
         }
     }
 
-    fn save_fields(&mut self, cx: &mut Context<Self>) {
+    fn save_name(&mut self, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_string();
         let state = &self.shell.read(cx).state;
         if state.instance(&self.id).is_some_and(|inst| inst.name != name) {
@@ -169,10 +173,30 @@ impl SettingsTab {
                 cx.notify();
             });
         }
+    }
+
+    fn save_notes(&mut self, cx: &mut Context<Self>) {
         let notes = self.notes.read(cx).value().trim_end().to_string();
         if notes != self.settings.notes {
             self.edit(|settings| settings.notes = notes, cx);
         }
+    }
+
+    /// Show what was changed elsewhere, but not while the user types there.
+    fn fill_fields(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let inst = self.shell.read(cx).state.instance(&self.id);
+        let name = inst.map(|inst| inst.name.clone()).unwrap_or_default();
+        self.name.update(cx, |field, cx| {
+            if field.value().trim() != name && !field.focus_handle(cx).is_focused(window) {
+                field.set_value(name, window, cx);
+            }
+        });
+        self.notes.update(cx, |field, cx| {
+            let notes = &self.settings.notes;
+            if field.value().trim_end() != notes && !field.focus_handle(cx).is_focused(window) {
+                field.set_value(notes.clone(), window, cx);
+            }
+        });
     }
 
     fn edit_sync(&mut self, change: impl FnOnce(&mut InstanceSyncConfig), cx: &mut Context<Self>) {
@@ -791,10 +815,11 @@ impl SettingsTab {
 }
 
 impl Render for SettingsTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.seen != self.shell.read(cx).state.files_revision {
             self.reload(cx);
         }
+        self.fill_fields(window, cx);
         if self.section == Section::General {
             self.load_storage(cx);
         }
