@@ -155,6 +155,24 @@ pub fn known_client_config(rel_path: &str) -> Option<&'static KnownClientConfig>
         .find(|entry| entry.paths.iter().any(|p| p.eq_ignore_ascii_case(&lower)))
 }
 
+/// Whether every system allows a file with this name and takes it for the same one. Windows reads
+/// `mods.` as `mods`, and `a:b` as a part of the file `a`.
+pub fn is_portable_name(name: &str) -> bool {
+    let is_allowed = |c: char| !c.is_control() && !r#"<>:"/\|?*"#.contains(c);
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let is_device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|device| {
+            let mut number = stem.strip_prefix(device).unwrap_or_default().chars();
+            number.next().is_some_and(|c| c.is_ascii_digit() || "\u{b9}\u{b2}\u{b3}".contains(c))
+                && number.next().is_none()
+        });
+    !name.is_empty()
+        && !name.starts_with(' ')
+        && !name.ends_with([' ', '.'])
+        && !is_device
+        && name.chars().all(is_allowed)
+}
+
 /// Normalize and validate a relative path inside an instance's `minecraft/` folder (file or
 /// directory). Rejects traversal (`..`), absolute paths, and volatile lock/runtime folders.
 pub fn normalize_game_path(raw: &str, allow_saves: bool) -> Option<String> {
@@ -169,7 +187,7 @@ pub fn normalize_game_path(raw: &str, allow_saves: bool) -> Option<String> {
         match comp {
             Component::Normal(part) => {
                 let s = part.to_str()?.trim();
-                if s.is_empty() {
+                if !is_portable_name(s) {
                     return None;
                 }
                 parts.push(s);
@@ -179,7 +197,8 @@ pub fn normalize_game_path(raw: &str, allow_saves: bool) -> Option<String> {
         }
     }
     let first = parts.first()?.to_ascii_lowercase();
-    let blocked = ["logs", "crash-reports", "mods", "natives", "libraries", "assets", ".index"];
+    let blocked =
+        ["logs", "crash-reports", "mods", "coremods", "natives", "libraries", "assets", ".index"];
     if blocked.contains(&first.as_str()) || (!allow_saves && first == "saves") {
         return None;
     }
@@ -203,7 +222,7 @@ pub fn normalize_config_path(raw: &str) -> Option<String> {
         match comp {
             Component::Normal(part) => {
                 let s = part.to_str()?.trim();
-                if s.is_empty() {
+                if !is_portable_name(s) {
                     return None;
                 }
                 parts.push(s);
@@ -629,6 +648,20 @@ mod tests {
         assert_eq!(normalize_config_path("../options.txt"), None);
         assert_eq!(normalize_config_path("/etc/passwd"), None);
         assert_eq!(normalize_config_path("   "), None);
+    }
+
+    #[test]
+    fn nothing_leads_into_the_mods_folder() {
+        for path in ["mods", "Mods/x.jar", "mods./x.jar", "./mods/x.jar", "mods::$DATA/x.jar"] {
+            assert_eq!(normalize_game_path(path, true), None, "{path}");
+        }
+        for path in ["a:b", "maps/nul.txt", "maps/COM1", "maps/x ./y", "saves/World/x."] {
+            assert_eq!(normalize_game_path(path, true), None, "{path}");
+        }
+        for path in ["schematics/house 1.2.litematic", "maps/community", "saves/Mein Übungsland"] {
+            assert_eq!(normalize_game_path(path, true).as_deref(), Some(path));
+        }
+        assert_eq!(normalize_game_path("saves/World", false), None);
     }
 
     #[test]

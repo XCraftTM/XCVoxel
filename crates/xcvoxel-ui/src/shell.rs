@@ -1912,7 +1912,10 @@ impl XcVoxelShell {
     }
 
     pub fn fill_generated_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let generated = generate_passphrase();
+        let generated = match generate_passphrase() {
+            Ok(generated) => generated,
+            Err(err) => return self.state.notify_error("sync.failed", &err.into()),
+        };
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(generated.clone()));
         self.sync_passphrase.update(cx, |input, cx| {
             input.set_value(generated, window, cx);
@@ -1922,16 +1925,27 @@ impl XcVoxelShell {
         cx.notify();
     }
 
-    fn current_setup_passphrase(&self, cx: &App) -> Option<String> {
-        let raw = self.sync_passphrase.read(cx).value().trim().to_string();
-        (!raw.is_empty()).then_some(raw)
+    /// The passphrase for the vault to connect, if it is meant to be encrypted. `None` if the user
+    /// still has to enter it.
+    fn setup_passphrase(&mut self, cx: &mut Context<Self>) -> Option<Option<String>> {
+        if !self.state.sync_encrypt_setup {
+            return Some(None);
+        }
+        let passphrase = self.sync_passphrase.read(cx).value().trim().to_string();
+        if passphrase.is_empty() {
+            self.state.device_sync_error =
+                Some(self.state.t("sync.passphrase_missing").to_string());
+            cx.notify();
+            return None;
+        }
+        Some(Some(passphrase))
     }
 
     pub fn connect_folder_sync(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.state.device_sync_running {
             return;
         }
-        let passphrase = self.current_setup_passphrase(cx);
+        let Some(passphrase) = self.setup_passphrase(cx) else { return };
         self.state.device_sync_running = true;
         self.state.device_sync_error = None;
         let launcher = backend::launcher(cx);
@@ -1967,7 +1981,7 @@ impl XcVoxelShell {
             cx.notify();
             return;
         }
-        let passphrase = self.current_setup_passphrase(cx);
+        let Some(passphrase) = self.setup_passphrase(cx) else { return };
         self.sync_webdav_pass.update(cx, |input, cx| input.set_value("", window, cx));
         self.state.device_sync_running = true;
         self.state.device_sync_error = None;
@@ -2008,6 +2022,7 @@ impl XcVoxelShell {
         if self.state.device_sync_running || !self.state.device_sync.is_configured() {
             return;
         }
+        self.flush_pending_config();
         self.state.device_sync_running = true;
         self.state.device_sync_error = None;
         let launcher = backend::launcher(cx);
@@ -2021,11 +2036,12 @@ impl XcVoxelShell {
                         shell.state.device_sync = run.config;
                         shell.state.sync_conflicts = run.conflicts;
                         shell.state.sync_backups = run.backups;
-                        shell.state.device_sync_error = None;
-                        if run.summary.downloaded > 0
-                            || run.summary.merged > 0
-                            || run.summary.deleted_local > 0
-                        {
+                        shell.state.device_sync_error = run.problems.first().map(|first| {
+                            let title = shell.state.tn("sync.problems", run.problems.len());
+                            let label = shell.state.sync_entry_label(&first.key);
+                            format!("{title} {label}: {}", first.message)
+                        });
+                        if run.summary.changed_local() {
                             shell.reload_after_device_sync(cx);
                         }
                         if show_toast {
@@ -2045,9 +2061,13 @@ impl XcVoxelShell {
                         }
                     }
                     Err(err) => {
+                        // Some of it may be done.
+                        shell.reload_after_device_sync(cx);
                         shell.handle_device_sync_error(&err);
                         if show_toast {
-                            shell.state.notify_error("sync.failed", &err);
+                            let title = shell.state.t("sync.failed");
+                            let text = shell.state.device_sync_error.clone();
+                            shell.state.notify(NoticeKind::Error, title, text);
                         }
                     }
                 }
@@ -2057,20 +2077,20 @@ impl XcVoxelShell {
         cx.notify();
     }
 
-    pub fn resolve_sync_conflict(
+    pub fn resolve_sync_conflicts(
         &mut self,
-        conflict: SyncConflict,
+        conflicts: Vec<SyncConflict>,
         choice: ConflictChoice,
         cx: &mut Context<Self>,
     ) {
-        let key = conflict.key.clone();
+        let keys: Vec<String> = conflicts.iter().map(|conflict| conflict.key.clone()).collect();
         let launcher = backend::launcher(cx);
         backend::run(
             cx,
-            async move { launcher.resolve_device_conflict(conflict, choice).await },
+            async move { launcher.resolve_device_conflicts(conflicts, choice).await },
             move |shell, result, cx| match result {
                 Ok(()) => {
-                    shell.state.sync_conflicts.retain(|c| c.key != key);
+                    shell.state.sync_conflicts.retain(|c| !keys.contains(&c.key));
                     shell.reload_after_device_sync(cx);
                     let title = shell.state.t("sync.conflict_resolved");
                     shell.state.notify(NoticeKind::Success, title, None);
@@ -2108,18 +2128,19 @@ impl XcVoxelShell {
                 ) {
                     self.state.sync_encrypt_setup = true;
                 }
-                match sync_err {
-                    xcvoxel_app::SyncError::EncryptionRequired => {
-                        self.state.t("sync.err_encryption_required").to_string()
-                    }
-                    xcvoxel_app::SyncError::WrongPassphrase => {
-                        self.state.t("sync.err_wrong_passphrase").to_string()
-                    }
-                    xcvoxel_app::SyncError::Unauthorized => {
-                        self.state.t("sync.err_unauthorized").to_string()
-                    }
-                    _ => self.state.explain(err),
-                }
+                use xcvoxel_app::SyncError;
+                let key = match sync_err {
+                    SyncError::EncryptionRequired => "sync.err_encryption_required",
+                    SyncError::WrongPassphrase => "sync.err_wrong_passphrase",
+                    SyncError::NotEncrypted => "sync.err_not_encrypted",
+                    SyncError::EncryptionGone => "sync.err_encryption_gone",
+                    SyncError::Unauthorized => "sync.err_unauthorized",
+                    SyncError::VaultMissing => "sync.err_vault_missing",
+                    SyncError::OtherVault => "sync.err_other_vault",
+                    SyncError::UnsupportedVersion(_) => "sync.err_newer_version",
+                    _ => "",
+                };
+                if key.is_empty() { self.state.explain(err) } else { self.state.t(key).to_string() }
             }
             _ => self.state.explain(err),
         };
@@ -2127,13 +2148,38 @@ impl XcVoxelShell {
     }
 
     fn reload_after_device_sync(&mut self, cx: &mut Context<Self>) {
-        let launcher = backend::launcher(cx);
-        self.state.config = launcher.config();
-        self.state.reload_themes();
+        self.apply_config(cx);
         self.state.refresh_instances();
         self.state.refresh_stores();
         self.state.files_revision += 1;
         self.refresh_sync(cx);
+    }
+
+    /// Use the saved settings after something else than this window changed them.
+    fn apply_config(&mut self, cx: &mut Context<Self>) {
+        self.save_config_soon = None;
+        let config = backend::launcher(cx).config();
+        let old = std::mem::replace(&mut self.state.config, config);
+        self.state.reload_themes();
+        let manifest = self.state.active_theme();
+        self.state.palette = apply_theme(&manifest, self.state.config.density, cx);
+        motion::set(self.state.config.motion, cx);
+        crate::keys::bind(&self.state.config, cx);
+        // Inputs do not follow by themselves. Without a window, the next one has new ones.
+        let (shell, locale) = (cx.entity(), self.state.config.locale.clone());
+        cx.defer(move |cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.sync_color_pickers(window, cx);
+                        if locale != old.locale {
+                            shell.set_locale(&locale, window, cx);
+                        }
+                    });
+                    window.refresh();
+                });
+            }
+        });
     }
 
     /// Switch to another base theme. Switching among the bundled XC themes keeps the chosen

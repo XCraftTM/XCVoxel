@@ -8,11 +8,11 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use xcvoxel_core::{
-    OptionsSyncCategories, SyncProfile, known_client_config, normalize_config_path,
-    normalize_game_path, safe_join, write_file_atomic,
+    OptionsSyncCategories, SyncProfile, known_client_config, local_time, normalize_config_path,
+    normalize_game_path, safe_join, unix_now, write_file_atomic,
 };
 use xcvoxel_instance::ServerList;
-use xcvoxel_net::{HashAlgorithm, hash_bytes, hash_file};
+use xcvoxel_net::{HashAlgorithm, hash_file};
 
 use crate::error::{LaunchError, LaunchResult};
 
@@ -22,6 +22,10 @@ const SERVER_TOMBSTONES: &str = "servers_tombstones.json";
 const HOTBAR: &str = "hotbar.nbt";
 const COMMAND_HISTORY: &str = "command_history.txt";
 const SYNC_STATE_FILE: &str = ".xcvoxel-sync-state.json";
+/// Files of an instance that sharing replaced or deleted, one folder for each time.
+const SAVED_DIR: &str = "before-sharing";
+/// Data version of Minecraft 1.13, the first release with names instead of numbers for keys.
+const NAMED_KEYS_SINCE: u32 = 1519;
 const MAX_COMMAND_HISTORY: usize = 50;
 const MAX_TOMBSTONES: usize = 200;
 
@@ -175,6 +179,8 @@ pub struct SyncReport {
     pub packs_linked: usize,
     pub configs_synced: usize,
     pub custom_files_synced: usize,
+    /// What could not be shared, for example because a file is damaged. The rest was.
+    pub problems: Vec<String>,
 }
 
 impl SyncReport {
@@ -187,35 +193,56 @@ impl SyncReport {
             || self.configs_synced > 0
             || self.custom_files_synced > 0
     }
+
+    fn note<T: Default>(&mut self, result: LaunchResult<T>) -> T {
+        result.unwrap_or_else(|err| {
+            self.problems.push(err.to_string());
+            T::default()
+        })
+    }
 }
 
 /// Per-instance tracking state stored beside `instance.toml` (outside `minecraft/`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct InstanceSyncState {
+    /// Folder of the profile all of this is about.
+    profile: String,
     /// Lowercase server addresses observed after the last pull/push.
     last_servers: Vec<String>,
-    /// SHA-256 of `options.txt` after the last pull/push.
-    options_hash: Option<String>,
+    /// Options after the last pull/push. Only what differs from them was changed in the game.
+    options: BTreeMap<String, String>,
     /// SHA-256 of `hotbar.nbt` after the last pull/push.
     hotbar_hash: Option<String>,
     /// SHA-256 of each synced client mod config relative path after the last pull/push.
     config_hashes: BTreeMap<String, String>,
     /// SHA-256 of each synced custom file relative to `minecraft/` after the last pull/push.
     custom_file_hashes: BTreeMap<String, String>,
-    /// Entry names inside `resourcepacks/` that were linked by sync (so removals stay safe).
-    linked_resource_packs: Vec<String>,
-    /// Entry names inside `shaderpacks/` that were linked by sync.
-    linked_shader_packs: Vec<String>,
+    /// Entries of `resourcepacks/` that sharing put there. Those the instance had before are not
+    /// listed, so they stay when the shared one goes.
+    shared_resource_packs: Vec<String>,
+    /// The same for `shaderpacks/`.
+    shared_shader_packs: Vec<String>,
 }
 
 impl InstanceSyncState {
-    fn load(instance_dir: &Path) -> Self {
+    fn load(instance_dir: &Path, profile_dir: &Path) -> Self {
         let path = instance_dir.join(SYNC_STATE_FILE);
-        fs::read_to_string(&path)
+        let state: Self = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let profile = profile_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if state.profile == profile {
+            return state;
+        }
+        // What was agreed on with another profile says nothing about this one.
+        Self {
+            profile,
+            shared_resource_packs: state.shared_resource_packs,
+            shared_shader_packs: state.shared_shader_packs,
+            ..Self::default()
+        }
     }
 
     fn save(&self, instance_dir: &Path) -> LaunchResult<()> {
@@ -244,34 +271,8 @@ fn save_tombstones(profile_dir: &Path, tombstones: &[String]) -> LaunchResult<()
     Ok(write_file_atomic(&path, &bytes)?)
 }
 
-/// Legacy helper kept for compatibility: pulls all option categories and `servers.dat`.
-pub fn pull_shared_files(group_dir: &Path, game_dir: &Path) -> LaunchResult<()> {
-    let all = OptionsSyncCategories {
-        controls: true,
-        audio: true,
-        interface_and_chat: true,
-        video: true,
-    };
-    merge_options(&group_dir.join(OPTIONS), &game_dir.join(OPTIONS), &all)?;
-    copy_if_present(&group_dir.join(SERVERS), &game_dir.join(SERVERS))?;
-    Ok(())
-}
-
-/// Legacy helper kept for compatibility: pushes all option categories and `servers.dat`.
-pub fn push_shared_files(group_dir: &Path, game_dir: &Path) -> LaunchResult<()> {
-    let all = OptionsSyncCategories {
-        controls: true,
-        audio: true,
-        interface_and_chat: true,
-        video: true,
-    };
-    merge_options(&game_dir.join(OPTIONS), &group_dir.join(OPTIONS), &all)?;
-    copy_if_present(&game_dir.join(SERVERS), &group_dir.join(SERVERS))?;
-    Ok(())
-}
-
 /// Pull shared settings, servers, packs, and client mod configs from `profile_dir` into an
-/// instance before launch (or on manual sync).
+/// instance before launch (or on manual sync). What cannot be shared is listed in the report.
 pub fn pull_profile(
     profile_dir: &Path,
     instance_dir: &Path,
@@ -281,83 +282,66 @@ pub fn pull_profile(
     use_hardlinks: bool,
 ) -> LaunchResult<SyncReport> {
     let mut report = SyncReport::default();
-    let mut state = InstanceSyncState::load(instance_dir);
+    let mut state = InstanceSyncState::load(instance_dir, profile_dir);
+    let own_files = OwnFiles::new(instance_dir, game_dir);
 
     if profile.options.any() {
-        report.options_updated =
-            merge_options(&profile_dir.join(OPTIONS), &game_dir.join(OPTIONS), &profile.options)?;
-        state.options_hash = file_sha256(&game_dir.join(OPTIONS));
+        let pulled = pull_options(profile_dir, game_dir, &profile.options, &mut state);
+        report.options_updated = report.note(pulled);
     }
 
     if profile.servers {
-        let tombstones = load_tombstones(profile_dir);
-        let incoming = ServerList::load(profile_dir)?;
-        let mut target = ServerList::load(game_dir)?;
-        if target.merge_from(&incoming, &tombstones) {
-            target.save()?;
-            report.servers_merged = true;
-        }
-        state.last_servers = target.visible_addresses();
+        let pulled = pull_servers(profile_dir, game_dir, &mut state);
+        report.servers_merged = report.note(pulled);
     }
 
     if profile.hotbar_and_commands {
-        if copy_if_different(&profile_dir.join(HOTBAR), &game_dir.join(HOTBAR))? {
-            report.hotbar_synced = true;
+        let pulled = own_files.receive(&profile_dir.join(HOTBAR), HOTBAR, &state.hotbar_hash);
+        if let Some((hash, changed)) = report.note(pulled.map(Some)) {
+            report.hotbar_synced = changed;
+            state.hotbar_hash = hash;
         }
-        state.hotbar_hash = file_sha256(&game_dir.join(HOTBAR));
-        if merge_command_history(
+        let merged = merge_command_history(
             &profile_dir.join(COMMAND_HISTORY),
             &game_dir.join(COMMAND_HISTORY),
-        )? {
-            report.commands_merged = true;
+        );
+        report.commands_merged = report.note(merged);
+    }
+
+    let packs = [
+        (profile.resource_packs, "resourcepacks", &mut state.shared_resource_packs),
+        (profile.shader_packs, "shaderpacks", &mut state.shared_shader_packs),
+    ];
+    for (is_shared, folder, shared) in packs {
+        if is_shared {
+            let (pool, target) = (profile_dir.join(folder), game_dir.join(folder));
+            let linked = sync_shared_packs(&pool, &target, shared, use_hardlinks);
+            report.packs_linked += report.note(linked);
         }
-    }
-
-    if profile.resource_packs {
-        let (linked, count) = sync_shared_packs(
-            &profile_dir.join("resourcepacks"),
-            &game_dir.join("resourcepacks"),
-            &state.linked_resource_packs,
-            use_hardlinks,
-        )?;
-        state.linked_resource_packs = linked;
-        report.packs_linked += count;
-    }
-
-    if profile.shader_packs {
-        let (linked, count) = sync_shared_packs(
-            &profile_dir.join("shaderpacks"),
-            &game_dir.join("shaderpacks"),
-            &state.linked_shader_packs,
-            use_hardlinks,
-        )?;
-        state.linked_shader_packs = linked;
-        report.packs_linked += count;
     }
 
     for rel in &profile.mod_configs {
         let Some(norm) = normalize_config_path(rel) else { continue };
-        let src = safe_join(&profile_dir.join("config"), &norm)?;
-        if !src.is_file() {
-            continue;
-        }
-        let dst = safe_join(&game_dir.join("config"), &norm)?;
-        if !should_receive_mod_config(game_dir, &norm, &dst, is_modded) {
-            continue;
-        }
-        if copy_if_different(&src, &dst)? {
-            report.configs_synced += 1;
-        }
-        if let Some(hash) = file_sha256(&dst) {
-            state.config_hashes.insert(norm, hash);
-        }
+        let pulled = (|| {
+            let src = safe_join(&profile_dir.join("config"), &norm)?;
+            let dst = safe_join(&game_dir.join("config"), &norm)?;
+            if !src.is_file() || !should_receive_mod_config(game_dir, &norm, &dst, is_modded) {
+                return Ok(false);
+            }
+            let known = state.config_hashes.get(&norm).cloned();
+            let (hash, changed) = own_files.receive(&src, &format!("config/{norm}"), &known)?;
+            state.config_hashes.extend(hash.map(|hash| (norm.clone(), hash)));
+            Ok(changed)
+        })();
+        report.configs_synced += usize::from(report.note(pulled));
     }
 
     let files_pool = profile_dir.join("files");
     for rel in &profile.custom_paths {
         let Some(norm) = normalize_game_path(rel, false) else { continue };
-        report.custom_files_synced +=
-            pull_custom_entry(&files_pool, game_dir, &norm, &mut state.custom_file_hashes)?;
+        let pulled =
+            pull_custom_entry(&files_pool, &own_files, &norm, &mut state.custom_file_hashes);
+        report.custom_files_synced += report.note(pulled);
     }
 
     state.save(instance_dir)?;
@@ -373,44 +357,16 @@ pub fn push_profile(
 ) -> LaunchResult<SyncReport> {
     fs::create_dir_all(profile_dir).map_err(LaunchError::io(profile_dir))?;
     let mut report = SyncReport::default();
-    let mut state = InstanceSyncState::load(instance_dir);
+    let mut state = InstanceSyncState::load(instance_dir, profile_dir);
 
     if profile.options.any() {
-        let inst_options = game_dir.join(OPTIONS);
-        let current_hash = file_sha256(&inst_options);
-        let changed = current_hash.is_some() && current_hash != state.options_hash;
-        if changed || !profile_dir.join(OPTIONS).is_file() {
-            report.options_updated =
-                merge_options(&inst_options, &profile_dir.join(OPTIONS), &profile.options)?;
-            state.options_hash = current_hash;
-        }
+        let pushed = push_options(profile_dir, game_dir, &profile.options, &mut state);
+        report.options_updated = report.note(pushed);
     }
 
     if profile.servers && game_dir.join(SERVERS).is_file() {
-        let current = ServerList::load(game_dir)?;
-        let current_addrs = current.visible_addresses();
-        let current_set: BTreeSet<&str> = current_addrs.iter().map(String::as_str).collect();
-        let prev_set: BTreeSet<&str> = state.last_servers.iter().map(String::as_str).collect();
-
-        let deleted: Vec<String> =
-            prev_set.difference(&current_set).map(|addr| (*addr).to_string()).collect();
-        let added: BTreeSet<&str> = current_set.difference(&prev_set).copied().collect();
-
-        let mut tombstones = load_tombstones(profile_dir);
-        tombstones.retain(|addr| !added.contains(addr.as_str()));
-        for addr in &deleted {
-            if !tombstones.iter().any(|t| t.eq_ignore_ascii_case(addr)) {
-                tombstones.push(addr.clone());
-            }
-        }
-        save_tombstones(profile_dir, &tombstones)?;
-
-        let mut shared = ServerList::load(profile_dir)?;
-        if shared.merge_from(&current, &deleted) {
-            shared.save()?;
-            report.servers_merged = true;
-        }
-        state.last_servers = current_addrs;
+        let pushed = push_servers(profile_dir, game_dir, &mut state);
+        report.servers_merged = report.note(pushed);
     }
 
     if profile.hotbar_and_commands {
@@ -418,42 +374,39 @@ pub fn push_profile(
         let current_hash = file_sha256(&inst_hotbar);
         if current_hash.is_some()
             && (current_hash != state.hotbar_hash || !profile_dir.join(HOTBAR).is_file())
-            && copy_if_different(&inst_hotbar, &profile_dir.join(HOTBAR))?
         {
-            report.hotbar_synced = true;
+            let copied = copy_if_different(&inst_hotbar, &profile_dir.join(HOTBAR));
+            if let Some(changed) = report.note(copied.map(Some)) {
+                report.hotbar_synced = changed;
+                state.hotbar_hash = current_hash;
+            }
         }
-        state.hotbar_hash = current_hash;
-
-        if merge_command_history(
+        let merged = merge_command_history(
             &game_dir.join(COMMAND_HISTORY),
             &profile_dir.join(COMMAND_HISTORY),
-        )? {
-            report.commands_merged = true;
-        }
+        );
+        report.commands_merged = report.note(merged);
     }
 
     for rel in &profile.mod_configs {
         let Some(norm) = normalize_config_path(rel) else { continue };
-        let src = safe_join(&game_dir.join("config"), &norm)?;
-        if !src.is_file() {
-            continue;
-        }
-        let dst = safe_join(&profile_dir.join("config"), &norm)?;
-        let current_hash = file_sha256(&src);
-        let changed = current_hash.as_deref() != state.config_hashes.get(&norm).map(String::as_str);
-        if (changed || !dst.is_file()) && copy_if_different(&src, &dst)? {
-            report.configs_synced += 1;
-        }
-        if let Some(hash) = current_hash {
+        let pushed = (|| {
+            let src = safe_join(&game_dir.join("config"), &norm)?;
+            let dst = safe_join(&profile_dir.join("config"), &norm)?;
+            let Some(hash) = file_sha256(&src) else { return Ok(false) };
+            let changed = state.config_hashes.get(&norm) != Some(&hash) || !dst.is_file();
+            let copied = changed && copy_if_different(&src, &dst)?;
             state.config_hashes.insert(norm, hash);
-        }
+            Ok(copied)
+        })();
+        report.configs_synced += usize::from(report.note(pushed));
     }
 
     let files_pool = profile_dir.join("files");
     for rel in &profile.custom_paths {
         let Some(norm) = normalize_game_path(rel, false) else { continue };
-        report.custom_files_synced +=
-            push_custom_entry(game_dir, &files_pool, &norm, &mut state.custom_file_hashes)?;
+        let pushed = push_custom_entry(game_dir, &files_pool, &norm, &mut state.custom_file_hashes);
+        report.custom_files_synced += report.note(pushed);
     }
 
     state.save(instance_dir)?;
@@ -472,8 +425,10 @@ pub fn seed_profile_from_instance(
     let mut report = SyncReport::default();
 
     if profile.options.any() {
+        let source = read_options(&game_dir.join(OPTIONS))?;
+        let target = profile_dir.join(OPTIONS);
         report.options_updated =
-            merge_options(&game_dir.join(OPTIONS), &profile_dir.join(OPTIONS), &profile.options)?;
+            merge_options(&source, &target, &profile.options, true, |_, _, _| true)?;
     }
 
     if profile.servers && game_dir.join(SERVERS).is_file() {
@@ -537,6 +492,136 @@ pub fn seed_profile_from_instance(
     Ok(report)
 }
 
+/// Replaces files of an instance with shared ones, and saves those nobody shared yet first.
+struct OwnFiles<'a> {
+    game_dir: &'a Path,
+    saved: PathBuf,
+}
+
+impl<'a> OwnFiles<'a> {
+    fn new(instance_dir: &Path, game_dir: &'a Path) -> Self {
+        let stamp = local_time(unix_now(), "%Y-%m-%d_%H-%M-%S");
+        Self { game_dir, saved: instance_dir.join(SAVED_DIR).join(stamp) }
+    }
+
+    /// Put a shared file into the game's folder. `known` is the hash of the file sharing left
+    /// there. Returns the hash of the file that is there now, and whether it changed.
+    fn receive(
+        &self,
+        shared: &Path,
+        rel: &str,
+        known: &Option<String>,
+    ) -> LaunchResult<(Option<String>, bool)> {
+        let target = safe_join(self.game_dir, rel)?;
+        let own = file_sha256(&target);
+        if !shared.is_file() {
+            return Ok((known.clone(), false));
+        }
+        let hash = Some(hash_file(shared, HashAlgorithm::Sha256)?);
+        if own == hash {
+            return Ok((hash, false));
+        }
+        if target.is_file() && own != *known {
+            self.save(&target, rel)?;
+        }
+        copy_if_different(shared, &target)?;
+        Ok((hash, true))
+    }
+
+    fn save(&self, file: &Path, rel: &str) -> LaunchResult<()> {
+        let copy = safe_join(&self.saved, rel)?;
+        if let Some(parent) = copy.parent() {
+            fs::create_dir_all(parent).map_err(LaunchError::io(parent))?;
+        }
+        fs::copy(file, &copy).map(drop).map_err(LaunchError::io(file))
+    }
+}
+
+fn pull_options(
+    profile_dir: &Path,
+    game_dir: &Path,
+    categories: &OptionsSyncCategories,
+    state: &mut InstanceSyncState,
+) -> LaunchResult<usize> {
+    let (shared, target) = (read_options(&profile_dir.join(OPTIONS))?, game_dir.join(OPTIONS));
+    // Without its version, Minecraft takes the file for an ancient one, fails to convert it, and
+    // saves its defaults. The game makes the file itself then, and gets the options next time.
+    let updated = if target.is_file() || option(&shared, "version").is_some() {
+        merge_options(&shared, &target, categories, false, |_, _, _| true)?
+    } else {
+        0
+    };
+    state.options = remembered(&read_options(&target)?);
+    Ok(updated)
+}
+
+/// Only what was changed in the game goes to the others. An instance that never got the shared
+/// options has Minecraft's defaults, which only fill gaps.
+fn push_options(
+    profile_dir: &Path,
+    game_dir: &Path,
+    categories: &OptionsSyncCategories,
+    state: &mut InstanceSyncState,
+) -> LaunchResult<usize> {
+    let current = read_options(&game_dir.join(OPTIONS))?;
+    let is_wanted = |key: &str, value: &str, shared: Option<&str>| {
+        shared.is_none() || state.options.get(key).is_some_and(|before| before != value)
+    };
+    let updated = merge_options(&current, &profile_dir.join(OPTIONS), categories, true, is_wanted)?;
+    if !current.is_empty() {
+        state.options = remembered(&current);
+    }
+    Ok(updated)
+}
+
+fn pull_servers(
+    profile_dir: &Path,
+    game_dir: &Path,
+    state: &mut InstanceSyncState,
+) -> LaunchResult<bool> {
+    let tombstones = load_tombstones(profile_dir);
+    let incoming = ServerList::load(profile_dir)?;
+    let mut target = ServerList::load(game_dir)?;
+    let merged = target.merge_from(&incoming, &tombstones);
+    if merged {
+        target.save()?;
+    }
+    state.last_servers = target.visible_addresses();
+    Ok(merged)
+}
+
+fn push_servers(
+    profile_dir: &Path,
+    game_dir: &Path,
+    state: &mut InstanceSyncState,
+) -> LaunchResult<bool> {
+    let current = ServerList::load(game_dir)?;
+    let mut shared = ServerList::load(profile_dir)?;
+    let current_addrs = current.visible_addresses();
+    let current_set: BTreeSet<&str> = current_addrs.iter().map(String::as_str).collect();
+    let prev_set: BTreeSet<&str> = state.last_servers.iter().map(String::as_str).collect();
+
+    let deleted: Vec<String> =
+        prev_set.difference(&current_set).map(|addr| (*addr).to_string()).collect();
+    let added: BTreeSet<&str> = current_set.difference(&prev_set).copied().collect();
+
+    let mut tombstones = load_tombstones(profile_dir);
+    tombstones.retain(|addr| !added.contains(addr.as_str()));
+    for addr in &deleted {
+        if !tombstones.iter().any(|t| t.eq_ignore_ascii_case(addr)) {
+            tombstones.push(addr.clone());
+        }
+    }
+    save_tombstones(profile_dir, &tombstones)?;
+
+    let merged = shared.merge_from(&current, &deleted);
+    if merged {
+        shared.save()?;
+    }
+    state.last_servers = current_addrs;
+    Ok(merged)
+}
+
 fn is_volatile_sync_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "session.lock"
@@ -574,9 +659,21 @@ fn collect_relative_files(base: &Path, rel: &str, out: &mut Vec<String>) -> Laun
     Ok(())
 }
 
+/// Files that were shared before and are gone in `folder`, although it can be read.
+fn gone_files(folder: &Path, rel: &str, hashes: &BTreeMap<String, String>) -> Vec<String> {
+    let is_below = |file: &str| {
+        file.strip_prefix(rel).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let is_gone = |file: &str| safe_join(folder, file).is_ok_and(|path| !path.exists());
+    if !folder.is_dir() {
+        return Vec::new();
+    }
+    hashes.keys().filter(|file| is_below(file) && is_gone(file)).cloned().collect()
+}
+
 fn pull_custom_entry(
     pool_root: &Path,
-    game_dir: &Path,
+    own_files: &OwnFiles<'_>,
     rel: &str,
     hashes: &mut BTreeMap<String, String>,
 ) -> LaunchResult<usize> {
@@ -584,13 +681,19 @@ fn pull_custom_entry(
     collect_relative_files(pool_root, rel, &mut files)?;
     let mut count = 0usize;
     for file_rel in files {
+        let known = hashes.get(&file_rel).cloned();
         let src = safe_join(pool_root, &file_rel)?;
-        let dst = safe_join(game_dir, &file_rel)?;
-        if copy_if_different(&src, &dst)? {
+        let (hash, changed) = own_files.receive(&src, &file_rel, &known)?;
+        count += usize::from(changed);
+        hashes.extend(hash.map(|hash| (file_rel, hash)));
+    }
+    // Deleted in another instance. A copy that was changed since then is shared again later.
+    for file_rel in gone_files(pool_root, rel, hashes) {
+        let own = safe_join(own_files.game_dir, &file_rel)?;
+        if file_sha256(&own) == hashes.remove(&file_rel) && own.is_file() {
+            own_files.save(&own, &file_rel)?;
+            fs::remove_file(&own).map_err(LaunchError::io(&own))?;
             count += 1;
-        }
-        if let Some(hash) = file_sha256(&dst) {
-            hashes.insert(file_rel, hash);
         }
     }
     Ok(count)
@@ -615,6 +718,14 @@ fn push_custom_entry(
         }
         if let Some(hash) = current {
             hashes.insert(file_rel, hash);
+        }
+    }
+    // Deleted in this instance, so the others lose it too, unless one of them changed it.
+    for file_rel in gone_files(game_dir, rel, hashes) {
+        let shared = safe_join(pool_root, &file_rel)?;
+        if file_sha256(&shared) == hashes.remove(&file_rel) && shared.is_file() {
+            fs::remove_file(&shared).map_err(LaunchError::io(&shared))?;
+            count += 1;
         }
     }
     Ok(count)
@@ -643,15 +754,6 @@ fn should_receive_mod_config(game_dir: &Path, norm_rel: &str, dst: &Path, is_mod
 
 fn file_sha256(path: &Path) -> Option<String> {
     path.is_file().then(|| hash_file(path, HashAlgorithm::Sha256).ok()).flatten()
-}
-
-fn copy_if_present(source: &Path, target: &Path) -> LaunchResult<bool> {
-    if source.is_file() {
-        let bytes = fs::read(source).map_err(LaunchError::io(source))?;
-        write_file_atomic(target, &bytes)?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 fn copy_if_different(source: &Path, target: &Path) -> LaunchResult<bool> {
@@ -699,14 +801,14 @@ fn merge_command_history(source: &Path, target: &Path) -> LaunchResult<bool> {
     Ok(true)
 }
 
-/// Hardlink (or copy) shared pack files/folders from `pool_dir` into `target_dir`, removing only
-/// entries that were previously linked by XCVoxel and are no longer in `pool_dir`.
+/// Hardlink (or copy) shared pack files/folders from `pool_dir` into `target_dir`. `shared` lists
+/// what sharing put there: only that is updated, and removed once it is no longer in `pool_dir`.
 fn sync_shared_packs(
     pool_dir: &Path,
     target_dir: &Path,
-    previously_linked: &[String],
+    shared: &mut Vec<String>,
     use_hardlinks: bool,
-) -> LaunchResult<(Vec<String>, usize)> {
+) -> LaunchResult<usize> {
     let mut pool_entries = Vec::new();
     if pool_dir.is_dir() {
         for entry in fs::read_dir(pool_dir).map_err(LaunchError::io(pool_dir))?.flatten() {
@@ -719,42 +821,42 @@ fn sync_shared_packs(
     }
     pool_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let current_names: BTreeSet<&str> = pool_entries.iter().map(|(n, _)| n.as_str()).collect();
     // Clean up entries that XCVoxel linked earlier and the user later removed from the shared pool.
-    for old_name in previously_linked {
-        if !current_names.contains(old_name.as_str())
-            && let Ok(stale) = safe_join(target_dir, old_name)
-        {
+    shared.retain(|old_name| {
+        let is_wanted = pool_entries.iter().any(|(name, _)| name == old_name);
+        if !is_wanted && let Ok(stale) = safe_join(target_dir, old_name) {
             if stale.is_dir() {
                 let _ = fs::remove_dir_all(&stale);
             } else if stale.is_file() {
                 let _ = fs::remove_file(&stale);
             }
         }
-    }
+        is_wanted
+    });
 
     if pool_entries.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(0);
     }
     fs::create_dir_all(target_dir).map_err(LaunchError::io(target_dir))?;
 
-    let mut linked = Vec::new();
     let mut count = 0usize;
     for (name, src) in pool_entries {
         let dst = safe_join(target_dir, &name)?;
-        if src.is_file() {
-            if link_or_copy_file(&src, &dst, use_hardlinks)? {
-                count += 1;
+        if !shared.contains(&name) {
+            if dst.exists() {
+                // The instance has its own pack with this name.
+                continue;
             }
-            linked.push(name);
-        } else if src.is_dir() {
-            if link_or_copy_dir(&src, &dst, use_hardlinks)? {
-                count += 1;
-            }
-            linked.push(name);
+            shared.push(name);
         }
+        let changed = if src.is_dir() {
+            link_or_copy_dir(&src, &dst, use_hardlinks)?
+        } else {
+            link_or_copy_file(&src, &dst, use_hardlinks)?
+        };
+        count += usize::from(changed);
     }
-    Ok((linked, count))
+    Ok(count)
 }
 
 fn copy_packs_into_pool(
@@ -827,64 +929,93 @@ fn link_or_copy_dir(src: &Path, dst: &Path, use_hardlinks: bool) -> LaunchResult
     Ok(changed)
 }
 
-/// Take over allowed options from `source` into `target`. Options outside the chosen categories,
-/// private instance options, and mod-only options on `target` stay untouched.
+/// The lines of an `options.txt`. One that is no proper text is an error, so that it is never
+/// written back in another form.
+fn read_options(path: &Path) -> LaunchResult<Vec<String>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path).map_err(LaunchError::io(path))?;
+    Ok(raw.lines().map(str::to_string).collect())
+}
+
+fn option<'a>(lines: &'a [String], key: &str) -> Option<&'a str> {
+    lines.iter().filter_map(|line| line.split_once(':')).find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+fn remembered(lines: &[String]) -> BTreeMap<String, String> {
+    let options = lines.iter().filter_map(|line| line.split_once(':'));
+    options.map(|(key, value)| (key.to_string(), value.to_string())).collect()
+}
+
+/// Take over allowed options from `source` into the file `target`, if `is_wanted` says so about
+/// their name, value and the value in `target`, which is the file of the profile if `is_shared`.
+/// Options outside the chosen categories, private
+/// instance options, and mod-only options on `target` stay untouched.
 fn merge_options(
-    source: &Path,
+    source: &[String],
     target: &Path,
     categories: &OptionsSyncCategories,
+    is_shared: bool,
+    is_wanted: impl Fn(&str, &str, Option<&str>) -> bool,
 ) -> LaunchResult<usize> {
-    if !source.is_file() || !categories.any() {
+    if source.is_empty() || !categories.any() {
         return Ok(0);
     }
-    let read = |path: &Path| -> LaunchResult<Vec<(String, String)>> {
-        if !path.is_file() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(path).map_err(LaunchError::io(path))?;
-        Ok(raw
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect())
-    };
-    let incoming = read(source)?;
-    let mut merged = read(target)?;
+    let mut merged = read_options(target)?;
+    let is_new = merged.is_empty();
+    let version = |lines: &[String]| option(lines, "version").and_then(|v| v.parse::<u32>().ok());
     // Minecraft 1.13 renamed all keys, so key bindings only fit versions on the same side of it.
-    let named_keys = |options: &[(String, String)]| {
-        let binding = options.iter().find(|(key, _)| key.starts_with("key_"));
+    let names_keys = |lines: &[String]| {
+        let options = lines.iter().filter_map(|line| line.split_once(':'));
+        let binding = options.into_iter().find(|(key, _)| key.starts_with("key_"));
         binding.map(|(_, value)| value.starts_with("key."))
     };
-    let target_keys = named_keys(&merged);
-    let keys_fit = target_keys.is_none() || named_keys(&incoming) == target_keys;
+    let expects_names = names_keys(&merged).or_else(|| {
+        let made_by = version(if is_new { source } else { &merged });
+        made_by.map(|version| version >= NAMED_KEYS_SINCE)
+    });
+    let keys_fit = expects_names.is_none() || names_keys(source) == expects_names;
 
     let mut updated = 0usize;
-    for (key, value) in incoming {
-        if !option_allowed(&key, categories) || (key.starts_with("key_") && !keys_fit) {
+    for (key, value) in source.iter().filter_map(|line| line.split_once(':')) {
+        if !option_allowed(key, categories)
+            || (key.starts_with("key_") && !keys_fit)
+            || option(&merged, key) == Some(value)
+            || !is_wanted(key, value, option(&merged, key))
+        {
             continue;
         }
-        match merged.iter_mut().find(|(existing, _)| *existing == key) {
-            Some(entry) if entry.1 != value => {
-                entry.1 = value;
-                updated += 1;
-            }
-            Some(_) => {}
-            None => {
-                merged.push((key, value));
-                updated += 1;
-            }
+        set_option(&mut merged, key, value);
+        updated += 1;
+    }
+    // Minecraft converts options by the version that made them, and refuses named keys without
+    // one. Files of games keep theirs, the shared one says who made the newest of its options.
+    let lacks_version = version(&merged).is_none() && names_keys(&merged) == Some(true);
+    if is_new || lacks_version || (is_shared && updated > 0) {
+        let newest = version(source).max(version(&merged));
+        if let Some(newest) = newest.filter(|_| newest != version(&merged)) {
+            set_option(&mut merged, "version", &newest.to_string());
+            updated += usize::from(!is_new);
         }
     }
-    if updated == 0 && target.is_file() {
+    if updated == 0 {
         return Ok(0);
     }
-    let text: String = merged.iter().map(|(key, value)| format!("{key}:{value}\n")).collect();
-    let old_hash = file_sha256(target);
-    if old_hash.as_deref() == Some(hash_bytes(text.as_bytes(), HashAlgorithm::Sha256).as_str()) {
-        return Ok(0);
-    }
+    let text: String = merged.iter().map(|line| format!("{line}\n")).collect();
     write_file_atomic(target, text.as_bytes())?;
     Ok(updated)
+}
+
+fn set_option(lines: &mut Vec<String>, key: &str, value: &str) {
+    let line = format!("{key}:{value}");
+    let is_same = |line: &&mut String| line.split_once(':').is_some_and(|(k, _)| k == key);
+    match lines.iter_mut().find(is_same) {
+        Some(old) => *old = line,
+        // The game writes its version into the first line.
+        None if key == "version" => lines.insert(0, line),
+        None => lines.push(line),
+    }
 }
 
 /// Copy the newest JAR of a Gradle project into `mods`, replacing the previous one.
@@ -931,26 +1062,183 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn groups_share_options_but_not_private_ones() {
+    /// A profile and two instances that use it: the folder of the profile, then for each instance
+    /// its own folder and that of its game.
+    fn two_instances() -> (TempDir, PathBuf, [(PathBuf, PathBuf); 2]) {
         let tmp = TempDir::new().expect("temp dir");
-        let (group, a, b) = (tmp.path().join("g"), tmp.path().join("a"), tmp.path().join("b"));
-        fs::create_dir_all(&a).expect("a");
-        fs::create_dir_all(&b).expect("b");
+        let instances = ["a", "b"].map(|name| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(dir.join("minecraft")).expect("game");
+            (dir.clone(), dir.join("minecraft"))
+        });
+        let profile = tmp.path().join("profile");
+        (tmp, profile, instances)
+    }
+
+    fn saved_copies(instance: &Path, rel: &str) -> Vec<Vec<u8>> {
+        let times = fs::read_dir(instance.join(SAVED_DIR)).into_iter().flatten().flatten();
+        times.filter_map(|time| fs::read(time.path().join(rel)).ok()).collect()
+    }
+
+    #[test]
+    fn options_are_shared_but_not_private_ones() {
+        let (_tmp, shared, [(dir_a, a), (dir_b, b)]) = two_instances();
+        let mut profile = SyncProfile::default();
+        profile.options.video = true;
         fs::write(a.join(OPTIONS), "version:5136\nfov:0.5\nkey_key.jump:key.keyboard.space\n")
             .expect("a options");
-        fs::write(a.join(SERVERS), b"servers").expect("servers");
-        fs::write(b.join(OPTIONS), "version:1\nfov:0.0\nkey_key.jump:57\nonlyB:1\n").expect("b");
+        fs::write(b.join(OPTIONS), "version:1\nfov:0.0\nkey_key.jump:57\nonlyB:1\nodd line\n")
+            .expect("b");
 
-        pull_shared_files(&group, &b).expect("empty group changes nothing");
-        push_shared_files(&group, &a).expect("push");
-        pull_shared_files(&group, &b).expect("pull");
+        pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("an empty profile");
+        push_profile(&shared, &dir_a, &a, &profile).expect("push");
+        pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("pull");
         assert_eq!(
             fs::read_to_string(b.join(OPTIONS)).expect("read"),
-            "version:1\nfov:0.5\nkey_key.jump:57\nonlyB:1\n",
-            "old key codes stay, everything else follows the group"
+            "version:1\nfov:0.5\nkey_key.jump:57\nonlyB:1\nodd line\n",
+            "old key codes stay, everything else follows the profile"
         );
-        assert_eq!(fs::read(b.join(SERVERS)).expect("read"), b"servers");
+    }
+
+    /// Minecraft converts options without a version from the oldest one, which fails for the names
+    /// of keys, and saves its defaults. Those must not reach the other instances.
+    #[test]
+    fn new_instances_get_options_the_game_accepts() {
+        let (_tmp, shared, [(dir_a, a), (dir_b, b)]) = two_instances();
+        let profile = SyncProfile::default();
+        let options = "version:4440\nmouseSensitivity:0.8\nkey_key.jump:key.keyboard.f\n";
+        fs::write(a.join(OPTIONS), options).expect("a");
+        push_profile(&shared, &dir_a, &a, &profile).expect("push");
+        pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("pull");
+        assert_eq!(fs::read_to_string(b.join(OPTIONS)).expect("b"), options);
+
+        // A profile of an earlier XCVoxel does not say who made it.
+        fs::write(shared.join(OPTIONS), "mouseSensitivity:0.8\n").expect("profile");
+        fs::remove_file(b.join(OPTIONS)).expect("remove");
+        pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("pull");
+        assert!(!b.join(OPTIONS).exists(), "the game makes it");
+        fs::write(b.join(OPTIONS), "version:4440\nmouseSensitivity:0.5\nautoJump:false\n")
+            .expect("defaults of the game");
+        push_profile(&shared, &dir_b, &b, &profile).expect("push");
+        let text = fs::read_to_string(shared.join(OPTIONS)).expect("profile");
+        assert_eq!(text, "version:4440\nmouseSensitivity:0.8\nautoJump:false\n");
+
+        // From now on, changes count.
+        pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("pull");
+        fs::write(b.join(OPTIONS), "version:4440\nmouseSensitivity:0.3\nautoJump:false\n")
+            .expect("changed in the game");
+        push_profile(&shared, &dir_b, &b, &profile).expect("push");
+        let text = fs::read_to_string(shared.join(OPTIONS)).expect("profile");
+        assert!(text.contains("mouseSensitivity:0.3\n"), "{text}");
+    }
+
+    #[test]
+    fn numbers_of_keys_do_not_reach_versions_with_names() {
+        let (_tmp, shared, [_, (dir_b, b)]) = two_instances();
+        fs::create_dir_all(&shared).expect("profile");
+        fs::write(shared.join(OPTIONS), "version:4440\nautoJump:false\nkey_key.jump:57\n")
+            .expect("profile");
+        pull_profile(&shared, &dir_b, &b, &SyncProfile::default(), false, true).expect("pull");
+        let text = fs::read_to_string(b.join(OPTIONS)).expect("b");
+        assert_eq!(text, "version:4440\nautoJump:false\n");
+    }
+
+    #[test]
+    fn files_the_instance_had_before_are_saved() {
+        let (_tmp, shared, [(dir_a, a), (dir_b, b)]) = two_instances();
+        let mut profile = SyncProfile::default();
+        profile.set_custom_path("XaeroWaypoints", true);
+        for (game, content) in [(&a, "of a"), (&b, "of b")] {
+            fs::create_dir_all(game.join("XaeroWaypoints")).expect("folder");
+            fs::write(game.join(HOTBAR), content).expect("hotbar");
+            fs::write(game.join("XaeroWaypoints/w.txt"), content).expect("waypoints");
+        }
+        push_profile(&shared, &dir_a, &a, &profile).expect("push");
+        for _ in 0..2 {
+            pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("pull");
+            for file in [HOTBAR, "XaeroWaypoints/w.txt"] {
+                assert_eq!(fs::read(b.join(file)).expect("shared"), b"of a");
+                assert_eq!(saved_copies(&dir_b, file), [b"of b"]);
+            }
+        }
+        // What sharing left there itself needs no copy.
+        fs::write(a.join(HOTBAR), "newer").expect("hotbar");
+        push_profile(&shared, &dir_a, &a, &profile).expect("push");
+        pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("pull");
+        assert_eq!(fs::read(b.join(HOTBAR)).expect("shared"), b"newer");
+        assert_eq!(saved_copies(&dir_b, HOTBAR).len(), 1);
+    }
+
+    #[test]
+    fn deleted_custom_files_stay_deleted() {
+        let (_tmp, shared, [(dir_a, a), (dir_b, b)]) = two_instances();
+        let mut profile = SyncProfile::default();
+        profile.set_custom_path("schematics", true);
+        fs::create_dir_all(a.join("schematics")).expect("folder");
+        for name in ["house", "tower"] {
+            fs::write(a.join("schematics").join(name), name).expect("file");
+        }
+        push_profile(&shared, &dir_a, &a, &profile).expect("push");
+        pull_profile(&shared, &dir_b, &b, &profile, false, true).expect("pull");
+
+        fs::write(a.join("schematics/tower"), "higher").expect("changed in a");
+        for name in ["house", "tower"] {
+            fs::remove_file(b.join("schematics").join(name)).expect("deleted in b");
+        }
+        push_profile(&shared, &dir_a, &a, &profile).expect("push");
+        push_profile(&shared, &dir_b, &b, &profile).expect("push");
+        for (dir, game) in [(&dir_a, &a), (&dir_b, &b)] {
+            pull_profile(&shared, dir, game, &profile, false, true).expect("pull");
+            assert!(!game.join("schematics/house").exists());
+            assert_eq!(fs::read(game.join("schematics/tower")).expect("tower"), b"higher");
+        }
+
+        // Another profile without these files says nothing about them.
+        let other = shared.with_file_name("other");
+        fs::create_dir_all(other.join("files")).expect("other");
+        pull_profile(&other, &dir_a, &a, &profile, false, true).expect("pull");
+        assert!(a.join("schematics/tower").is_file());
+    }
+
+    #[test]
+    fn packs_of_the_instance_survive_the_shared_ones() {
+        let (_tmp, shared, [(dir_a, a), _]) = two_instances();
+        let profile = SyncProfile { resource_packs: true, ..SyncProfile::default() };
+        for (folder, name, content) in [
+            (&shared, "same.zip", "same"),
+            (&shared, "other.zip", "shared"),
+            (&a, "same.zip", "same"),
+            (&a, "other.zip", "own"),
+        ] {
+            fs::create_dir_all(folder.join("resourcepacks")).expect("folder");
+            fs::write(folder.join("resourcepacks").join(name), content).expect("pack");
+        }
+        pull_profile(&shared, &dir_a, &a, &profile, false, true).expect("pull");
+        fs::remove_dir_all(shared.join("resourcepacks")).expect("no longer shared");
+        pull_profile(&shared, &dir_a, &a, &profile, false, true).expect("pull");
+        for (name, content) in [("same.zip", "same"), ("other.zip", "own")] {
+            let pack = fs::read_to_string(a.join("resourcepacks").join(name));
+            assert_eq!(pack.expect("own pack"), content);
+        }
+    }
+
+    #[test]
+    fn damaged_files_only_stop_themselves() {
+        let (_tmp, shared, [(dir_a, a), _]) = two_instances();
+        fs::create_dir_all(&shared).expect("profile");
+        fs::write(shared.join(SERVERS), b"nonsense").expect("servers");
+        fs::write(shared.join(HOTBAR), b"hotbar").expect("hotbar");
+        fs::write(shared.join(OPTIONS), "version:4440\nautoJump:false\n").expect("options");
+        let latin = b"version:4440\nlastServer:\xfc\nautoJump:true\n";
+        fs::write(a.join(OPTIONS), latin).expect("options");
+
+        let profile = SyncProfile::default();
+        let report = pull_profile(&shared, &dir_a, &a, &profile, false, true).expect("pull");
+        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        assert_eq!(fs::read(a.join(HOTBAR)).expect("hotbar"), b"hotbar");
+        push_profile(&shared, &dir_a, &a, &profile).expect("push");
+        assert_eq!(fs::read(a.join(OPTIONS)).expect("options"), latin);
+        assert_eq!(fs::read(shared.join(SERVERS)).expect("servers"), b"nonsense");
     }
 
     #[test]

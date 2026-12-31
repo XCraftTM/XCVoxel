@@ -545,6 +545,9 @@ impl LauncherState {
         {
             let inst_name =
                 self.instances.iter().find(|i| i.slug == slug).map_or(slug, |i| i.name.as_str());
+            if inner == "recipe.json" {
+                return inst_name.to_string().into();
+            }
             let clean = inner.strip_prefix("custom/").unwrap_or(inner);
             return format!("{inst_name} · {clean}").into();
         }

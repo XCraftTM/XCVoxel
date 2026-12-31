@@ -1,22 +1,28 @@
 //! Optional end-to-end encryption (Argon2id + XChaCha20-Poly1305) and deflate compression for
-//! vault blobs and device manifests.
+//! vault blobs and device manifests. What is encrypted is bound to its name in the vault, so
+//! nobody can put one thing in the place of another.
 
 use std::io::{Read as _, Write as _};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use xcvoxel_net::{HashAlgorithm, hash_bytes};
 
 use crate::error::{SyncError, SyncResult};
 
 const VERIFIER_PLAINTEXT: &[u8] = b"xcvoxel-sync-vault-v1";
 const MAGIC_PLAIN_DEFLATE: u8 = 0x01;
-const MAGIC_ENCRYPTED_DEFLATE: u8 = 0x02;
+/// Of vaults of format 1: not bound to a name.
+const MAGIC_UNBOUND_DEFLATE: u8 = 0x02;
+const MAGIC_ENCRYPTED_DEFLATE: u8 = 0x03;
+/// More than anything XCVoxel writes, so that a small file cannot fill the memory.
+const MAX_PLAIN: u64 = 256 * 1024 * 1024;
 const NONCE_LEN: usize = 24;
 const SALT_LEN: usize = 16;
 
@@ -35,17 +41,17 @@ const WORDS: &[&str] = &[
     "valley", "velvet", "vertex", "voxel", "wave", "willow", "winter", "zephyr",
 ];
 
-/// Generate a readable 5-word passphrase (e.g. `voxel-cobalt-lantern-fjord-spark`).
-pub fn generate_passphrase() -> String {
-    let mut rand = [0u8; 10];
-    let _ = getrandom::fill(&mut rand);
-    (0..5)
-        .map(|i| {
-            let idx = u16::from_le_bytes([rand[i * 2], rand[i * 2 + 1]]) as usize % WORDS.len();
-            WORDS[idx]
-        })
-        .collect::<Vec<_>>()
-        .join("-")
+/// Whoever has the vault can try passphrases on their own computer. Ten of these words are as many
+/// possibilities as 67 random bits.
+const PASSPHRASE_WORDS: usize = 10;
+
+/// Generate a readable passphrase (e.g. `voxel-cobalt-lantern-fjord-spark-...`).
+pub fn generate_passphrase() -> SyncResult<String> {
+    let mut rand = [0u8; PASSPHRASE_WORDS * 4];
+    getrandom::fill(&mut rand).map_err(|err| SyncError::Crypto(err.to_string()))?;
+    let (numbers, _) = rand.as_chunks::<4>();
+    let words = numbers.iter().map(|raw| WORDS[u32::from_le_bytes(*raw) as usize % WORDS.len()]);
+    Ok(words.collect::<Vec<_>>().join("-"))
 }
 
 /// Generate a random 16-byte KDF salt encoded as standard Base64.
@@ -81,7 +87,7 @@ impl VaultCodec {
     /// Create a verifier token stored in `vault.json` so other devices can validate the passphrase
     /// immediately before reading or writing any vault data.
     pub fn create_verifier_b64(&self) -> SyncResult<String> {
-        let sealed = self.encrypt_raw(VERIFIER_PLAINTEXT)?;
+        let sealed = self.encrypt_raw(VERIFIER_PLAINTEXT, &[])?;
         Ok(BASE64_STANDARD.encode(sealed))
     }
 
@@ -89,7 +95,7 @@ impl VaultCodec {
     pub fn verify_token(&self, verifier_b64: &str) -> SyncResult<()> {
         let raw =
             BASE64_STANDARD.decode(verifier_b64.trim()).map_err(|_| SyncError::WrongPassphrase)?;
-        let opened = self.decrypt_raw(&raw).map_err(|_| SyncError::WrongPassphrase)?;
+        let opened = self.decrypt_raw(&raw, &[]).map_err(|_| SyncError::WrongPassphrase)?;
         if opened.as_slice() == VERIFIER_PLAINTEXT {
             Ok(())
         } else {
@@ -97,58 +103,66 @@ impl VaultCodec {
         }
     }
 
-    /// Compress and (if enabled) encrypt bytes for storage in the vault.
-    pub fn encode(&self, plaintext: &[u8]) -> SyncResult<Vec<u8>> {
+    /// Compress and (if enabled) encrypt bytes to be stored as `name`.
+    pub fn encode(&self, name: &str, plaintext: &[u8]) -> SyncResult<Vec<u8>> {
         let compressed = deflate_compress(plaintext)?;
-        match self.key {
-            None => {
-                let mut out = Vec::with_capacity(1 + compressed.len());
-                out.push(MAGIC_PLAIN_DEFLATE);
-                out.extend_from_slice(&compressed);
-                Ok(out)
-            }
-            Some(_) => {
-                let cipher = self.encrypt_raw(&compressed)?;
-                let mut out = Vec::with_capacity(1 + cipher.len());
-                out.push(MAGIC_ENCRYPTED_DEFLATE);
-                out.extend_from_slice(&cipher);
-                Ok(out)
-            }
-        }
+        let (magic, body) = match self.key {
+            None => (MAGIC_PLAIN_DEFLATE, compressed),
+            Some(_) => (MAGIC_ENCRYPTED_DEFLATE, self.encrypt_raw(&compressed, name.as_bytes())?),
+        };
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(magic);
+        out.extend_from_slice(&body);
+        Ok(out)
     }
 
-    /// Decrypt (if needed) and decompress bytes loaded from the vault.
-    pub fn decode(&self, payload: &[u8]) -> SyncResult<Vec<u8>> {
+    /// Decrypt (if needed) and decompress bytes loaded as `name`. With a passphrase, only what was
+    /// encrypted with it is accepted.
+    pub fn decode(&self, name: &str, payload: &[u8]) -> SyncResult<Vec<u8>> {
+        self.open(payload, MAGIC_ENCRYPTED_DEFLATE, name.as_bytes())
+    }
+
+    /// The same for vaults of format 1, which did not bind anything to its name.
+    pub fn decode_unbound(&self, payload: &[u8]) -> SyncResult<Vec<u8>> {
+        self.open(payload, MAGIC_UNBOUND_DEFLATE, &[])
+    }
+
+    fn open(&self, payload: &[u8], encrypted: u8, bound_to: &[u8]) -> SyncResult<Vec<u8>> {
         let (&magic, rest) =
             payload.split_first().ok_or_else(|| SyncError::Crypto("empty vault payload".into()))?;
         match magic {
-            MAGIC_PLAIN_DEFLATE => deflate_decompress(rest),
-            MAGIC_ENCRYPTED_DEFLATE => {
-                if self.key.is_none() {
-                    return Err(SyncError::EncryptionRequired);
-                }
-                let compressed = self.decrypt_raw(rest)?;
-                deflate_decompress(&compressed)
+            MAGIC_PLAIN_DEFLATE if self.key.is_some() => {
+                Err(SyncError::Crypto("something in this encrypted vault is not encrypted".into()))
             }
+            MAGIC_PLAIN_DEFLATE => deflate_decompress(rest),
+            _ if magic == encrypted => deflate_decompress(&self.decrypt_raw(rest, bound_to)?),
             other => Err(SyncError::Crypto(format!("unknown payload header byte {other:#x}"))),
         }
     }
 
-    fn encrypt_raw(&self, plaintext: &[u8]) -> SyncResult<Vec<u8>> {
+    /// Name of the blob with this content. The hash itself would tell which well-known files are
+    /// in an encrypted vault.
+    pub fn blob_name(&self, sha256: &str) -> String {
+        let Some(key) = &self.key else { return sha256.to_string() };
+        hash_bytes(&[&key[..], b"blob", sha256.as_bytes()].concat(), HashAlgorithm::Sha256)
+    }
+
+    fn encrypt_raw(&self, plaintext: &[u8], bound_to: &[u8]) -> SyncResult<Vec<u8>> {
         let key = self.key.ok_or(SyncError::EncryptionRequired)?;
         let cipher = XChaCha20Poly1305::new((&key).into());
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes).map_err(|err| SyncError::Crypto(err.to_string()))?;
         let nonce = XNonce::from_slice(&nonce_bytes);
-        let ciphertext =
-            cipher.encrypt(nonce, plaintext).map_err(|err| SyncError::Crypto(err.to_string()))?;
+        let ciphertext = cipher
+            .encrypt(nonce, Payload { msg: plaintext, aad: bound_to })
+            .map_err(|err| SyncError::Crypto(err.to_string()))?;
         let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ciphertext);
         Ok(out)
     }
 
-    fn decrypt_raw(&self, payload: &[u8]) -> SyncResult<Vec<u8>> {
+    fn decrypt_raw(&self, payload: &[u8], bound_to: &[u8]) -> SyncResult<Vec<u8>> {
         let key = self.key.ok_or(SyncError::EncryptionRequired)?;
         if payload.len() <= NONCE_LEN {
             return Err(SyncError::WrongPassphrase);
@@ -156,7 +170,7 @@ impl VaultCodec {
         let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN);
         let cipher = XChaCha20Poly1305::new((&key).into());
         cipher
-            .decrypt(XNonce::from_slice(nonce_bytes), ciphertext)
+            .decrypt(XNonce::from_slice(nonce_bytes), Payload { msg: ciphertext, aad: bound_to })
             .map_err(|_| SyncError::WrongPassphrase)
     }
 }
@@ -180,9 +194,12 @@ fn deflate_compress(data: &[u8]) -> SyncResult<Vec<u8>> {
 }
 
 fn deflate_decompress(data: &[u8]) -> SyncResult<Vec<u8>> {
-    let mut decoder = DeflateDecoder::new(data);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(|err| SyncError::Crypto(err.to_string()))?;
+    let read = DeflateDecoder::new(data).take(MAX_PLAIN + 1).read_to_end(&mut out);
+    read.map_err(|err| SyncError::Crypto(err.to_string()))?;
+    if out.len() as u64 > MAX_PLAIN {
+        return Err(SyncError::Crypto("a vault payload is too large".into()));
+    }
     Ok(out)
 }
 
@@ -191,13 +208,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_and_encrypted_round_trip_and_wrong_passphrase_fails_fast() {
+    fn payloads_round_trip_and_wrong_passphrases_fail_fast() {
         let data = b"Hello XCVoxel Sync! ".repeat(50);
 
         let plain = VaultCodec::plain();
-        let encoded = plain.encode(&data).expect("encode plain");
+        let encoded = plain.encode("a", &data).expect("encode plain");
         assert!(encoded.len() < data.len(), "deflate compresses repetitive data");
-        assert_eq!(plain.decode(&encoded).expect("decode plain"), data);
+        assert_eq!(plain.decode("a", &encoded).expect("decode plain"), data);
 
         let salt = generate_salt_b64().expect("salt");
         let enc = VaultCodec::from_passphrase("correct-horse-battery", &salt).expect("kdf");
@@ -207,9 +224,40 @@ mod tests {
         let wrong = VaultCodec::from_passphrase("wrong-passphrase", &salt).expect("kdf");
         assert!(matches!(wrong.verify_token(&verifier), Err(SyncError::WrongPassphrase)));
 
-        let sealed = enc.encode(&data).expect("seal");
-        assert_eq!(enc.decode(&sealed).expect("open"), data);
-        assert!(matches!(plain.decode(&sealed), Err(SyncError::EncryptionRequired)));
-        assert!(matches!(wrong.decode(&sealed), Err(SyncError::WrongPassphrase)));
+        let sealed = enc.encode("a", &data).expect("seal");
+        assert_eq!(enc.decode("a", &sealed).expect("open"), data);
+        assert!(matches!(plain.decode("a", &sealed), Err(SyncError::EncryptionRequired)));
+        assert!(matches!(wrong.decode("a", &sealed), Err(SyncError::WrongPassphrase)));
+    }
+
+    #[test]
+    fn encrypted_vaults_only_accept_what_belongs_there() {
+        let salt = generate_salt_b64().expect("salt");
+        let codec = VaultCodec::from_passphrase("pass", &salt).expect("kdf");
+        let plain = VaultCodec::plain().encode("a", b"planted").expect("plain");
+        assert!(codec.decode("a", &plain).is_err());
+        assert!(codec.decode_unbound(&plain).is_err());
+        let sealed = codec.encode("a", b"content").expect("seal");
+        assert!(codec.decode("b", &sealed).is_err(), "moved to another name");
+        let sha = hash_bytes(b"content", HashAlgorithm::Sha256);
+        assert_ne!(codec.blob_name(&sha), sha);
+        assert_eq!(VaultCodec::plain().blob_name(&sha), sha);
+    }
+
+    #[test]
+    fn vaults_of_format_1_can_still_be_read() {
+        let salt = generate_salt_b64().expect("salt");
+        let codec = VaultCodec::from_passphrase("pass", &salt).expect("kdf");
+        let mut old = vec![MAGIC_UNBOUND_DEFLATE];
+        old.extend(codec.encrypt_raw(&deflate_compress(b"old").expect("deflate"), &[]).expect("x"));
+        assert_eq!(codec.decode_unbound(&old).expect("open"), b"old");
+        assert!(codec.decode("a", &old).is_err(), "only where old things are expected");
+    }
+
+    #[test]
+    fn generated_passphrases_are_long_and_differ() {
+        let [one, two] = [(); 2].map(|()| generate_passphrase().expect("random"));
+        assert_eq!(one.split('-').count(), PASSPHRASE_WORDS);
+        assert_ne!(one, two);
     }
 }

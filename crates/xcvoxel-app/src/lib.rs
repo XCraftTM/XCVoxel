@@ -33,6 +33,7 @@ pub mod skins;
 pub mod storage;
 pub mod stores;
 pub mod sync;
+mod sync_files;
 pub mod system;
 mod unfinished;
 mod worlds;
@@ -66,6 +67,7 @@ pub use sync::{DetectedClientConfig, SyncProfileStats};
 pub use xcvoxel_launch::SyncReport;
 pub use xcvoxel_sync::{
     ConflictChoice, DetectedCloudFolder, DeviceSyncCategories, DeviceSyncConfig, KnownDevice,
-    SyncBackendConfig, SyncBackupInfo, SyncConflict, SyncError, SyncSummary, generate_passphrase,
+    SyncBackendConfig, SyncBackupInfo, SyncConflict, SyncError, SyncProblem, SyncSummary,
+    generate_passphrase,
 };
 pub use xcvoxel_update::{CurrentBuild, Restart, StagedUpdate};

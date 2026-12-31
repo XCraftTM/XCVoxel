@@ -1,156 +1,34 @@
-//! Cross-device synchronization orchestration: collects portable launcher/profile/instance
-//! snapshots, delegates 3-way vault sync to `xcvoxel-sync`, records automatic pre-sync rollback
-//! backups, and applies changes safely without leaking secrets or machine-specific paths.
+//! Cross-device synchronization: connecting a vault, running a sync, answering its questions, and
+//! the backups made before something is replaced. `sync_files.rs` knows what takes part.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-use xcvoxel_core::{
-    CardsConfig, DEFAULT_GROUP_NAME, DiscoverConfig, GraphicsBackend, InstanceRecord,
-    InstanceSyncConfig, LauncherConfig, LibraryLayout, LoaderKind, Motion, PlaytimeConfig,
-    ScreenshotsConfig, StoreConfigRecord, ThemeOverrides, UiDensity, UpdateChannel,
-    normalize_game_path, safe_join, unix_now, write_file_atomic,
-};
-use xcvoxel_instance::{CustomPatch, InstanceSettings, LinkedPack};
+use xcvoxel_core::unix_now;
 use xcvoxel_sync::{
-    BackupStore, BaselineState, ConflictChoice, DetectedCloudFolder, DeviceSyncConfig, FolderStore,
-    LocalItem, LocalSnapshot, RemoteStore, SyncBackendConfig, SyncBackupInfo, SyncConflict,
-    SyncError, SyncSummary, SyncedPlaySession, WebDavStore, detect_cloud_folders,
-    open_or_init_vault, resolve_conflict, run_sync,
+    BackupStore, ConflictChoice, DetectedCloudFolder, DeviceSyncConfig, FolderStore, RemoteStore,
+    SyncBackendConfig, SyncBackupInfo, SyncConflict, SyncError, SyncOutcome, SyncProblem,
+    SyncState, SyncSummary, Vault, WebDavStore, detect_cloud_folders, resolve_conflicts, run_sync,
 };
 
+use crate::deletion::Deletion;
 use crate::error::{AppError, AppResult, blocking};
 use crate::launcher::Launcher;
+use crate::sync_files::ThisComputer;
 
 const WEBDAV_PASSWORD_KEY: &str = "sync:webdav:password";
 const VAULT_PASSPHRASE_KEY: &str = "sync:vault:passphrase";
-const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_CUSTOM_FILE_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_SHARED_PACK_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Result of one cross-device sync cycle returned to the UI or CLI.
 #[derive(Debug, Clone)]
 pub struct DeviceSyncRun {
     pub summary: SyncSummary,
     pub conflicts: Vec<SyncConflict>,
+    /// What could not be synced. Everything else was.
+    pub problems: Vec<SyncProblem>,
     pub config: DeviceSyncConfig,
     pub backups: Vec<SyncBackupInfo>,
-}
-
-/// Strictly machine-independent subset of [`LauncherConfig`] synced across devices.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct PortableLauncherConfig {
-    theme_id: String,
-    theme_colors: ThemeOverrides,
-    locale: String,
-    density: UiDensity,
-    motion: Motion,
-    library_layout: LibraryLayout,
-    discover: DiscoverConfig,
-    project_cards: CardsConfig,
-    screenshots: ScreenshotsConfig,
-    wrap_logs: bool,
-    playtime: PlaytimeConfig,
-    look_for_updates: bool,
-    auto_download_updates: bool,
-    update_channel: Option<UpdateChannel>,
-    keys: BTreeMap<String, String>,
-}
-
-impl Default for PortableLauncherConfig {
-    fn default() -> Self {
-        Self::from_launcher(&LauncherConfig::default())
-    }
-}
-
-impl PortableLauncherConfig {
-    fn from_launcher(cfg: &LauncherConfig) -> Self {
-        Self {
-            theme_id: cfg.theme_id.clone(),
-            theme_colors: cfg.theme_colors.clone(),
-            locale: cfg.locale.clone(),
-            density: cfg.density,
-            motion: cfg.motion,
-            library_layout: cfg.library_layout,
-            discover: cfg.discover.clone(),
-            project_cards: cfg.project_cards.clone(),
-            screenshots: cfg.screenshots,
-            wrap_logs: cfg.wrap_logs,
-            playtime: cfg.playtime.clone(),
-            look_for_updates: cfg.look_for_updates,
-            auto_download_updates: cfg.auto_download_updates,
-            update_channel: cfg.update_channel,
-            keys: cfg.keys.clone(),
-        }
-    }
-
-    fn apply_to(&self, cfg: &mut LauncherConfig) {
-        cfg.theme_id = self.theme_id.clone();
-        cfg.theme_colors = self.theme_colors.clone();
-        cfg.locale = self.locale.clone();
-        cfg.density = self.density;
-        cfg.motion = self.motion;
-        cfg.library_layout = self.library_layout;
-        cfg.discover = self.discover.clone();
-        cfg.project_cards = self.project_cards.clone();
-        cfg.screenshots = self.screenshots;
-        cfg.wrap_logs = self.wrap_logs;
-        cfg.playtime = self.playtime.clone();
-        cfg.look_for_updates = self.look_for_updates;
-        cfg.auto_download_updates = self.auto_download_updates;
-        cfg.update_channel = self.update_channel;
-        cfg.keys = self.keys.clone();
-    }
-}
-
-/// Portable instance recipe synced across devices (no local paths, RAM, or Java paths).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct PortableInstanceRecipe {
-    slug: String,
-    name: String,
-    group_name: String,
-    mc_version: String,
-    loader: LoaderKind,
-    loader_version: Option<String>,
-    icon_key: String,
-    plate: String,
-    banner: String,
-    pinned: bool,
-    sort_order: i32,
-    notes: String,
-    lwjgl_version: Option<String>,
-    pack: Option<LinkedPack>,
-    patches: Vec<CustomPatch>,
-    sync: InstanceSyncConfig,
-}
-
-impl Default for PortableInstanceRecipe {
-    fn default() -> Self {
-        Self {
-            slug: String::new(),
-            name: String::new(),
-            group_name: DEFAULT_GROUP_NAME.to_string(),
-            mc_version: String::new(),
-            loader: LoaderKind::Vanilla,
-            loader_version: None,
-            icon_key: String::new(),
-            plate: String::new(),
-            banner: String::new(),
-            pinned: false,
-            sort_order: 0,
-            notes: String::new(),
-            lwjgl_version: None,
-            pack: None,
-            patches: Vec::new(),
-            sync: InstanceSyncConfig::default(),
-        }
-    }
 }
 
 impl Launcher {
@@ -174,17 +52,8 @@ impl Launcher {
         path: PathBuf,
         passphrase: Option<String>,
     ) -> AppResult<DeviceSyncConfig> {
-        let store = FolderStore::new(&path);
-        let pass_clean = passphrase.as_deref().map(str::trim).filter(|p| !p.is_empty());
-        let (header, _) = open_or_init_vault(&store, pass_clean).await?;
-        self.store_sync_secret(VAULT_PASSPHRASE_KEY, pass_clean)?;
-
-        let mut cfg = self.device_sync_config();
-        cfg.enabled = true;
-        cfg.backend = Some(SyncBackendConfig::Folder { path });
-        cfg.encrypted = header.encrypted;
-        self.save_device_sync_config(&cfg)?;
-        Ok(cfg)
+        let store = Box::new(FolderStore::new(&path));
+        self.connect(store, SyncBackendConfig::Folder { path }, passphrase, None).await
     }
 
     /// Connect cross-device sync to a WebDAV endpoint. Password and optional E2EE passphrase are
@@ -198,17 +67,36 @@ impl Launcher {
     ) -> AppResult<DeviceSyncConfig> {
         let url = url.trim().to_string();
         let username = username.trim().to_string();
-        let store = WebDavStore::new(&url, &username, &password)?;
-        let pass_clean = passphrase.as_deref().map(str::trim).filter(|p| !p.is_empty());
-        let (header, _) = open_or_init_vault(&store, pass_clean).await?;
+        let store = WebDavStore::new(self.net().raw_client(), &url, &username, &password)?;
+        let backend = SyncBackendConfig::WebDav { url, username };
+        self.connect(Box::new(store), backend, passphrase, Some(password)).await
+    }
 
-        self.store_sync_secret(WEBDAV_PASSWORD_KEY, Some(password.as_str()))?;
-        self.store_sync_secret(VAULT_PASSPHRASE_KEY, pass_clean)?;
+    async fn connect(
+        &self,
+        store: Box<dyn RemoteStore>,
+        backend: SyncBackendConfig,
+        passphrase: Option<String>,
+        password: Option<String>,
+    ) -> AppResult<DeviceSyncConfig> {
+        let _turn = self.inner.device_sync.lock().await;
+        let passphrase = passphrase.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        let vault = Vault::connect(store, passphrase).await?;
+        if let Some(password) = password {
+            self.store_sync_secret(WEBDAV_PASSWORD_KEY, Some(&password))?;
+        }
+        self.store_sync_secret(VAULT_PASSPHRASE_KEY, passphrase)?;
+        let state_file = self.paths().device_sync_state_file();
+        if SyncState::load(&state_file).vault_id.as_deref() != Some(vault.id()) {
+            // What was agreed on in another vault says nothing about this one.
+            let id = Some(vault.id().to_string());
+            SyncState { vault_id: id, ..SyncState::default() }.save(&state_file)?;
+        }
 
         let mut cfg = self.device_sync_config();
         cfg.enabled = true;
-        cfg.backend = Some(SyncBackendConfig::WebDav { url, username });
-        cfg.encrypted = header.encrypted;
+        cfg.backend = Some(backend);
+        cfg.encrypted = vault.is_encrypted();
         self.save_device_sync_config(&cfg)?;
         Ok(cfg)
     }
@@ -226,110 +114,133 @@ impl Launcher {
         Ok(())
     }
 
-    /// Run a complete 3-way synchronization cycle across devices.
+    /// Run a complete synchronization cycle across devices. Instances whose game runs are left
+    /// out until the next time.
     pub async fn run_device_sync(&self) -> AppResult<DeviceSyncRun> {
-        let mut cfg = self.device_sync_config();
-        let Some(backend) = cfg.backend.clone() else {
-            return Err(SyncError::Backend("cross-device sync is not configured".into()).into());
-        };
-        let store = self.build_remote_store(&backend)?;
-        let passphrase = self.read_sync_secret(VAULT_PASSPHRASE_KEY)?;
-        let launcher_for_snap = self.clone();
-        let cfg_for_snap = cfg.clone();
-        let (baseline, local) = blocking(move || {
-            let baseline =
-                BaselineState::load(&launcher_for_snap.paths().device_sync_state_file())?;
-            let local = launcher_for_snap.build_local_snapshot(&cfg_for_snap)?;
-            Ok((baseline, local))
+        let _turn = self.inner.device_sync.lock().await;
+        let cfg = self.device_sync_config();
+        let vault = self.open_vault(&cfg).await?;
+        let (computer, local, mut problems) = self.look_around(&cfg, "before-sync").await?;
+        let mut state = SyncState::load(&self.paths().device_sync_state_file());
+        let done = run_sync(&vault, &cfg, &mut state, local, computer).await;
+        let outcome = self.finish_sync(&vault, &cfg, &mut state, done).await?;
+        problems.extend(outcome.problems);
+
+        // The user may have changed the settings meanwhile, or disconnected.
+        let mut now = self.device_sync_config();
+        if now.backend == cfg.backend {
+            now.last_synced_at = Some(unix_now());
+            now.known_devices = outcome.known_devices;
+            self.save_device_sync_config(&now)?;
+        }
+        Ok(DeviceSyncRun {
+            summary: outcome.summary,
+            conflicts: outcome.conflicts,
+            problems,
+            config: now,
+            backups: self.list_sync_backups()?,
         })
-        .await?;
-
-        let plan = run_sync(store.as_ref(), &cfg, passphrase.as_deref(), &baseline, &local).await?;
-
-        let launcher_for_apply = self.clone();
-        let plan_for_apply = plan.clone();
-        let backups = blocking(move || {
-            launcher_for_apply.apply_sync_plan(&local, &plan_for_apply)?;
-            plan_for_apply
-                .updated_baseline
-                .save(&launcher_for_apply.paths().device_sync_state_file())?;
-            Ok(BackupStore::new(launcher_for_apply.paths().sync_backups_dir()).list()?)
-        })
-        .await?;
-
-        cfg.encrypted = plan.encrypted;
-        cfg.last_synced_at = Some(unix_now());
-        cfg.known_devices = plan.known_devices;
-        self.save_device_sync_config(&cfg)?;
-
-        Ok(DeviceSyncRun { summary: plan.summary, conflicts: plan.conflicts, config: cfg, backups })
     }
 
-    /// Resolve one reported conflict by keeping either this device's version or the remote version.
-    /// When adopting the remote version, the local version is backed up automatically first.
-    pub async fn resolve_device_conflict(
+    /// Resolve reported conflicts by keeping either this device's versions or the remote ones.
+    /// What is replaced is backed up first.
+    pub async fn resolve_device_conflicts(
         &self,
-        conflict: SyncConflict,
+        conflicts: Vec<SyncConflict>,
         choice: ConflictChoice,
     ) -> AppResult<()> {
+        let _turn = self.inner.device_sync.lock().await;
+        let (deleted, conflicts): (Vec<_>, Vec<_>) =
+            conflicts.into_iter().partition(|conflict| conflict.is_deletion);
+        for conflict in deleted {
+            self.answer_deletion(&conflict, choice).await?;
+        }
+        if conflicts.is_empty() {
+            return Ok(());
+        }
         let cfg = self.device_sync_config();
-        let Some(backend) = cfg.backend.clone() else {
-            return Err(SyncError::Backend("cross-device sync is not configured".into()).into());
+        let vault = self.open_vault(&cfg).await?;
+        let (computer, local, _) = self.look_around(&cfg, "conflict").await?;
+        let mut state = SyncState::load(&self.paths().device_sync_state_file());
+        let done =
+            resolve_conflicts(&vault, &cfg, &mut state, local, computer, &conflicts, choice).await;
+        let outcome = self.finish_sync(&vault, &cfg, &mut state, done).await?;
+        match outcome.problems.first() {
+            Some(problem) => Err(AppError::Other(format!("{}: {}", problem.key, problem.message))),
+            None => Ok(()),
+        }
+    }
+
+    /// Another device deleted an instance. Here, it either goes too, or no longer takes part.
+    async fn answer_deletion(
+        &self,
+        conflict: &SyncConflict,
+        choice: ConflictChoice,
+    ) -> AppResult<()> {
+        let slug = conflict.key.split('/').nth(1).unwrap_or_default();
+        let Some(inst) = self.instances()?.into_iter().find(|inst| inst.slug == slug) else {
+            return Ok(());
         };
-        let store = self.build_remote_store(&backend)?;
-        let passphrase = self.read_sync_secret(VAULT_PASSPHRASE_KEY)?;
+        if choice == ConflictChoice::KeepRemote {
+            return self.delete_instance(&inst.id, Some(Deletion::Recycle)).await;
+        }
+        let _guard = self.hold(&inst.id)?;
+        let mut settings = self.settings(&inst)?;
+        settings.sync.device_sync = false;
+        self.save_settings(&inst, &settings)
+    }
 
-        let launcher_snap = self.clone();
-        let cfg_snap = cfg.clone();
-        let key = conflict.key.clone();
-        let (mut baseline, local_bytes) = blocking(move || {
-            let baseline = BaselineState::load(&launcher_snap.paths().device_sync_state_file())?;
-            let snapshot = launcher_snap.build_local_snapshot(&cfg_snap)?;
-            let bytes = snapshot.get(&key).map(|item| item.bytes.clone());
-            Ok((baseline, bytes))
-        })
-        .await?;
-
-        let remote_bytes = resolve_conflict(
-            store.as_ref(),
-            &cfg,
-            passphrase.as_deref(),
-            &mut baseline,
-            &conflict,
-            choice,
-            local_bytes.as_deref(),
-        )
-        .await?;
-
-        let launcher_apply = self.clone();
+    async fn look_around(
+        &self,
+        cfg: &DeviceSyncConfig,
+        reason: &'static str,
+    ) -> AppResult<(Arc<ThisComputer>, xcvoxel_sync::LocalSnapshot, Vec<SyncProblem>)> {
+        let (launcher, cfg) = (self.clone(), cfg.clone());
         blocking(move || {
-            if let Some(new_bytes) = remote_bytes {
-                if let Some(old_bytes) = local_bytes {
-                    let mut originals = BTreeMap::new();
-                    originals.insert(conflict.key.clone(), old_bytes);
-                    BackupStore::new(launcher_apply.paths().sync_backups_dir())
-                        .record(format!("conflict: {}", conflict.key), &originals)?;
-                }
-                launcher_apply.apply_single_entry(&conflict.key, &new_bytes)?;
-            }
-            baseline.save(&launcher_apply.paths().device_sync_state_file())?;
-            Ok(())
+            let computer = Arc::new(ThisComputer::new(launcher, &cfg, reason)?);
+            let (local, problems) = computer.snapshot()?;
+            Ok((computer, local, problems))
         })
         .await
+    }
+
+    /// Save what was done, even if the rest failed, and then tell the others.
+    async fn finish_sync(
+        &self,
+        vault: &Vault,
+        cfg: &DeviceSyncConfig,
+        state: &mut SyncState,
+        done: Result<SyncOutcome, SyncError>,
+    ) -> AppResult<SyncOutcome> {
+        let file = self.paths().device_sync_state_file();
+        if !matches!(done, Err(SyncError::OtherVault)) {
+            state.save(&file)?;
+        }
+        let outcome = done?;
+        outcome.publish(vault, cfg, state).await?;
+        state.save(&file)?;
+        Ok(outcome)
     }
 
     pub fn list_sync_backups(&self) -> AppResult<Vec<SyncBackupInfo>> {
         Ok(BackupStore::new(self.paths().sync_backups_dir()).list()?)
     }
 
-    /// Restore a previously recorded automatic pre-sync rollback backup.
+    /// Restore a previously recorded automatic pre-sync rollback backup. What it replaces becomes
+    /// a backup itself.
     pub fn restore_sync_backup(&self, backup_id: &str) -> AppResult<usize> {
+        let _turn = self.inner.device_sync.try_lock().map_err(|_| AppError::Busy)?;
         let entries = BackupStore::new(self.paths().sync_backups_dir()).load(backup_id)?;
         let count = entries.len();
-        for (key, bytes) in entries {
-            self.apply_single_entry(&key, &bytes)?;
+        let computer =
+            ThisComputer::new(self.clone(), &self.device_sync_config(), "before-restore")?;
+        let mut failed = None;
+        for (key, copy) in entries {
+            if let Err(err) = computer.restore(&key, &copy) {
+                failed.get_or_insert(err);
+            }
         }
-        Ok(count)
+        failed.map_or(Ok(count), Err)
     }
 
     /// List world save folders inside an instance as relative paths (`saves/<world>`) for 1-click
@@ -362,516 +273,270 @@ impl Launcher {
         Ok(())
     }
 
-    fn read_sync_secret(&self, key: &str) -> AppResult<Option<String>> {
-        Ok(self.inner.vault.get_secret(key)?)
-    }
-
-    fn build_remote_store(&self, backend: &SyncBackendConfig) -> AppResult<Box<dyn RemoteStore>> {
-        match backend {
-            SyncBackendConfig::Folder { path } => Ok(Box::new(FolderStore::new(path))),
-            SyncBackendConfig::WebDav { url, username } => {
-                let password = self.read_sync_secret(WEBDAV_PASSWORD_KEY)?.unwrap_or_default();
-                Ok(Box::new(WebDavStore::new(url, username, password)?))
+    async fn open_vault(&self, cfg: &DeviceSyncConfig) -> AppResult<Vault> {
+        let store: Box<dyn RemoteStore> = match &cfg.backend {
+            None => {
+                let message = "cross-device sync is not configured";
+                return Err(SyncError::Backend(message.into()).into());
             }
-        }
-    }
-
-    fn build_local_snapshot(&self, cfg: &DeviceSyncConfig) -> AppResult<LocalSnapshot> {
-        let mut snap = LocalSnapshot::new();
-
-        if cfg.categories.launcher {
-            let portable = PortableLauncherConfig::from_launcher(&self.config());
-            let bytes = serde_json::to_vec_pretty(&portable)?;
-            let mtime = file_mtime(&self.paths().config_file());
-            snap.insert(
-                "launcher/portable_config.json".into(),
-                LocalItem { bytes, modified_at: mtime },
-            );
-
-            collect_dir_snapshot(
-                &self.paths().themes_dir(),
-                "launcher/themes",
-                MAX_CONFIG_FILE_BYTES,
-                |name| name.ends_with(".toml"),
-                &mut snap,
-            )?;
-            collect_dir_snapshot(
-                &self.paths().skins_dir(),
-                "launcher/skins",
-                MAX_CONFIG_FILE_BYTES,
-                |_| true,
-                &mut snap,
-            )?;
-        }
-
-        if cfg.categories.stores_and_plugins {
-            let stores = self.db().list_stores()?;
-            let bytes = serde_json::to_vec_pretty(&stores)?;
-            snap.insert(
-                "launcher/stores.json".into(),
-                LocalItem { bytes, modified_at: file_mtime(&self.paths().database_file()) },
-            );
-        }
-
-        if cfg.categories.profiles {
-            let profiles_file = self.paths().sync_config_file();
-            if profiles_file.is_file() {
-                insert_file(&profiles_file, "profiles/profiles.toml", &mut snap)?;
+            Some(SyncBackendConfig::Folder { path }) => Box::new(FolderStore::new(path)),
+            Some(SyncBackendConfig::WebDav { url, username }) => {
+                let password = self.inner.vault.get_secret(WEBDAV_PASSWORD_KEY)?;
+                let http = self.net().raw_client();
+                Box::new(WebDavStore::new(http, url, username, password.unwrap_or_default())?)
             }
-            let local_sync = self.local_sync_config();
-            for profile in &local_sync.profiles {
-                if let Ok(dir) = self.sync_profile_dir(&profile.id)
-                    && dir.is_dir()
-                {
-                    collect_dir_snapshot(
-                        &dir,
-                        &format!("profiles/{}", profile.id),
-                        MAX_SHARED_PACK_BYTES,
-                        |name| !is_volatile_file(name),
-                        &mut snap,
-                    )?;
-                }
-            }
-        }
-
-        let instances = self.instances()?;
-        let id_to_slug: BTreeMap<String, String> =
-            instances.iter().map(|i| (i.id.clone(), i.slug.clone())).collect();
-
-        if cfg.categories.playtime {
-            let sessions: Vec<SyncedPlaySession> = self
-                .db()
-                .play_sessions(0)?
-                .into_iter()
-                .filter_map(|s| {
-                    let slug = id_to_slug.get(&s.instance_id)?.clone();
-                    Some(SyncedPlaySession {
-                        instance_slug: slug,
-                        started_at: s.started_at,
-                        ended_at: Some(s.ended_at),
-                        exit_code: None,
-                    })
-                })
-                .collect();
-            let bytes = serde_json::to_vec_pretty(&sessions)?;
-            snap.insert(
-                "launcher/playtime.json".into(),
-                LocalItem { bytes, modified_at: file_mtime(&self.paths().database_file()) },
-            );
-        }
-
-        if cfg.categories.instances {
-            for inst in &instances {
-                let settings = self.settings(inst).unwrap_or_default();
-                let eff_sync = settings.effective_sync();
-                if !eff_sync.device_sync {
-                    continue;
-                }
-                let recipe = PortableInstanceRecipe {
-                    slug: inst.slug.clone(),
-                    name: inst.name.clone(),
-                    group_name: inst.group_name.clone(),
-                    mc_version: inst.mc_version.clone(),
-                    loader: inst.loader,
-                    loader_version: inst.loader_version.clone(),
-                    icon_key: inst.icon_key.clone(),
-                    plate: inst.plate.clone(),
-                    banner: inst.banner.clone(),
-                    pinned: inst.pinned,
-                    sort_order: inst.sort_order,
-                    notes: settings.notes.clone(),
-                    lwjgl_version: settings.lwjgl_version.clone(),
-                    pack: settings.pack.clone(),
-                    patches: settings.patches.clone(),
-                    sync: eff_sync.clone(),
-                };
-                let inst_dir = self.instance_dir(inst);
-                let game_dir = self.game_dir(inst);
-                let mtime = inst.updated_at.max(file_mtime(&inst_dir.join("instance.toml")));
-                snap.insert(
-                    format!("instances/{}/recipe.json", inst.slug),
-                    LocalItem { bytes: serde_json::to_vec_pretty(&recipe)?, modified_at: mtime },
-                );
-
-                collect_dir_snapshot(
-                    &inst_dir.join(".index"),
-                    &format!("instances/{}/.index", inst.slug),
-                    MAX_CONFIG_FILE_BYTES,
-                    |name| !is_volatile_file(name),
-                    &mut snap,
-                )?;
-                collect_dir_snapshot(
-                    &inst_dir.join("patches"),
-                    &format!("instances/{}/patches", inst.slug),
-                    MAX_CONFIG_FILE_BYTES,
-                    |name| !is_volatile_file(name),
-                    &mut snap,
-                )?;
-                collect_dir_snapshot(
-                    &game_dir.join("config"),
-                    &format!("instances/{}/config", inst.slug),
-                    MAX_CONFIG_FILE_BYTES,
-                    |name| !is_volatile_file(name),
-                    &mut snap,
-                )?;
-
-                // Union of global custom paths and per-instance custom paths (e.g. worlds, schematics).
-                let mut custom: BTreeSet<String> = BTreeSet::new();
-                for path in cfg.custom_paths.iter().chain(eff_sync.device_custom_paths.iter()) {
-                    if let Some(norm) = normalize_game_path(path, true) {
-                        custom.insert(norm);
-                    }
-                }
-                for rel in custom {
-                    let Ok(target) = safe_join(&game_dir, &rel) else { continue };
-                    let prefix = format!("instances/{}/custom/{rel}", inst.slug);
-                    if target.is_file() {
-                        if file_len(&target) <= MAX_CUSTOM_FILE_BYTES {
-                            insert_file(&target, &prefix, &mut snap)?;
-                        }
-                    } else if target.is_dir() {
-                        collect_dir_snapshot(
-                            &target,
-                            &prefix,
-                            MAX_CUSTOM_FILE_BYTES,
-                            |name| !is_volatile_file(name),
-                            &mut snap,
-                        )?;
-                    }
-                }
-            }
-        }
-
-        Ok(snap)
-    }
-
-    fn apply_sync_plan(
-        &self,
-        local: &LocalSnapshot,
-        plan: &xcvoxel_sync::SyncPlan,
-    ) -> AppResult<()> {
-        // Record automatic rollback backup for any existing local entry about to be overwritten or removed.
-        let mut originals = BTreeMap::new();
-        for key in plan.to_write.keys().chain(plan.to_delete.iter()) {
-            if let Some(item) = local.get(key) {
-                originals.insert(key.clone(), item.bytes.clone());
-            }
-        }
-        if !originals.is_empty() {
-            BackupStore::new(self.paths().sync_backups_dir()).record("before-sync", &originals)?;
-        }
-
-        // Apply recipes first so any newly arrived instance exists before its files/playtime.
-        for (key, bytes) in &plan.to_write {
-            if key.starts_with("instances/") && key.ends_with("/recipe.json") {
-                self.apply_single_entry(key, bytes)?;
-            }
-        }
-        for (key, bytes) in &plan.to_write {
-            if !(key.starts_with("instances/") && key.ends_with("/recipe.json")) {
-                self.apply_single_entry(key, bytes)?;
-            }
-        }
-        for key in &plan.to_delete {
-            self.delete_single_entry(key)?;
-        }
-        Ok(())
-    }
-
-    fn apply_single_entry(&self, key: &str, bytes: &[u8]) -> AppResult<()> {
-        if key == "launcher/portable_config.json" {
-            let portable: PortableLauncherConfig = serde_json::from_slice(bytes)?;
-            let mut cfg = self.config();
-            portable.apply_to(&mut cfg);
-            self.save_config(&cfg)?;
-            return Ok(());
-        }
-        if key == "launcher/stores.json" {
-            let stores: Vec<StoreConfigRecord> = serde_json::from_slice(bytes)?;
-            {
-                let db = self.db();
-                for store in stores {
-                    let _ = db.upsert_store(&store);
-                }
-            }
-            self.reload_stores();
-            return Ok(());
-        }
-        if key == "launcher/playtime.json" {
-            let incoming: Vec<SyncedPlaySession> = serde_json::from_slice(bytes)?;
-            let instances = self.instances()?;
-            let slug_to_id: BTreeMap<String, String> =
-                instances.into_iter().map(|i| (i.slug, i.id)).collect();
-            let db = self.db();
-            let existing: BTreeSet<(String, i64)> =
-                db.play_sessions(0)?.into_iter().map(|s| (s.instance_id, s.started_at)).collect();
-            for session in incoming {
-                let Some(inst_id) = slug_to_id.get(&session.instance_slug) else { continue };
-                if existing.contains(&(inst_id.clone(), session.started_at)) {
-                    continue;
-                }
-                let ended = session.ended_at.unwrap_or(session.started_at);
-                let _ =
-                    db.record_play_session(inst_id, session.started_at, ended, session.exit_code);
-            }
-            return Ok(());
-        }
-        if let Some(rel) = key.strip_prefix("launcher/themes/") {
-            let target = safe_join(&self.paths().themes_dir(), rel)?;
-            write_file_atomic(&target, bytes)?;
-            return Ok(());
-        }
-        if let Some(rel) = key.strip_prefix("launcher/skins/") {
-            let target = safe_join(&self.paths().skins_dir(), rel)?;
-            write_file_atomic(&target, bytes)?;
-            return Ok(());
-        }
-        if key == "profiles/profiles.toml" {
-            write_file_atomic(&self.paths().sync_config_file(), bytes)?;
-            return Ok(());
-        }
-        if let Some(rel) = key.strip_prefix("profiles/") {
-            let target = safe_join(&self.paths().sync_dir(), rel)?;
-            write_file_atomic(&target, bytes)?;
-            return Ok(());
-        }
-        if let Some(rest) = key.strip_prefix("instances/")
-            && let Some((slug, inner)) = rest.split_once('/')
-        {
-            if inner == "recipe.json" {
-                let recipe: PortableInstanceRecipe = serde_json::from_slice(bytes)?;
-                self.apply_instance_recipe(slug, recipe)?;
-                return Ok(());
-            }
-            let inst_dir = safe_join(&self.paths().instances_dir(), slug)?;
-            if let Some(rel) = inner.strip_prefix(".index/") {
-                let target = safe_join(&inst_dir.join(".index"), rel)?;
-                write_file_atomic(&target, bytes)?;
-            } else if let Some(rel) = inner.strip_prefix("patches/") {
-                let target = safe_join(&inst_dir.join("patches"), rel)?;
-                write_file_atomic(&target, bytes)?;
-            } else if let Some(rel) = inner.strip_prefix("config/") {
-                let target = safe_join(&inst_dir.join("minecraft/config"), rel)?;
-                write_file_atomic(&target, bytes)?;
-            } else if let Some(rel) = inner.strip_prefix("custom/") {
-                let target = safe_join(&inst_dir.join("minecraft"), rel)?;
-                write_file_atomic(&target, bytes)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn apply_instance_recipe(&self, slug: &str, recipe: PortableInstanceRecipe) -> AppResult<()> {
-        let existing = self.instances()?.into_iter().find(|i| i.slug == slug);
-        let now = unix_now();
-        let record = match existing {
-            Some(mut inst) => {
-                inst.name = recipe.name;
-                inst.group_name = recipe.group_name;
-                inst.mc_version = recipe.mc_version;
-                inst.loader = recipe.loader;
-                inst.loader_version = recipe.loader_version;
-                inst.icon_key = recipe.icon_key;
-                inst.plate = recipe.plate;
-                inst.banner = recipe.banner;
-                inst.pinned = recipe.pinned;
-                inst.sort_order = recipe.sort_order;
-                inst.updated_at = now;
-                inst
-            }
-            None => InstanceRecord {
-                id: Uuid::new_v4().to_string(),
-                slug: slug.to_string(),
-                name: recipe.name,
-                group_name: if recipe.group_name.trim().is_empty() {
-                    DEFAULT_GROUP_NAME.to_string()
-                } else {
-                    recipe.group_name
-                },
-                mc_version: recipe.mc_version,
-                loader: recipe.loader,
-                loader_version: recipe.loader_version,
-                graphics_backend: GraphicsBackend::Auto,
-                icon_key: recipe.icon_key,
-                plate: recipe.plate,
-                banner: recipe.banner,
-                playtime_secs: 0,
-                last_played_at: None,
-                created_at: now,
-                updated_at: now,
-                pinned: recipe.pinned,
-                sort_order: recipe.sort_order,
-            },
         };
-        let inst_dir = safe_join(&self.paths().instances_dir(), slug)?;
-        let game_dir = inst_dir.join("minecraft");
-        fs::create_dir_all(&game_dir).map_err(AppError::io(&game_dir))?;
-        {
-            let db = self.db();
-            let _ = db.ensure_group(&record.group_name);
-            db.upsert_instance(&record)?;
-        }
-        let mut settings = InstanceSettings::load(&inst_dir).unwrap_or_default();
-        settings.notes = recipe.notes;
-        settings.lwjgl_version = recipe.lwjgl_version;
-        settings.pack = recipe.pack;
-        settings.patches = recipe.patches;
-        settings.sync = recipe.sync;
-        settings.sync_group = None;
-        settings.save(&inst_dir)?;
-        Ok(())
+        let passphrase = self.inner.vault.get_secret(VAULT_PASSPHRASE_KEY)?;
+        Ok(Vault::open(store, passphrase.as_deref(), cfg.encrypted).await?)
     }
-
-    fn delete_single_entry(&self, key: &str) -> AppResult<()> {
-        let target = if let Some(rel) = key.strip_prefix("launcher/themes/") {
-            Some(safe_join(&self.paths().themes_dir(), rel)?)
-        } else if let Some(rel) = key.strip_prefix("launcher/skins/") {
-            Some(safe_join(&self.paths().skins_dir(), rel)?)
-        } else if let Some(rel) = key.strip_prefix("profiles/")
-            && rel != "profiles.toml"
-        {
-            Some(safe_join(&self.paths().sync_dir(), rel)?)
-        } else if let Some(rest) = key.strip_prefix("instances/")
-            && let Some((slug, inner)) = rest.split_once('/')
-        {
-            let inst_dir = safe_join(&self.paths().instances_dir(), slug)?;
-            if let Some(rel) = inner.strip_prefix("config/") {
-                Some(safe_join(&inst_dir.join("minecraft/config"), rel)?)
-            } else if let Some(rel) = inner.strip_prefix("custom/") {
-                Some(safe_join(&inst_dir.join("minecraft"), rel)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(path) = target
-            && path.is_file()
-        {
-            let _ = fs::remove_file(path);
-        }
-        Ok(())
-    }
-}
-
-fn is_volatile_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "session.lock"
-        || lower == ".ds_store"
-        || lower == "thumbs.db"
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".lock")
-}
-
-fn file_mtime(path: &Path) -> i64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or_else(unix_now, |d| d.as_secs() as i64)
-}
-
-fn file_len(path: &Path) -> u64 {
-    fs::metadata(path).map_or(0, |m| m.len())
-}
-
-fn insert_file(path: &Path, key: &str, snap: &mut LocalSnapshot) -> AppResult<()> {
-    let bytes = fs::read(path).map_err(AppError::io(path))?;
-    snap.insert(key.to_string(), LocalItem { bytes, modified_at: file_mtime(path) });
-    Ok(())
-}
-
-fn collect_dir_snapshot(
-    root: &Path,
-    key_prefix: &str,
-    max_file_bytes: u64,
-    allow: fn(&str) -> bool,
-    snap: &mut LocalSnapshot,
-) -> AppResult<()> {
-    if !root.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(root).map_err(AppError::io(root))?.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let next_key = format!("{key_prefix}/{name}");
-        if path.is_dir() {
-            collect_dir_snapshot(&path, &next_key, max_file_bytes, allow, snap)?;
-        } else if path.is_file() && allow(&name) && file_len(&path) <= max_file_bytes {
-            insert_file(&path, &next_key, snap)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
+    use xcvoxel_core::InstanceRecord;
+    use xcvoxel_instance::{ContentIndex, ContentKind, TrackedFile};
+    use xcvoxel_net::{FileHashes, HashAlgorithm, hash_bytes};
 
     use super::*;
-    use crate::instances;
+    use crate::instances::tests::{fabric, launcher};
+
+    /// Two computers that are connected to the same empty folder.
+    struct Home {
+        _folders: [TempDir; 3],
+        vault: PathBuf,
+        a: Launcher,
+        b: Launcher,
+    }
+
+    impl Home {
+        async fn new() -> Self {
+            let shared = TempDir::new().unwrap();
+            let vault = shared.path().join("vault");
+            let ((one, a), (two, b)) = (launcher(), launcher());
+            for launcher in [&a, &b] {
+                launcher.connect_folder_sync(vault.clone(), None).await.unwrap();
+            }
+            Self { _folders: [shared, one, two], vault, a, b }
+        }
+
+        async fn sync(&self) {
+            for launcher in [&self.a, &self.b] {
+                let run = launcher.run_device_sync().await.unwrap();
+                assert_eq!((run.conflicts, run.problems), (vec![], vec![]));
+            }
+        }
+
+        /// The same instance on both, with a world and a folder that take part.
+        async fn with_instance() -> (Self, [InstanceRecord; 2]) {
+            let home = Self::new().await;
+            let inst = home.a.create_instance(fabric("Survival")).unwrap();
+            let game = home.a.game_dir(&inst);
+            for (file, content) in [
+                ("config/a.json", "config"),
+                ("schematics/base.litematic", "blocks"),
+                ("saves/World/level.dat", "level"),
+                ("saves/World/region/r.0.0.mca", "region"),
+            ] {
+                write(&game.join(file), content);
+            }
+            let mut settings = home.a.settings(&inst).unwrap();
+            settings.sync.set_device_custom_path("saves/World", true);
+            settings.sync.set_device_custom_path("schematics", true);
+            home.a.save_settings(&inst, &settings).unwrap();
+            home.sync().await;
+            let arrived = home.b.instances().unwrap().remove(0);
+            (home, [inst, arrived])
+        }
+    }
+
+    fn write(file: &std::path::Path, content: &str) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
 
     #[tokio::test]
-    async fn two_launchers_sync_settings_instances_custom_folders_and_backups() {
-        let vault_tmp = TempDir::new().unwrap();
-        let vault_dir = vault_tmp.path().join("shared-vault");
-        let (_tmp_a, pc_a) = instances::tests::launcher();
-        let (_tmp_b, pc_b) = instances::tests::launcher();
+    async fn settings_and_instances_arrive_without_what_belongs_to_the_machine() {
+        let shared = TempDir::new().unwrap();
+        let vault = shared.path().join("vault");
+        let ((_one, a), (_two, b)) = (launcher(), launcher());
+        let pass = || Some("secret-voxel-pass".to_string());
+        let mut cfg = a.config();
+        cfg.locale = "de".into();
+        cfg.theme_colors.accent = Some("#FF6B6B".into());
+        cfg.game.memory.max_mb = 12288;
+        a.save_config(&cfg).unwrap();
+        let inst = a.create_instance(fabric("Survival")).unwrap();
+        write(&a.game_dir(&inst).join("schematics/base.litematic"), "blocks");
+        let mut cfg = a.connect_folder_sync(vault.clone(), pass()).await.unwrap();
+        assert!(cfg.encrypted);
+        cfg.set_custom_path("schematics", true);
+        a.save_device_sync_config(&cfg).unwrap();
+        assert!(a.run_device_sync().await.unwrap().summary.uploaded > 0);
 
-        // Set up PC A with custom theme accent, a Fabric instance, a schematic folder and a world.
-        let mut launch_cfg_a = pc_a.config();
-        launch_cfg_a.locale = "de".into();
-        launch_cfg_a.theme_colors.accent = Some("#FF6B6B".into());
-        launch_cfg_a.game.memory.max_mb = 12288; // machine-specific -> must NOT overwrite PC B!
-        pc_a.save_config(&launch_cfg_a).unwrap();
-        let inst_a = pc_a.create_instance(instances::tests::fabric("Survival")).unwrap();
-        let game_a = pc_a.game_dir(&inst_a);
-        fs::create_dir_all(game_a.join("schematics")).unwrap();
-        fs::create_dir_all(game_a.join("saves/MyWorld")).unwrap();
-        fs::write(game_a.join("schematics/base.litematic"), b"schem-v1").unwrap();
-        fs::write(game_a.join("saves/MyWorld/level.dat"), b"world-v1").unwrap();
+        let mut cfg = b.config();
+        cfg.game.memory.max_mb = 4096;
+        b.save_config(&cfg).unwrap();
+        b.connect_folder_sync(vault, pass()).await.unwrap();
+        let run = b.run_device_sync().await.unwrap();
+        assert_eq!((run.conflicts, run.problems), (vec![], vec![]));
+        assert_eq!(b.config().locale, "de");
+        assert_eq!(b.config().theme_colors.accent.as_deref(), Some("#FF6B6B"));
+        assert_eq!(b.config().game.memory.max_mb, 4096);
+        assert_eq!(run.backups.len(), 1, "the settings before are saved");
+        // The folder was only chosen on the other computer.
+        let arrived = b.instances().unwrap().remove(0);
+        assert_eq!(arrived.name, "Survival");
+        assert!(!b.game_dir(&arrived).join("schematics").exists());
+        for _ in 0..2 {
+            for launcher in [&a, &b] {
+                let run = launcher.run_device_sync().await.unwrap();
+                assert!(!run.summary.any_change(), "{:?}", run.summary);
+            }
+        }
+        assert!(a.game_dir(&inst).join("schematics/base.litematic").is_file());
+        assert_eq!(b.list_sync_backups().unwrap().len(), 1);
+    }
 
-        let mut settings_a = pc_a.settings(&inst_a).unwrap();
-        settings_a.sync.set_device_custom_path("saves/MyWorld", true);
-        pc_a.save_settings(&inst_a, &settings_a).unwrap();
+    #[tokio::test]
+    async fn stores_and_games_settle() {
+        let (home, [inst, arrived]) = Home::with_instance().await;
+        home.a.set_store_enabled("curseforge", false).unwrap();
+        home.a.db().record_play_session(&inst.id, 1000, 4600, Some(0)).unwrap();
+        home.b.db().record_play_session(&arrived.id, 90_000, 90_060, Some(0)).unwrap();
+        home.sync().await;
+        home.sync().await;
+        let is_on = |launcher: &Launcher| {
+            let stores = launcher.db().list_stores().unwrap();
+            stores.iter().find(|store| store.id == "curseforge").unwrap().enabled
+        };
+        assert!(!is_on(&home.b));
+        for (launcher, id) in [(&home.a, &inst.id), (&home.b, &arrived.id)] {
+            let inst = launcher.instance(id).unwrap();
+            assert_eq!((inst.playtime_secs, inst.last_played_at), (3660, Some(90_060)));
+        }
+        home.b.set_store_enabled("curseforge", true).unwrap();
+        home.b.run_device_sync().await.unwrap();
+        home.sync().await;
+        assert!(is_on(&home.a) && is_on(&home.b));
+        for launcher in [&home.a, &home.b] {
+            let run = launcher.run_device_sync().await.unwrap();
+            assert!(!run.summary.any_change(), "{:?}", run.summary);
+        }
+    }
 
-        let mut cfg_a = pc_a
-            .connect_folder_sync(vault_dir.clone(), Some("secret-voxel-pass".into()))
-            .await
-            .unwrap();
-        cfg_a.set_custom_path("schematics", true);
-        pc_a.save_device_sync_config(&cfg_a).unwrap();
+    #[tokio::test]
+    async fn worlds_are_replaced_as_a_whole_and_only_while_no_game_runs() {
+        let (home, [inst, arrived]) = Home::with_instance().await;
+        let (one, two) = (home.a.game_dir(&inst), home.b.game_dir(&arrived));
+        write(&one.join("saves/World/region/r.0.0.mca"), "played");
+        write(&one.join("config/a.json"), "changed");
+        fs::remove_file(one.join("schematics/base.litematic")).unwrap();
+        {
+            let _game = home.b.take_mark(&arrived.id).unwrap();
+            home.sync().await;
+            assert_eq!(fs::read(two.join("saves/World/region/r.0.0.mca")).unwrap(), b"region");
+            assert!(two.join("schematics/base.litematic").is_file());
+        }
+        {
+            // What a running game writes stays here, too.
+            let _game = home.a.take_mark(&inst.id).unwrap();
+            write(&one.join("saves/World/level.dat"), "half");
+            home.sync().await;
+            write(&one.join("saves/World/level.dat"), "level");
+        }
+        assert_eq!(fs::read(two.join("saves/World/region/r.0.0.mca")).unwrap(), b"played");
+        assert_eq!(fs::read(two.join("saves/World/level.dat")).unwrap(), b"level");
+        assert_eq!(fs::read(two.join("config/a.json")).unwrap(), b"changed");
+        assert!(!two.join("schematics").exists());
+        let backups = fs::read_dir(two.join("backups/World")).unwrap();
+        assert_eq!(backups.count(), 1, "the world before is saved");
 
-        let run_a = pc_a.run_device_sync().await.unwrap();
-        assert!(run_a.summary.uploaded > 0);
-        assert!(run_a.conflicts.is_empty());
+        // The deleted file comes back from the backup.
+        let backup = home.b.list_sync_backups().unwrap().remove(0);
+        home.b.restore_sync_backup(&backup.id).unwrap();
+        assert_eq!(fs::read(two.join("schematics/base.litematic")).unwrap(), b"blocks");
+        assert_eq!(fs::read(two.join("config/a.json")).unwrap(), b"config");
+    }
 
-        // PC B keeps its own machine RAM (4096 MB) and joins the encrypted vault.
-        let mut launch_cfg_b = pc_b.config();
-        launch_cfg_b.game.memory.max_mb = 4096;
-        pc_b.save_config(&launch_cfg_b).unwrap();
-        pc_b.connect_folder_sync(vault_dir, Some("secret-voxel-pass".into())).await.unwrap();
-        let run_b = pc_b.run_device_sync().await.unwrap();
-        assert!(run_b.summary.downloaded > 0);
-        assert!(run_b.conflicts.is_empty());
+    #[tokio::test]
+    async fn deleted_instances_only_go_elsewhere_after_a_yes() {
+        let (home, [inst, arrived]) = Home::with_instance().await;
+        home.a.delete_instance(&inst.id, Some(Deletion::Final)).await.unwrap();
+        home.a.run_device_sync().await.unwrap();
+        let conflicts = home.b.run_device_sync().await.unwrap().conflicts;
+        assert!(conflicts.len() == 1 && conflicts[0].is_deletion);
+        assert!(home.b.game_dir(&arrived).join("saves/World/level.dat").is_file());
+        home.b.resolve_device_conflicts(conflicts, ConflictChoice::KeepLocal).await.unwrap();
+        home.sync().await;
+        home.sync().await;
+        assert_eq!(home.a.instances().unwrap(), []);
+        assert!(home.b.game_dir(&arrived).join("saves/World/level.dat").is_file());
+        assert!(!home.b.settings(&arrived).unwrap().sync.device_sync);
+    }
 
-        // Portable settings arrived; machine-specific RAM stayed 4096!
-        assert_eq!(pc_b.config().locale, "de");
-        assert_eq!(pc_b.config().theme_colors.accent.as_deref(), Some("#FF6B6B"));
-        assert_eq!(pc_b.config().game.memory.max_mb, 4096);
+    #[tokio::test]
+    async fn removed_mods_go_together_with_what_is_known_about_them() {
+        let (home, [inst, arrived]) = Home::with_instance().await;
+        let entry = |name: &str, content: &str| TrackedFile {
+            name: name.into(),
+            file_name: name.into(),
+            store_id: "modrinth".into(),
+            hashes: FileHashes {
+                sha1: Some(hash_bytes(content.as_bytes(), HashAlgorithm::Sha1)),
+                ..FileHashes::default()
+            },
+            ..TrackedFile::default()
+        };
+        let index = ContentIndex::new(&home.a.instance_dir(&inst));
+        for name in ["sodium.jar", "own.jar"] {
+            index.put(ContentKind::Mod, &entry(name, "jar")).unwrap();
+        }
+        home.sync().await;
+        let mods = home.b.game_dir(&arrived).join("mods");
+        let known = |launcher: &Launcher| {
+            ContentIndex::new(&launcher.instance_dir(&arrived)).list(ContentKind::Mod).len()
+        };
+        assert_eq!(known(&home.b), 2);
+        write(&mods.join("sodium.jar.disabled"), "jar");
+        write(&mods.join("own.jar"), "built by the user");
+        for name in ["sodium.jar", "own.jar"] {
+            index.remove(ContentKind::Mod, name).unwrap();
+        }
+        home.sync().await;
+        assert_eq!(known(&home.b), 0);
+        assert!(!mods.join("sodium.jar.disabled").exists());
+        assert!(mods.join("own.jar").is_file(), "not the file from the store");
+    }
 
-        // Instance + schematic + world arrived on PC B!
-        let instances_b = pc_b.instances().unwrap();
-        assert_eq!(instances_b.len(), 1);
-        let game_b = pc_b.game_dir(&instances_b[0]);
-        assert_eq!(fs::read(game_b.join("schematics/base.litematic")).unwrap(), b"schem-v1");
-        assert_eq!(fs::read(game_b.join("saves/MyWorld/level.dat")).unwrap(), b"world-v1");
+    #[tokio::test]
+    async fn settings_that_cannot_be_read_stay() {
+        let (home, [inst, arrived]) = Home::with_instance().await;
+        let file = home.b.instance_dir(&arrived).join("instance.toml");
+        fs::write(&file, "not = [ toml").unwrap();
+        write(&home.a.game_dir(&inst).join("config/a.json"), "changed");
+        home.a.edit_instance(&inst.id, |inst| inst.name = "Renamed".into()).unwrap();
+        home.a.run_device_sync().await.unwrap();
+        let run = home.b.run_device_sync().await.unwrap();
+        assert_eq!(run.problems.len(), 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "not = [ toml");
+        home.a.run_device_sync().await.unwrap();
+        assert!(home.a.game_dir(&inst).join("saves/World/level.dat").is_file());
+    }
 
-        // Automatic backup was created before PC B's config was overwritten.
-        let backups = pc_b.list_sync_backups().unwrap();
-        assert!(!backups.is_empty());
+    #[tokio::test]
+    async fn a_missing_folder_is_no_new_vault() {
+        let home = Home::new().await;
+        fs::remove_dir_all(&home.vault).unwrap();
+        let run = home.a.run_device_sync().await;
+        assert!(matches!(run, Err(AppError::Sync(SyncError::VaultMissing))));
+        assert!(!home.vault.exists());
+
+        // Another one at the same place is a decision of the user.
+        home.b.connect_folder_sync(home.vault.clone(), None).await.unwrap();
+        let run = home.a.run_device_sync().await;
+        assert!(matches!(run, Err(AppError::Sync(SyncError::OtherVault))));
+        home.a.connect_folder_sync(home.vault.clone(), None).await.unwrap();
+        home.sync().await;
     }
 }

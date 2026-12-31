@@ -259,14 +259,18 @@ impl Launcher {
         let game_dir = self.game_dir(&inst);
         let is_modded = inst.loader != LoaderKind::Vanilla;
         let use_hardlinks = self.config().use_hardlinks;
-        Ok(pull_profile(
+        let report = pull_profile(
             &profile_dir,
             &instance_dir,
             &game_dir,
             &profile,
             is_modded,
             use_hardlinks,
-        )?)
+        )?;
+        if !report.problems.is_empty() {
+            return Err(AppError::Other(report.problems.join("\n")));
+        }
+        Ok(report)
     }
 
     /// Apply `profile_id` right now to every non-running instance following it.
@@ -299,7 +303,12 @@ impl Launcher {
                     is_modded,
                     use_hardlinks,
                 ) {
-                    Ok(_) => synced += 1,
+                    Ok(report) => {
+                        synced += 1;
+                        for problem in report.problems {
+                            warn!(instance = %inst.name, problem, "could not share everything");
+                        }
+                    }
                     Err(err) => warn!(instance = %inst.name, %err, "could not sync instance"),
                 }
             }
@@ -373,7 +382,11 @@ mod tests {
         let (_tmp, launcher) = instances::tests::launcher();
         let a = launcher.create_instance(instances::tests::fabric("Main")).expect("create a");
         let game_a = launcher.game_dir(&a);
-        fs::write(game_a.join("options.txt"), "mouseSensitivity:0.8\nrenderDistance:20\n").unwrap();
+        fs::write(
+            game_a.join("options.txt"),
+            "version:4440\nmouseSensitivity:0.8\nrenderDistance:20\n",
+        )
+        .unwrap();
         let mut servers = ServerList::load(&game_a).unwrap();
         servers.entries.push(ServerEntry::new("Lobby", "play.example.org"));
         servers.save().unwrap();
