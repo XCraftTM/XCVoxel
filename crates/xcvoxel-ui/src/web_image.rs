@@ -2,6 +2,7 @@
 //! disk.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ use crate::backend;
 
 /// Memory for decoded pictures. GPUI would keep all of them until the launcher ends.
 const MEMORY: usize = 64 * 1024 * 1024;
+
+/// Pause before a picture that could not be loaded is asked for again.
+const TRY_AGAIN: Duration = Duration::from_secs(30);
 
 /// Gives a picture as soon as it is there.
 pub type PictureLoader =
@@ -101,6 +105,78 @@ fn file_result(result: AppResult<PathBuf>) -> Result<Arc<Path>, ImageCacheError>
     }
 }
 
+/// Pictures of one kind that could not be loaded, and when that was tried.
+struct Failed<A: Asset>(HashMap<A::Source, Instant>);
+
+impl<A: Asset> Default for Failed<A> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<A: Asset> Global for Failed<A> {}
+
+/// Load something for a picture. GPUI would keep a failure until the launcher ends, so it is asked
+/// for again when it is still shown after a pause.
+fn load<A, T: Clone + Send + 'static>(
+    source: &A::Source,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Result<T, ImageCacheError>>
+where
+    A: Asset<Output = Result<T, ImageCacheError>>,
+    A::Source: Eq + Hash,
+{
+    let result = window.use_asset::<A>(source, cx)?;
+    if result.is_ok() {
+        return Some(result);
+    }
+    let failed = cx.default_global::<Failed<A>>();
+    let tried = *failed.0.entry(source.clone()).or_insert_with(Instant::now);
+    if tried.elapsed() < TRY_AGAIN {
+        return Some(result);
+    }
+    failed.0.remove(source);
+    cx.remove_asset::<A>(source);
+    window.use_asset::<A>(source, cx)
+}
+
+/// Ask again for everything that failed, because there is a connection again.
+pub fn ask_again(cx: &mut App) {
+    fn forget<A: Asset>(cx: &mut App) {
+        for (source, _) in std::mem::take(&mut cx.default_global::<Failed<A>>().0) {
+            cx.remove_asset::<A>(&source);
+        }
+    }
+    forget::<WebImage>(cx);
+    forget::<PlayerHead>(cx);
+}
+
+/// Load the file of a picture and decode it.
+fn load_file<A>(
+    source: &A::Source,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Result<Arc<RenderImage>, ImageCacheError>>
+where
+    A: Asset<Output = Result<Arc<Path>, ImageCacheError>>,
+    A::Source: Eq + Hash,
+{
+    let file = match load::<A, _>(source, window, cx)? {
+        Ok(file) => file,
+        Err(err) => return Some(Err(err)),
+    };
+    let picture = decode(file.clone(), window, cx)?;
+    if picture.is_err() && !file.exists() {
+        // The cache was cleared meanwhile.
+        cx.remove_asset::<ImgResourceLoader>(&Resource::Path(file));
+        cx.remove_asset::<A>(source);
+        window.use_asset::<A>(source, cx);
+        return None;
+    }
+    Some(picture)
+}
+
 struct WebImage;
 
 impl Asset for WebImage {
@@ -120,12 +196,7 @@ impl Asset for WebImage {
 /// A picture from the web with at most `size` pixels per side.
 pub fn web_image(url: impl Into<SharedString>, size: u32) -> ImageSource {
     let source = (url.into(), size);
-    ImageSource::Custom(Arc::new(move |window, cx| {
-        match window.use_asset::<WebImage>(&source, cx)? {
-            Ok(file) => decode(file, window, cx),
-            Err(err) => Some(Err(err)),
-        }
-    }))
+    ImageSource::Custom(Arc::new(move |window, cx| load_file::<WebImage>(&source, window, cx)))
 }
 
 struct Thumbnail;
@@ -146,12 +217,7 @@ impl Asset for Thumbnail {
 
 /// Small version of a screenshot.
 pub fn thumbnail(image: PathBuf) -> ImageSource {
-    ImageSource::Custom(Arc::new(move |window, cx| {
-        match window.use_asset::<Thumbnail>(&image, cx)? {
-            Ok(file) => decode(file, window, cx),
-            Err(err) => Some(Err(err)),
-        }
-    }))
+    ImageSource::Custom(Arc::new(move |window, cx| load_file::<Thumbnail>(&image, window, cx)))
 }
 
 struct PlayerHead;
@@ -180,7 +246,7 @@ impl Asset for PlayerHead {
 /// Face of an account's player.
 pub fn player_head(account: &AccountRecord) -> ImageSource {
     let source = (account.uuid.clone(), account.skin_url.clone());
-    ImageSource::Custom(Arc::new(move |window, cx| window.use_asset::<PlayerHead>(&source, cx)))
+    ImageSource::Custom(Arc::new(move |window, cx| load::<PlayerHead, _>(&source, window, cx)))
 }
 
 /// Hand pixels to the graphics card, which wants blue first.

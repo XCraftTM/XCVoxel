@@ -52,6 +52,7 @@ use crate::views::game_options::GameOptionsView;
 use crate::views::instance_actions::place_label;
 use crate::views::settings::Recording;
 use crate::views::{self, PageHost};
+use crate::web_image;
 
 /// Pause between two updates of the interface while something reports all the time.
 const UPDATE_PAUSE: Duration = Duration::from_millis(60);
@@ -732,6 +733,9 @@ impl XcVoxelShell {
                 is_online = change.await;
                 if this
                     .update(cx, |shell, cx| {
+                        if is_online {
+                            web_image::ask_again(cx);
+                        }
                         if is_online
                             && shell.state.config.look_for_updates
                             && matches!(
