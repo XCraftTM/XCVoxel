@@ -1,6 +1,7 @@
 //! What a log says about a crash and other problems, in the place of its text.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{ElementExt as _, SelectableText};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -235,33 +236,57 @@ fn changes(found: &Diagnosis, state: &LauncherState) -> Option<AnyElement> {
 fn error(found: &Diagnosis, state: &LauncherState, cx: &App) -> Option<AnyElement> {
     let p = state.palette;
     let first = found.chain.last()?;
-    let line = |text: SharedString| div().w_full().child(text);
-    let calls = found.calls.iter().map(|(call, owner)| {
-        h_flex()
-            .w_full()
-            .gap(u(12.0))
-            .text_color(p.text_secondary)
-            .child(div().flex_1().min_w_0().truncate().child(call.clone()))
-            .children(owner.clone().map(|name| {
-                div().flex_none().text_color(p.accent_aqua).child(SharedString::from(name))
-            }))
-    });
-    let led_to = found.chain.iter().rev().skip(1).map(|error| {
-        let message = error.message.lines().next().unwrap_or_default();
-        let text = state.tf("diagnosis.led_to", &[("error", &with_message(error.name(), message))]);
-        line(text).text_color(p.text_muted)
-    });
+    let mut order: u64 = 0;
+    let mut next_line = |text: SharedString| {
+        let id = order;
+        order += 1;
+        div().w_full().cursor_text().child(
+            SelectableText::new(("diag-err", id as usize), text)
+                .document_order(id)
+                .selection_color(p.accent_aqua.alpha(0.32)),
+        )
+    };
+    let head =
+        next_line(with_message(first.name(), &first.message).into()).text_color(p.status_danger);
+    let calls: Vec<_> = found
+        .calls
+        .iter()
+        .map(|(call, owner)| {
+            h_flex()
+                .w_full()
+                .gap(u(12.0))
+                .text_color(p.text_secondary)
+                .child(div().flex_1().min_w_0().truncate().child(next_line(call.clone().into())))
+                .children(owner.clone().map(|name| {
+                    div().flex_none().text_color(p.accent_aqua).child(SharedString::from(name))
+                }))
+        })
+        .collect();
+    let led_to: Vec<_> = found
+        .chain
+        .iter()
+        .rev()
+        .skip(1)
+        .map(|error| {
+            let message = error.message.lines().next().unwrap_or_default();
+            let text =
+                state.tf("diagnosis.led_to", &[("error", &with_message(error.name(), message))]);
+            next_line(text).text_color(p.text_muted)
+        })
+        .collect();
     let content = v_flex()
         .p(u(16.0))
         .gap(u(4.0))
         .rounded(p.radius_md)
         .bg(p.bg_void)
+        .cursor_text()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(u(12.5))
         .line_height(u(20.0))
-        .child(line(with_message(first.name(), &first.message).into()).text_color(p.status_danger))
+        .child(head)
         .children(calls)
-        .children(led_to);
+        .children(led_to)
+        .contain_text_selection("diagnosis-error-selection");
     Some(section(state.t("diagnosis.error"), content, state))
 }
 
@@ -297,7 +322,7 @@ fn messages(found: &Diagnosis, shown: &Shown<'_>, cx: &Context<LogTab>) -> Optio
             .when(message.count > 1, |row| {
                 row.child(badge(format!("×{}", message.count), p.text_secondary))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.show_line(line, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.show_line(line, window, cx)))
     };
     let rows: Vec<_> = worth.take(MAX_MESSAGES).enumerate().map(row).collect();
     let toggle = (harmless > 0).then(|| {

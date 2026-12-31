@@ -2,8 +2,10 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{ElementExt as _, SelectableText, TextSelection};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
@@ -11,20 +13,20 @@ use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Entity, ListHorizontalSizingBehavior, Pixels,
-    ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, div, font,
-    point, px, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, ListHorizontalSizingBehavior,
+    MouseButton, Pixels, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle,
+    Window, div, font, point, px, uniform_list,
 };
 use xcvoxel_app::{Diagnosis, LogToRead};
-use xcvoxel_core::{GraphicsBackend, JvmPreset};
+use xcvoxel_core::{GraphicsBackend, JvmPreset, Motion};
 use xcvoxel_instance::{ContentKind, LogFile, logs};
 use xcvoxel_launch::{CrashAction, CrashKind, Header, Level, LogStream, scrub_log, share_log};
 
 use super::diagnosis::{self, Shown};
 use crate::backend;
 use crate::components::{
-    ListScroll as _, NeedsInternet as _, PAGE_PADDING, button, choice, empty_state, icon_button,
-    notice_box, page_width, segmented, small_icon, u,
+    ListScroll as _, Menu, MenuItem, NeedsInternet as _, PAGE_PADDING, button, choice, empty_state,
+    icon_button, notice_box, page_width, segmented, small_icon, u,
 };
 use crate::dialogs::confirm_harmless;
 use crate::shell::XcVoxelShell;
@@ -38,6 +40,10 @@ const MAX_FILES: usize = 40;
 const LINE_PADDING: f32 = 16.0;
 const LINE_HEIGHT: f32 = 20.0;
 const TEXT_SIZE: f32 = 12.5;
+/// How long a log line jumped to from Diagnosis stays highlighted.
+const HIGHLIGHT_DURATION: Duration = Duration::from_secs(5);
+/// Smooth fade-out at the end of the highlight window.
+const HIGHLIGHT_FADE: Duration = Duration::from_millis(600);
 
 /// A line of the log and the part of it that is shown.
 type Row = (usize, Range<usize>);
@@ -103,6 +109,12 @@ pub struct LogTab {
     height: Pixels,
     /// Line to show once the rows are counted.
     wanted_line: Option<usize>,
+    /// Line jumped to from Diagnosis and when its temporary highlight started.
+    highlighted: Option<(usize, Instant)>,
+    highlight_timer: Option<Task<()>>,
+    /// Clear any active window text selection on the next frame (e.g. after switching logs).
+    clear_selection: bool,
+    focus: FocusHandle,
     scroll: UniformListScrollHandle,
     scan: Option<Task<()>>,
     reading: Option<Task<()>>,
@@ -121,6 +133,7 @@ impl LogTab {
         let subscription = cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.counted = 0;
+                this.clear_selection = true;
                 cx.notify();
             }
         });
@@ -151,6 +164,10 @@ impl LogTab {
             columns: None,
             height: px(0.0),
             wanted_line: None,
+            highlighted: None,
+            highlight_timer: None,
+            clear_selection: false,
+            focus: cx.focus_handle(),
             scroll,
             scan: None,
             reading: None,
@@ -159,6 +176,9 @@ impl LogTab {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.clear_selection) {
+            TextSelection::clear(window, cx);
+        }
         let wanted = self.shell.update(cx, |shell, _| shell.state.focus_request.take());
         if wanted == Some(FocusTarget::Search) {
             self.search.update(cx, |search, cx| search.focus(window, cx));
@@ -246,12 +266,44 @@ impl LogTab {
         cx.notify();
     }
 
-    /// Show a line of the log in its text.
-    pub fn show_line(&mut self, line: usize, cx: &mut Context<Self>) {
+    /// Show a line of the log in its text and highlight it for 5 seconds.
+    pub fn show_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.view = Some(View::Text);
         self.level = Level::Info;
+        if !self.search.read(cx).value().is_empty() {
+            self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.open.is_none() {
+            self.auto_scroll = false;
+        }
         self.counted = 0;
         self.wanted_line = Some(line);
+        self.clear_selection = true;
+        let started = Instant::now();
+        self.highlighted = Some((line, started));
+        let animate_fade = self.shell.read(cx).state.config.motion != Motion::None;
+        self.highlight_timer = Some(cx.spawn(async move |this, cx| {
+            if animate_fade {
+                let hold = HIGHLIGHT_DURATION.saturating_sub(HIGHLIGHT_FADE);
+                cx.background_executor().timer(hold).await;
+                let step = Duration::from_millis(16);
+                while started.elapsed() < HIGHLIGHT_DURATION {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                    cx.background_executor().timer(step).await;
+                }
+            } else {
+                cx.background_executor().timer(HIGHLIGHT_DURATION).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.highlighted.is_some_and(|(_, at)| at == started) {
+                    this.highlighted = None;
+                    this.highlight_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -337,6 +389,9 @@ impl LogTab {
         self.counted = 0;
         self.levels.clear();
         self.view = None;
+        self.highlighted = None;
+        self.highlight_timer = None;
+        self.clear_selection = true;
         let Some(file) = file else {
             (self.open, self.reading) = (None, None);
             self.scroll.scroll_to_bottom();
@@ -467,6 +522,7 @@ impl LogTab {
                 for_level.update(cx, |this, cx| {
                     this.level = LEVELS[ix].0;
                     this.counted = 0;
+                    this.clear_selection = true;
                     this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 });
@@ -587,26 +643,62 @@ impl LogTab {
             cx.processor(|this, range: Range<usize>, _, cx| {
                 let state = &this.shell.read(cx).state;
                 let p = state.palette;
+                let fade = state.config.motion != Motion::None;
                 let Some(log) = shown_log(&this.open, state, &this.id) else {
                     return Vec::new();
                 };
+                let highlight = this
+                    .highlighted
+                    .map(|(line, started)| (line, highlight_strength(started, fade)))
+                    .filter(|(_, strength)| *strength > 0.0);
                 let row = |row: usize| {
                     let (ix, part) = match &this.rows {
                         Some(rows) => rows.get(row).cloned()?,
                         None => (row, 0..usize::MAX),
                     };
                     let (stream, line) = log.get(ix)?;
-                    let color = match (stream, this.levels.get(ix)) {
+                    let level = this.levels.get(ix).copied();
+                    let color = match (stream, level) {
                         (LogStream::Launcher, _) => p.accent_aqua,
                         (_, Some(Level::Error)) => p.status_danger,
                         (_, Some(Level::Warning)) => p.status_warn,
                         (_, Some(Level::Info) | None) => p.text_secondary,
                     };
+                    let bar_color = match (stream, level) {
+                        (LogStream::Launcher, _) => p.accent_aqua,
+                        (_, Some(Level::Error)) => p.status_danger,
+                        (_, Some(Level::Warning)) => p.status_warn,
+                        (_, Some(Level::Info) | None) => p.accent_aqua,
+                    };
                     // `None` for lines that are shown as a whole.
-                    let text = line.get(part).map(|part| part.to_string().into());
-                    let text = text.unwrap_or_else(|| line.clone());
-                    let el = div().px(u(LINE_PADDING)).h(u(LINE_HEIGHT)).whitespace_nowrap();
-                    Some(el.text_color(color).child(text))
+                    let text: SharedString = line
+                        .get(part)
+                        .map(|part| part.to_string().into())
+                        .unwrap_or_else(|| line.clone());
+                    let strength = highlight.filter(|(target, _)| *target == ix).map(|(_, s)| s);
+                    let selectable = SelectableText::new(("log-row", row), text)
+                        .document_order(row as u64)
+                        .selection_color(p.accent_aqua.alpha(0.32));
+                    let el = div()
+                        .relative()
+                        .px(u(LINE_PADDING))
+                        .h(u(LINE_HEIGHT))
+                        .whitespace_nowrap()
+                        .cursor_text()
+                        .text_color(color)
+                        .when_some(strength, |el, s| {
+                            el.bg(bar_color.alpha(0.20 * s)).child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(3.0))
+                                    .bg(bar_color.alpha(0.95 * s)),
+                            )
+                        })
+                        .child(selectable);
+                    Some(el)
                 };
                 range.filter_map(row).collect()
             }),
@@ -617,9 +709,62 @@ impl LogTab {
             None => ListHorizontalSizingBehavior::Unconstrained,
         })
         .with_width_from_item(self.widest)
+        .cursor_text()
         .size_full()
         .py(u(12.0))
     }
+
+    fn log_context_menu(&self, cx: &Context<Self>) -> Menu {
+        let (shell, log_tab) = (self.shell.clone(), cx.entity());
+        Menu::new(move |menu, window, cx| {
+            let selected = TextSelection::selected_text(window, cx);
+            let has_selection = !selected.trim().is_empty();
+            let state = &shell.read(cx).state;
+            let copy_label = state.t("action.copy");
+            let copy_all_label = state.t("log.copy_all");
+            let (shell_copy, tab_all) = (shell.clone(), log_tab.clone());
+            menu.when(has_selection, |menu| {
+                let selected = selected.clone();
+                menu.item(
+                    MenuItem::new(copy_label.clone()).icon(small_icon(IconName::Copy)).on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+                            shell_copy.update(cx, |shell, cx| {
+                                let title = shell.state.t("card.copied");
+                                shell.state.notify(NoticeKind::Success, title, None);
+                                cx.notify();
+                            });
+                        },
+                    ),
+                )
+            })
+            .item(
+                MenuItem::new(copy_all_label)
+                    .icon(small_icon(IconName::Copy))
+                    .on_click(move |_, _, cx| tab_all.update(cx, |this, cx| this.copy(cx))),
+            )
+        })
+    }
+}
+
+/// Strength in `0.0..=1.0` of the 5-second Diagnosis jump highlight.
+fn highlight_strength(started: Instant, fade: bool) -> f32 {
+    highlight_strength_at(started.elapsed(), fade)
+}
+
+fn highlight_strength_at(elapsed: Duration, fade: bool) -> f32 {
+    if elapsed >= HIGHLIGHT_DURATION {
+        return 0.0;
+    }
+    if !fade {
+        return 1.0;
+    }
+    let hold = HIGHLIGHT_DURATION.saturating_sub(HIGHLIGHT_FADE);
+    if elapsed <= hold {
+        return 1.0;
+    }
+    let t = (elapsed - hold).as_secs_f32() / HIGHLIGHT_FADE.as_secs_f32();
+    (1.0 - t.clamp(0.0, 1.0)).powi(2)
 }
 
 enum LogMatcher {
@@ -717,18 +862,32 @@ impl Render for LogTab {
                 }
                 _ => skeleton::text(p),
             },
-            Some(log) => div()
-                .relative()
-                .size_full()
-                .rounded(p.radius_md)
-                .bg(p.bg_void)
-                .overflow_hidden()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(u(TEXT_SIZE))
-                .line_height(u(LINE_HEIGHT))
-                .child(self.lines(log, cx))
-                .list_scrollbar(&self.scroll, ScrollbarAxis::Both)
-                .into_any_element(),
+            Some(log) => {
+                let menu = self.log_context_menu(cx);
+                let box_el = div()
+                    .id("log-box")
+                    .track_focus(&self.focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+                    )
+                    .relative()
+                    .size_full()
+                    .rounded(p.radius_md)
+                    .bg(p.bg_void)
+                    .overflow_hidden()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(u(TEXT_SIZE))
+                    .line_height(u(LINE_HEIGHT))
+                    .child(
+                        div()
+                            .size_full()
+                            .child(self.lines(log, cx))
+                            .contain_text_selection("log-selection"),
+                    )
+                    .list_scrollbar(&self.scroll, ScrollbarAxis::Both);
+                menu.on(box_el).into_any_element()
+            }
             None => empty_state(IconName::ScrollText, state.t("log.empty"), None, None, p)
                 .into_any_element(),
         };
@@ -901,5 +1060,18 @@ mod tests {
         let (bad, err) = build_matcher(r"[unclosed", true);
         assert!(err.is_some());
         assert!(bad.matches_all());
+    }
+
+    #[test]
+    fn diagnosis_jump_highlight_holds_then_fades_over_five_seconds() {
+        assert_eq!(highlight_strength_at(Duration::ZERO, true), 1.0);
+        assert_eq!(highlight_strength_at(Duration::from_secs(4), true), 1.0);
+        let fading = highlight_strength_at(Duration::from_millis(4700), true);
+        assert!(fading > 0.0 && fading < 1.0, "expected partial fade, got {fading}");
+        assert_eq!(highlight_strength_at(Duration::from_secs(5), true), 0.0);
+
+        // With motion disabled, holds at full strength for 5s and snaps off cleanly.
+        assert_eq!(highlight_strength_at(Duration::from_millis(4999), false), 1.0);
+        assert_eq!(highlight_strength_at(Duration::from_secs(5), false), 0.0);
     }
 }

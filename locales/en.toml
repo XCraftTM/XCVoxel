@@ -370,6 +370,7 @@ name = "English"
 # Log and crashes
 "log.empty" = "The game log appears here once you press Play."
 "log.copied" = "Log copied to the clipboard"
+"log.copy_all" = "Copy full log"
 "log.use_opengl" = "Switch to OpenGL and play"
 "log.current" = "Current log"
 "log.search" = "Search log"
