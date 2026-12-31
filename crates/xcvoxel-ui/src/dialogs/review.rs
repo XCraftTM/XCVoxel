@@ -149,6 +149,10 @@ impl Review {
             // Some authors give the files for all Minecraft versions the same number.
             facts.extend(item.version.files.first().map(|file| file.file_name.clone()));
         }
+        if item.switch_on.is_some() {
+            facts.push(state.t("install.switch_on").to_string());
+        }
+        facts.retain(|fact| !fact.is_empty());
         if !item.needed_by.is_empty() {
             let names = item.needed_by.iter().map(|by| plan.items[*by].project.title.as_str());
             let names = state.first_and_more(names);
@@ -207,6 +211,7 @@ impl Review {
         };
         let size: u64 = rest.iter().filter_map(|ix| file_size(&plan.items[*ix])).sum();
         let count = rest.len();
+        let is_busy = state.is_active(&self.id) || state.is_changing(&self.id);
         let only_updates = rest.iter().all(|ix| plan.items[*ix].replaces.is_some());
         let button = button("install-all")
             .primary()
@@ -216,7 +221,7 @@ impl Review {
                 n => state.tn("install.count", n),
             })
             .needs_internet(state)
-            .disabled(count == 0)
+            .disabled(count == 0 || is_busy)
             .on_click(cx.listener(|this, _, window, cx| this.install(window, cx)));
         v_flex()
             .gap(u(16.0))

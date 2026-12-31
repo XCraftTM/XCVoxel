@@ -115,7 +115,7 @@ impl Launcher {
         needs.sort_by_key(|need| need.kind != DependencyKind::Required);
         let projects = needs.into_iter().map(async |need| {
             let store = need.store_id.as_deref().unwrap_or(&project.store_id);
-            let details = registry.get(store).ok()?.project(&need.project_id?).await.ok()?;
+            let details = registry.named(store).ok()?.project(&need.project_id?).await.ok()?;
             Some((details.summary, need.kind))
         });
         Ok(join_all(projects).await.into_iter().flatten().collect())

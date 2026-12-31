@@ -60,7 +60,7 @@ pub fn plugin_store(
         identify: can("identify"),
         batch_updates: can("updates"),
         lookup_by_slug: can("lookup_by_slug"),
-        fine_search: false,
+        ..StoreCapabilities::default()
     };
     let content_types = manifest.store.content_types();
     Arc::new(XcStore::from_script(net, record, content_types, capabilities, host))

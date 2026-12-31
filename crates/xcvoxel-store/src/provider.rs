@@ -21,11 +21,8 @@ pub struct StoreCapabilities {
     pub lookup_by_slug: bool,
     /// Can leave out what matches a filter, and look for what depends on a project.
     pub fine_search: bool,
-}
-
-impl StoreCapabilities {
-    pub const FULL: Self =
-        Self { identify: true, batch_updates: true, lookup_by_slug: true, fine_search: true };
+    /// Can leave out projects without a release, beta or alpha.
+    pub release_types: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,8 +53,13 @@ pub trait StoreProvider: Send + Sync {
         target: &Target,
     ) -> StoreResult<Vec<Version>>;
 
-    async fn version(&self, project_id: &str, version_id: &str) -> StoreResult<Version> {
-        self.versions(project_id, ContentType::Mod, &Target::default())
+    async fn version(
+        &self,
+        project_id: &str,
+        content_type: ContentType,
+        version_id: &str,
+    ) -> StoreResult<Version> {
+        self.versions(project_id, content_type, &Target::default())
             .await?
             .into_iter()
             .find(|version| version.id == version_id)
@@ -69,13 +71,18 @@ pub trait StoreProvider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The changelog of a version that came without one.
     async fn changelog(
         &self,
-        project_id: &str,
-        version_id: &str,
+        _project_id: &str,
+        _version_id: &str,
     ) -> StoreResult<Option<FormattedText>> {
-        let version = self.version(project_id, version_id).await?;
-        Ok(version.changelog.map(FormattedText::Markdown))
+        Ok(None)
+    }
+
+    /// Whether texts of this store may show a picture from this address.
+    fn may_show(&self, _url: &str) -> bool {
+        true
     }
 
     /// Find the versions local files belong to. Keys are indexes into `files`.
@@ -90,10 +97,15 @@ pub trait StoreProvider: Send + Sync {
     ) -> StoreResult<Vec<(ProjectSummary, Version)>> {
         let mut found = Vec::with_capacity(ids.len());
         for (project, version) in ids {
-            match (self.project(project).await, self.version(project, version).await) {
-                (Ok(details), Ok(version)) => found.push((details.summary, version)),
-                (Err(StoreError::NotFound(_)), _) | (_, Err(StoreError::NotFound(_))) => {}
-                (Err(err), _) | (_, Err(err)) => return Err(err),
+            let both = async {
+                let summary = self.project(project).await?.summary;
+                let version = self.version(project, summary.content_type, version).await?;
+                Ok((summary, version))
+            };
+            match both.await {
+                Ok(both) => found.push(both),
+                Err(StoreError::NotFound(_)) => {}
+                Err(err) => return Err(err),
             }
         }
         Ok(found)
@@ -112,7 +124,7 @@ pub trait StoreProvider: Send + Sync {
 
     /// How to install a modpack version. By default its main file is the pack.
     async fn modpack(&self, project_id: &str, version_id: &str) -> StoreResult<PackSource> {
-        let version = self.version(project_id, version_id).await?;
+        let version = self.version(project_id, ContentType::Modpack, version_id).await?;
         version
             .files
             .into_iter()

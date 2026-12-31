@@ -25,7 +25,7 @@ use xcvoxel_launch::{CrashHint, LaunchStage, LogStream, NEEDS_ROSETTA};
 use xcvoxel_meta::VersionManifestV2;
 use xcvoxel_net::{DownloadProgress, OFFLINE};
 use xcvoxel_plugin::InstalledPlugin;
-use xcvoxel_store::ProjectSummary;
+use xcvoxel_store::{ProjectSummary, TOO_MANY_REQUESTS};
 
 use crate::format;
 use crate::reorder::successor;
@@ -651,6 +651,7 @@ impl LauncherState {
         let known = [
             (OFFLINE, "offline.error"),
             (IN_USE, "notice.in_use"),
+            (TOO_MANY_REQUESTS, "stores.too_many_requests"),
             (NEEDS_ROSETTA, "notice.needs_rosetta"),
             (APP_NOT_APPROVED, "accounts.not_approved"),
             (NO_LICENSE, "accounts.no_license"),

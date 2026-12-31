@@ -418,7 +418,7 @@ pub struct VersionFile {
     pub fingerprint: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Version {
     pub store_id: String,
     pub project_id: String,

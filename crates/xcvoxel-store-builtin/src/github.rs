@@ -362,7 +362,54 @@ impl StoreProvider for GitHub {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use xcvoxel_core::{StoreKind, StoreTrustTier};
+    use xcvoxel_store::PackSource;
+
     use super::*;
+
+    fn store(server: &MockServer) -> GitHub {
+        let record = StoreConfigRecord {
+            id: "github-releases".into(),
+            name: "GitHub".into(),
+            kind: StoreKind::BuiltinGitHub,
+            base_url: Some(server.uri()),
+            enabled: true,
+            priority: 1,
+            trust_tier: StoreTrustTier::BuiltIn,
+            accent_color: String::new(),
+            config_json: String::new(),
+            created_at: 0,
+        };
+        GitHub::new(&NetClient::new(None, false).expect("client"), &record, None)
+    }
+
+    #[tokio::test]
+    async fn modpacks_are_found_by_their_version() {
+        let server = MockServer::start().await;
+        let asset = |id: u64, name: &str| json!({ "id": id, "name": name, "size": 1, "browser_download_url": "https://e.org/x" });
+        let releases = json!([{ "tag_name": "1", "assets": [asset(1, "helper.jar"), asset(2, "pack.mrpack")] }]);
+        Mock::given(path("/repos/a/pack/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(releases))
+            .mount(&server)
+            .await;
+        let pack = store(&server).modpack("a/pack", "2").await.expect("pack");
+        assert!(matches!(pack, PackSource::Archive(file) if file.file_name == "pack.mrpack"));
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_not_a_refused_key() {
+        let server = MockServer::start().await;
+        let limited = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+        Mock::given(path("/repos/a/b")).respond_with(limited).mount(&server).await;
+        let refused = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "59");
+        Mock::given(path("/repos/a/c")).respond_with(refused).mount(&server).await;
+        let store = store(&server);
+        assert!(matches!(store.project("a/b").await, Err(StoreError::TooManyRequests)));
+        assert!(matches!(store.project("a/c").await, Err(StoreError::AuthRejected)));
+    }
 
     #[test]
     fn names_tell_loader_and_minecraft_version() {

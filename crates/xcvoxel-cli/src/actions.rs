@@ -405,7 +405,7 @@ where
         return Err(AppError::AlreadyRunning);
     }
     let wanted = pick_items(items_of(launcher, &inst, None).await?, files)?;
-    let mut updated = Vec::new();
+    let (mut updated, mut left_out) = (Vec::new(), Vec::new());
     for kind in ContentKind::ALL {
         let mut updates = launcher.check_updates(&inst, kind).await?.updates;
         if !files.is_empty() {
@@ -417,8 +417,9 @@ where
         let plan = launcher.plan_updates(&inst, kind.content_type(), updates).await?;
         let report = launcher.install_content(&inst, &plan.items, on_progress.clone()).await?;
         updated.extend(report.installed.into_iter().map(|(_, file)| file));
+        left_out.extend(report.left_out.iter().map(ToString::to_string));
     }
-    Ok(json!({ "installed": updated }))
+    Ok(json!({ "installed": updated, "notInstalled": left_out }))
 }
 
 // ---- Stores ------------------------------------------------------------------------------------
@@ -561,7 +562,8 @@ where
     let version = match &want.version {
         Some(version) => {
             let registry = launcher.registry();
-            Some(registry.get(&project.store_id)?.version(&project.id, version).await?)
+            let store = registry.get(&project.store_id)?;
+            Some(store.version(&project.id, project.content_type, version).await?)
         }
         None => None,
     };
@@ -585,6 +587,7 @@ where
             .iter()
             .map(|file| json!({ "file": file.file_name, "page": file.page_url }))
             .collect::<Vec<_>>(),
+        "notInstalled": report.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "warnings": warnings,
     }))
 }

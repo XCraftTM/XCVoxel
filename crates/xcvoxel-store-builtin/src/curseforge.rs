@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use futures_util::future::try_join_all;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -21,6 +22,10 @@ pub(crate) const API: &str = "https://api.curseforge.com/v1";
 pub const GAME_ID: u32 = 432;
 /// The API refuses to look further than this.
 const MAX_RESULTS: usize = 10_000;
+/// CurseForge sends at most this many entries at once.
+const PAGE: usize = 50;
+/// Files of a project that are loaded, the newest ones.
+const MAX_FILES: usize = 500;
 
 pub(crate) struct CurseForge {
     info: StoreInfo,
@@ -192,9 +197,10 @@ impl CurseForge {
             ContentType::World,
         ];
         let capabilities = StoreCapabilities {
-            batch_updates: false,
-            fine_search: false,
-            ..StoreCapabilities::FULL
+            identify: true,
+            lookup_by_slug: true,
+            release_types: true,
+            ..StoreCapabilities::default()
         };
         Self {
             info: info_from(record, content_types, capabilities),
@@ -338,6 +344,23 @@ impl CurseForge {
             .collect())
     }
 
+    /// The newest files of a project, for a Minecraft version if there is one. Many old files do
+    /// not say which loader they are for, and CurseForge would leave them out if it was asked for
+    /// one.
+    async fn files(&self, project_id: &str, mc_version: Option<&str>) -> StoreResult<Vec<File>> {
+        let path = format!("/mods/{}/files", segment(project_id));
+        let page = async |index: usize| {
+            let mut params = vec![("index", index.to_string()), ("pageSize", PAGE.to_string())];
+            params.extend(mc_version.map(|version| ("gameVersion", version.to_string())));
+            self.get::<Vec<File>>(&path, &params).await
+        };
+        let first = page(0).await?;
+        let count = first.pagination.map_or(0, |page| page.total_count).min(MAX_FILES);
+        let rest = try_join_all((PAGE..count).step_by(PAGE).map(page)).await?;
+        let rest = rest.into_iter().flat_map(|answer| answer.data);
+        Ok(first.data.into_iter().chain(rest).collect())
+    }
+
     async fn find(&self, id_or_slug: &str) -> StoreResult<Mod> {
         if id_or_slug.parse::<u32>().is_ok() {
             let path = format!("/mods/{id_or_slug}");
@@ -436,12 +459,12 @@ impl StoreProvider for CurseForge {
             params.push(("categoryIds", list(ids, 10)));
         }
         let mut found = SearchPage::default();
-        // CurseForge sends at most 50 at once.
-        while found.items.len() < query.limit {
-            let offset = query.offset + found.items.len();
-            let limit = (query.limit - found.items.len())
-                .min(50)
-                .min(MAX_RESULTS - offset.min(MAX_RESULTS));
+        // Some projects may be left out below. The next page still goes on behind this one.
+        let mut fetched = 0;
+        while fetched < query.limit {
+            let offset = query.offset + fetched;
+            let limit =
+                (query.limit - fetched).min(PAGE).min(MAX_RESULTS - offset.min(MAX_RESULTS));
             if limit == 0 {
                 break;
             }
@@ -465,6 +488,7 @@ impl StoreProvider for CurseForge {
                 }
                 found.items.push(self.summary(project));
             }
+            fetched += answer.data.len();
             if answer.data.len() < limit {
                 break;
             }
@@ -532,43 +556,26 @@ impl StoreProvider for CurseForge {
         content_type: ContentType,
         target: &Target,
     ) -> StoreResult<Vec<Version>> {
-        let path = format!("/mods/{}/files", segment(project_id));
-        let mc_versions = target.all_mc_versions();
-        let files = if mc_versions.len() <= 1 {
-            let mut params = vec![("index", "0".to_string()), ("pageSize", "50".to_string())];
-            if let Some(version) = mc_versions.first() {
-                params.push(("gameVersion", (*version).to_string()));
-            }
-            let answer: Answer<Vec<File>> = self.get(&path, &params).await?;
-            answer.data
-        } else {
-            let fetches = mc_versions.iter().map(|version| {
-                let path = path.clone();
-                let params = vec![
-                    ("index", "0".to_string()),
-                    ("pageSize", "50".to_string()),
-                    ("gameVersion", (*version).to_string()),
-                ];
-                async move { self.get::<Vec<File>>(&path, &params).await }
-            });
-            let mut seen = HashSet::new();
-            let mut merged = Vec::new();
-            for answer in futures_util::future::try_join_all(fetches).await? {
-                for file in answer.data {
-                    if seen.insert(file.id) {
-                        merged.push(file);
-                    }
-                }
-            }
-            merged
-        };
+        let mut mc_versions: Vec<_> = target.all_mc_versions().into_iter().map(Some).collect();
+        if mc_versions.is_empty() {
+            mc_versions.push(None);
+        }
+        let fetches = mc_versions.into_iter().map(|version| self.files(project_id, version));
+        let mut files: Vec<File> = try_join_all(fetches).await?.into_iter().flatten().collect();
+        let mut seen = HashSet::new();
+        files.retain(|file| seen.insert(file.id));
         let mut versions = self.versions_from(files).await?;
         versions.retain(|version| target.accepts(version, content_type));
         versions.sort_by_key(|version| std::cmp::Reverse(version.published));
         Ok(versions)
     }
 
-    async fn version(&self, project_id: &str, version_id: &str) -> StoreResult<Version> {
+    async fn version(
+        &self,
+        project_id: &str,
+        _content_type: ContentType,
+        version_id: &str,
+    ) -> StoreResult<Version> {
         let ids = [(project_id.to_string(), version_id.to_string())];
         let found = self.versions_by_id(&ids).await?;
         found
@@ -726,6 +733,65 @@ mod tests {
         assert_eq!(versions[1].files[0].hashes.sha1.as_deref(), Some("ab"));
         assert_eq!(versions[1].dependencies.len(), 1);
         assert_eq!(versions[1].mc_versions, ["1.21.1"]);
+    }
+
+    #[tokio::test]
+    async fn all_pages_of_files_are_loaded() {
+        let server = MockServer::start().await;
+        for index in [0, 50, 100] {
+            let files: Vec<_> = (index..(index + 50).min(120))
+                .map(|id| file(id, Some("https://e.org/a.jar"), "Forge"))
+                .collect();
+            let answer = json!({ "data": files, "pagination": { "totalCount": 120 } });
+            Mock::given(path("/mods/238222/files"))
+                .and(query_param("index", index.to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/mods"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [] })))
+            .mount(&server)
+            .await;
+        let versions = store(&server, Some("k"))
+            .versions("238222", ContentType::Mod, &Target::default())
+            .await
+            .expect("versions");
+        assert_eq!(versions.len(), 120);
+    }
+
+    #[tokio::test]
+    async fn release_types_do_not_repeat_the_same_page() {
+        let server = MockServer::start().await;
+        let project = |id: u32| {
+            let mut project = project();
+            project["id"] = json!(id);
+            // Every tenth has a release, the others only betas.
+            let release_type = if id.is_multiple_of(10) { 1 } else { 2 };
+            project["latestFilesIndexes"] =
+                json!([{ "gameVersion": "1.21.1", "releaseType": release_type }]);
+            project
+        };
+        for (index, count) in [(100, 50), (150, 10)] {
+            let page: Vec<_> = (index..index + count).map(project).collect();
+            let answer = json!({ "data": page, "pagination": { "totalCount": 5000 } });
+            Mock::given(path("/mods/search"))
+                .and(query_param("index", index.to_string()))
+                .and(query_param("pageSize", count.to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let query = SearchQuery {
+            release_types: vec![ReleaseChannel::Release],
+            offset: 100,
+            limit: 60,
+            ..SearchQuery::new(ContentType::Mod)
+        };
+        let page = store(&server, Some("k")).search(&query).await.expect("search");
+        let ids: Vec<&str> = page.items.iter().map(|project| project.id.as_str()).collect();
+        assert_eq!(ids, ["100", "110", "120", "130", "140", "150"]);
     }
 
     #[tokio::test]

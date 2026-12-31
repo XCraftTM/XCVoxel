@@ -23,7 +23,7 @@ use xcvoxel_core::{ContentSort, ContentType, InstanceRecord, LoaderKind, ModUpda
 use xcvoxel_instance::content::{ContentProblem, find_problems_for, set_enabled};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{ContentIndex, ContentItem, ContentKind, TrackedFile};
-use xcvoxel_store::{ContentUpdates, ManualDownload, UpdateCandidate};
+use xcvoxel_store::{ContentUpdates, InstallPlan, ManualDownload, UpdateCandidate};
 
 use crate::backend;
 use crate::components::{
@@ -318,11 +318,13 @@ impl ContentTab {
                 return true;
             };
             let items = &folder.items[kind];
-            // Installed updates are not offered any more.
+            // Installed updates are not offered any more, nor those that turned out not to fit.
             found.updates.retain(|update| {
-                items.iter().any(|item| {
-                    let version = item.tracked.as_ref().map(|tracked| &tracked.version_id);
-                    is_for(update, item) && version == Some(&update.tracked.version_id)
+                items.iter().filter(|item| is_for(update, item)).any(|item| {
+                    item.tracked.as_ref().is_some_and(|tracked| {
+                        tracked.version_id == update.tracked.version_id
+                            && tracked.rejected.as_ref() != Some(&update.version.id)
+                    })
                 })
             });
             // What was in the way of an update may be gone.
@@ -555,6 +557,10 @@ impl ContentTab {
         let (launcher, shell, id) = (backend::launcher(cx), self.shell.clone(), self.id.clone());
         let work = async move { launcher.plan_missing(&inst, &ids).await };
         backend::run_in(window, cx, work, move |_, plan, window, cx| {
+            let plan = plan.unwrap_or_else(|err| {
+                shell.update(cx, |shell, _| shell.state.notify_error("notice.job_failed", &err));
+                InstallPlan::default()
+            });
             if !plan.unresolved.is_empty() {
                 let names: Vec<_> = plan.unresolved.iter().map(|m| m.name.as_str()).collect();
                 let names = names.join(", ");
@@ -962,7 +968,7 @@ impl ContentTab {
             button("install-missing")
                 .label(state.t("content.install_missing"))
                 .needs_internet(state)
-                .disabled(state.is_changing(&self.id))
+                .disabled(state.is_active(&self.id) || state.is_changing(&self.id))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.install_missing(ids.clone(), window, cx);
                 }))

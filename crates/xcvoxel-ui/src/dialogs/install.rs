@@ -10,7 +10,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, SharedString, Window, div, px};
 use xcvoxel_core::{ContentType, InstanceRecord, LoaderKind};
 use xcvoxel_instance::{ContentKind, worlds};
-use xcvoxel_store::{InstallPlan, InstallReport, PlannedItem, ProjectSummary, Target, Version};
+use xcvoxel_store::{
+    InstallPlan, InstallReport, Misfit, PlannedItem, ProjectSummary, Target, Version,
+};
 
 use super::{modpack, review};
 use crate::backend;
@@ -230,6 +232,25 @@ fn pick_world(
 
 // ---- Jobs --------------------------------------------------------------------------------------
 
+/// Whether something can be installed into an instance right now. Says so if not.
+fn is_free(
+    shell: &mut XcVoxelShell,
+    inst: &InstanceRecord,
+    cx: &mut Context<XcVoxelShell>,
+) -> bool {
+    let (state, launcher) = (&mut shell.state, backend::launcher(cx));
+    let is_busy = state.is_active(&inst.id)
+        || state.is_changing(&inst.id)
+        || launcher.is_active(&inst.id)
+        || launcher.is_held(&inst.id);
+    if is_busy {
+        let title = state.tf("install.busy", &[("instance", &inst.name)]);
+        state.notify(NoticeKind::Error, title, None);
+        cx.notify();
+    }
+    !is_busy
+}
+
 /// What became of an installation, with the id of the instance.
 enum Outcome {
     Installed(String, InstallReport),
@@ -249,6 +270,9 @@ fn install(
         let Some(inst) = shell.state.instance(id).cloned() else {
             return;
         };
+        if !is_free(shell, &inst, cx) {
+            return;
+        }
         let name = project.title.clone();
         let mut job = install_job(shell, &name, &inst);
         job.projects = vec![(project.store_id.clone(), project.id.clone())];
@@ -258,7 +282,9 @@ fn install(
                 let plan = launcher
                     .plan_content_with_fallback(&inst, vec![(project, version)], fallback)
                     .await?;
-                if !plan.conflicts.is_empty() || !plan.unresolved.is_empty() {
+                // The user switched it off, so they decide about that as well.
+                let switches_on = plan.items.iter().any(|item| item.switch_on.is_some());
+                if switches_on || !plan.conflicts.is_empty() || !plan.unresolved.is_empty() {
                     return Ok(Outcome::Ask(inst.id, plan));
                 }
                 let on_progress = progress.callback();
@@ -295,9 +321,11 @@ pub fn install_items(
         let Some(inst) = shell.state.instance(id).cloned() else {
             return;
         };
+        if !is_free(shell, &inst, cx) {
+            return;
+        }
         let asked_for = items.iter().filter(|item| item.needed_by.is_empty());
         let name = shell.state.first_and_more(asked_for.map(|item| item.project.title.as_str()));
-        let first = items.first().map(|item| item.project.title.clone()).unwrap_or_default();
         let mut job = install_job(shell, &name, &inst);
         let key = |item: &PlannedItem| (item.project.store_id.clone(), item.project.id.clone());
         job.projects = items.iter().map(key).collect();
@@ -311,7 +339,10 @@ pub fn install_items(
                 let is_done =
                     |project: &ProjectSummary| items.iter().any(|item| item.project.is(project));
                 shell.state.keep_picked(|project| !is_done(project));
-                finished(shell, &id, &first, &report, cx);
+                let is_there = |name: &&str| report.left_out.iter().all(|one| one.name != **name);
+                let mut names = items.iter().map(|item| item.project.title.as_str());
+                let first = names.find(is_there).unwrap_or_default();
+                finished(shell, &id, first, &report, cx);
             },
             window,
             cx,
@@ -334,6 +365,22 @@ fn finished(
     cx: &mut Context<XcVoxelShell>,
 ) {
     let state = &mut shell.state;
+    if !report.left_out.is_empty() {
+        let names = state.first_and_more(report.left_out.iter().map(|one| one.name.as_str()));
+        let title = state.tf("install.left_out", &[("name", &names)]);
+        let reasons = report.left_out.iter().map(|one| {
+            let (key, what) = match &one.reason {
+                Misfit::MadeFor(target) => ("install.made_for", target),
+                Misfit::OtherMod(id) => ("install.other_mod", id),
+            };
+            state.tf(key, &[("name", &one.name), ("version", &one.version), ("what", what)])
+        });
+        let reasons = reasons.collect::<Vec<_>>().join("\n");
+        state.notify(NoticeKind::Error, title, Some(reasons));
+        if report.installed.is_empty() && report.manual.is_empty() {
+            return;
+        }
+    }
     if report.manual.is_empty() {
         let title = match report.installed.len() {
             0 => state.tf("install.already", &[("name", name)]),
@@ -358,6 +405,13 @@ fn install_world(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let is_free = shell.update(cx, |shell, cx| {
+        let inst = shell.state.instance(id).cloned();
+        inst.is_some_and(|inst| is_free(shell, &inst, cx))
+    });
+    if !is_free {
+        return;
+    }
     let shown = Some((id.to_string(), InstanceTab::Worlds));
     download(
         shell,
