@@ -14,21 +14,55 @@ use crate::backend;
 use crate::chrome::MAC_BUTTONS;
 use crate::keys::OpenSettings;
 use crate::shell::XcVoxelShell;
+use crate::smooth_scroll;
 use crate::state::LauncherState;
 use crate::tray;
 
+type WindowWork = Box<dyn FnOnce(&mut XcVoxelShell, &mut Window, &mut Context<XcVoxelShell>)>;
+
+/// How the window was closed, which says whether the launcher ends as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closing {
+    /// It comes back, from the tray or after a game.
+    Hidden,
+    /// With its button.
+    Closed,
+    /// For a game the launcher ends with.
+    WithGame,
+    /// The user wants the launcher to end, not only its window to close.
+    Quit,
+}
+
+/// Whether the launcher ends, now that its window is closed this way. `is_needed` is true as long
+/// as games or jobs run, or a window is open after all.
+fn ends(closing: Closing, mode: TrayMode, is_needed: bool, is_macos: bool) -> bool {
+    !is_needed
+        && match closing {
+            Closing::Quit => true,
+            Closing::WithGame => mode != TrayMode::AlwaysMinimize,
+            // Programs on macOS stay in the dock without a window.
+            Closing::Closed => mode != TrayMode::AlwaysMinimize && !is_macos,
+            // Without an icon in the tray, nothing would bring it back.
+            Closing::Hidden => {
+                matches!(mode, TrayMode::OnlyWhilePlaying | TrayMode::Disabled) && !is_macos
+            }
+        }
+}
+
 struct MainWindow {
-    /// Stays after the window was closed, because running games report to it.
+    /// The same for all windows, because jobs and games report to it while there is none.
     shell: Option<Entity<XcVoxelShell>>,
     window: Option<AnyWindowHandle>,
     opening: bool,
     /// Requests that arrived while the window opens, or before somebody signed in.
     waiting: Vec<StartRequest>,
+    /// Waits for a window.
+    for_window: Vec<WindowWork>,
     /// New version of the launcher that takes over when this one ends.
     successor: Option<Restart>,
     is_ending: bool,
-    /// The user wants the launcher to end, not only its window to close.
-    quits: bool,
+    /// How the window was closed last.
+    closing: Closing,
 }
 
 impl Global for MainWindow {}
@@ -43,9 +77,10 @@ pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
         window: None,
         opening: false,
         waiting: vec![request],
+        for_window: Vec::new(),
         successor: None,
         is_ending: false,
-        quits: false,
+        closing: Closing::Closed,
     });
     if cfg!(target_os = "macos") {
         add_menu(&state, cx);
@@ -54,18 +89,7 @@ pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
         if cx.windows().is_empty() {
             cx.global_mut::<MainWindow>().window = None;
             tray::sync(cx);
-            let tray_mode = cx
-                .global::<MainWindow>()
-                .shell
-                .as_ref()
-                .map_or(TrayMode::Default, |shell| shell.read(cx).state.config.tray_mode);
-            let quits = cx.global::<MainWindow>().quits;
-            // Programs on macOS stay in the dock without a window; `AlwaysMinimize` stays in tray.
-            let should_quit =
-                quits || (cfg!(not(target_os = "macos")) && tray_mode != TrayMode::AlwaysMinimize);
-            if should_quit {
-                quit_if_idle(cx);
-            }
+            quit_if_idle(cx);
         }
     })
     .detach();
@@ -75,12 +99,12 @@ pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
 /// The menu at the top of the screen, which every program on macOS has.
 fn add_menu(state: &LauncherState, cx: &mut App) {
     cx.on_action(|_: &HideAll, cx| cx.hide());
-    cx.on_action(|_: &CloseWindow, cx| close(cx));
-    cx.on_action(|_: &Quit, cx| {
-        cx.global_mut::<MainWindow>().quits = true;
-        close(cx);
-        quit_if_idle(cx);
+    cx.on_action(|_: &CloseWindow, cx| {
+        if is_open(cx) {
+            close(Closing::Closed, cx);
+        }
     });
+    cx.on_action(|_: &Quit, cx| quit(cx));
     cx.bind_keys([
         KeyBinding::new("cmd-h", HideAll, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -94,20 +118,53 @@ fn add_menu(state: &LauncherState, cx: &mut App) {
     ])]);
 }
 
-/// Close the window like its button does, which asks first if something is not finished.
-fn close(cx: &mut App) {
-    let main = cx.global::<MainWindow>();
-    let (Some(window), Some(shell)) = (main.window, main.shell.clone()) else {
-        return;
-    };
-    let _ = window.update(cx, |_, window, cx| {
-        if shell.update(cx, |shell, cx| shell.may_close(window, cx)) {
+/// Close the window as soon as it is there, but ask first if unfinished work would be lost.
+fn close(closing: Closing, cx: &mut App) {
+    in_window(cx, move |shell, window, cx| {
+        if shell.may_close(closing, window, cx) {
             window.remove_window();
         }
     });
 }
 
-/// `state` is `None` to go on with the state of the window that was closed.
+/// Whether the launcher would end with the window, once nothing runs any more.
+pub fn ends_with_window(closing: Closing, mode: TrayMode) -> bool {
+    ends(closing, mode, false, cfg!(target_os = "macos"))
+}
+
+/// Remember how the window is closed right after this.
+pub fn set_closing(closing: Closing, cx: &mut App) {
+    cx.global_mut::<MainWindow>().closing = closing;
+}
+
+/// Do something that needs the window: right after this, or once there is one again.
+pub fn in_window(
+    cx: &mut App,
+    work: impl FnOnce(&mut XcVoxelShell, &mut Window, &mut Context<XcVoxelShell>) + 'static,
+) {
+    cx.global_mut::<MainWindow>().for_window.push(Box::new(work));
+    cx.defer(do_window_work);
+}
+
+fn do_window_work(cx: &mut App) {
+    let main = cx.global_mut::<MainWindow>();
+    let (Some(window), Some(shell)) = (main.window, main.shell.clone()) else {
+        return;
+    };
+    let mut waiting = std::mem::take(&mut main.for_window);
+    let _ = window.update(cx, |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            for work in waiting.drain(..) {
+                work(shell, window, cx);
+                cx.notify();
+            }
+        });
+    });
+    // Still there if the window is just closing.
+    cx.global_mut::<MainWindow>().for_window.append(&mut waiting);
+}
+
+/// `state` is `None` to go on with the shell of the window that was closed.
 fn open(state: Option<LauncherState>, cx: &mut App) {
     let window_cfg = state
         .as_ref()
@@ -116,8 +173,7 @@ fn open(state: Option<LauncherState>, cx: &mut App) {
             cx.global::<MainWindow>().shell.as_ref().map(|s| s.read(cx).state.config.window)
         })
         .unwrap_or_default();
-    let main = cx.global_mut::<MainWindow>();
-    (main.opening, main.quits) = (true, false);
+    cx.global_mut::<MainWindow>().opening = true;
     let max_bounds = cx.primary_display().map(|display| {
         let visible = display.visible_bounds().size;
         (
@@ -149,12 +205,16 @@ fn open(state: Option<LauncherState>, cx: &mut App) {
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         // Taskbars and Alt+Tab show it.
         window.set_window_title("XCVoxel");
-        let old = cx.global::<MainWindow>().shell.clone();
-        let state = state
-            .or_else(|| old.map(|old| old.update(cx, |old, cx| old.take_state(cx))))
-            .expect("the first window gets a state, later ones take the old one");
+        // What the last window did not scroll any more.
+        smooth_scroll::reset(cx);
+        if let Some(shell) = cx.global::<MainWindow>().shell.clone() {
+            shell.update(cx, |shell, cx| shell.move_to(window, cx));
+            return shell;
+        }
+        let state = state.expect("the first window gets a state");
         let shell = cx.new(|cx| XcVoxelShell::new(state, window, cx));
         cx.global_mut::<MainWindow>().shell = Some(shell.clone());
+        shell.update(cx, |shell, cx| shell.start(cx));
         shell
     });
     cx.spawn(async move |cx| {
@@ -164,6 +224,7 @@ fn open(state: Option<LauncherState>, cx: &mut App) {
                 let main = cx.global_mut::<MainWindow>();
                 (main.window, main.opening) = (Some(window), false);
                 tray::sync(cx);
+                do_window_work(cx);
                 hand_out(cx);
             }
             Err(err) => {
@@ -207,28 +268,34 @@ pub fn is_open(cx: &App) -> bool {
     cx.try_global::<MainWindow>().is_some_and(|main| main.window.is_some())
 }
 
-/// Whether the user explicitly requested quitting the entire application.
+/// Whether the user wants the launcher to end and it only waits for a game.
 pub fn is_quitting(cx: &App) -> bool {
-    cx.try_global::<MainWindow>().is_some_and(|main| main.quits)
+    let main = cx.global::<MainWindow>();
+    main.window.is_none() && main.closing == Closing::Quit
 }
 
-/// Quit XCVoxel from the system tray menu.
-pub fn quit_from_tray(cx: &mut App) {
-    cx.global_mut::<MainWindow>().quits = true;
-    if is_open(cx) {
-        close(cx);
-    } else if !backend::launcher(cx).has_games() {
-        end(cx);
-    } else {
+/// End the launcher, once running games are over. The user is asked about unfinished jobs, in a
+/// window where that is seen.
+pub fn quit(cx: &mut App) {
+    let main = cx.global::<MainWindow>();
+    let has_jobs = main.shell.as_ref().is_some_and(|shell| shell.read(cx).has_jobs());
+    if has_jobs {
         show(cx);
+    }
+    if has_jobs || is_open(cx) || cx.global::<MainWindow>().opening {
+        close(Closing::Quit, cx);
+    } else {
+        set_closing(Closing::Quit, cx);
+        quit_if_idle(cx);
     }
 }
 
-/// Close the window while a game runs.
-pub fn hide(cx: &mut App) {
+/// Close the window without a question, because everything goes on without it.
+pub fn hide(closing: Closing, cx: &mut App) {
+    set_closing(closing, cx);
     let main = cx.global::<MainWindow>();
     let (Some(window), shell) = (main.window, main.shell.clone()) else {
-        return;
+        return quit_if_idle(cx);
     };
     let _ = window.update(cx, |_, window, cx| {
         if let Some(shell) = shell {
@@ -241,10 +308,10 @@ pub fn hide(cx: &mut App) {
     });
 }
 
-/// End the launcher, unless there is another game or somebody just called for it.
+/// End the launcher with a game, unless there is another one or somebody just called for it.
 pub fn quit_after_game(cx: &mut App) {
     if !cx.global::<MainWindow>().opening && !backend::launcher(cx).has_games() {
-        end(cx);
+        hide(Closing::WithGame, cx);
     }
 }
 
@@ -349,9 +416,50 @@ pub fn start_successor(cx: &mut App) {
     }
 }
 
-/// Without a window, the launcher only waits for the games that are still running.
+/// End the launcher if nothing needs it any more. Everything that may be the last thing it waited
+/// for calls this.
 pub fn quit_if_idle(cx: &mut App) {
-    if cx.global::<MainWindow>().window.is_none() {
-        quit_after_game(cx);
+    let main = cx.global::<MainWindow>();
+    let Some(shell) = main.shell.as_ref().map(|shell| shell.read(cx)) else {
+        return;
+    };
+    let is_needed = main.window.is_some()
+        || main.opening
+        || shell.has_jobs()
+        || backend::launcher(cx).has_games();
+    let mode = shell.state.config.tray_mode;
+    if ends(main.closing, mode, is_needed, cfg!(target_os = "macos")) {
+        end(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_launcher_only_ends_when_it_should() {
+        use Closing::{Closed, Hidden, Quit, WithGame};
+        use TrayMode::{AlwaysMinimize, Default, Disabled, OnlyWhilePlaying};
+
+        let all_ways = [Hidden, Closed, WithGame, Quit];
+        let all_modes = [Default, OnlyWhilePlaying, AlwaysMinimize, Disabled];
+        let ending = |mode, is_macos| {
+            all_ways.map(|closing| {
+                assert!(!ends(closing, mode, true, is_macos), "something still needs it");
+                ends(closing, mode, false, is_macos)
+            })
+        };
+        //                                           hidden closed game  quit
+        assert_eq!(ending(Default, false), [false, true, true, true]);
+        assert_eq!(ending(AlwaysMinimize, false), [false, false, false, true]);
+        // The icon in the tray is gone after the game, or never was there.
+        assert_eq!(ending(OnlyWhilePlaying, false), [true, true, true, true]);
+        assert_eq!(ending(Disabled, false), [true, true, true, true]);
+        for mode in all_modes {
+            // It stays in the dock.
+            let with_game = mode != AlwaysMinimize;
+            assert_eq!(ending(mode, true), [false, false, with_game, true]);
+        }
     }
 }

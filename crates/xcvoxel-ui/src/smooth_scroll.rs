@@ -49,6 +49,12 @@ impl Wheel {
     }
 }
 
+/// Forget what is left to scroll. A window that closes meanwhile has no more frames for it, and the
+/// next one would wait for them.
+pub fn reset(cx: &mut App) {
+    cx.set_global(Wheel::default());
+}
+
 /// Has to be painted before everything that scrolls.
 pub fn smooth_wheel() -> impl IntoElement {
     let listen = |window: &mut Window| {

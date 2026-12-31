@@ -27,11 +27,6 @@ impl PageHost {
         Self { shell, pages: Vec::new() }
     }
 
-    /// Create the pages again, for example in another language.
-    pub fn forget(&mut self) {
-        self.pages.clear();
-    }
-
     fn create(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
         let shell = self.shell.clone();
         match page {

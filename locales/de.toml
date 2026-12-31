@@ -1420,6 +1420,8 @@ name = "Deutsch"
 "notice.save_failed" = "Die Änderung konnte nicht gespeichert werden"
 "notice.delete_failed" = "Löschen nicht möglich"
 "notice.in_use" = "Ein anderes Programm benutzt einige dieser Dateien noch. Schließe es und versuche es noch einmal. Andere sind vielleicht schon im Papierkorb."
+"notice.running" = "Das Spiel dieser Instanz läuft gerade. Beende es zuerst."
+"notice.busy" = "Diese Instanz wird gerade schon geändert. Versuche es danach noch einmal."
 "notice.needs_rosetta" = "Diese Version ist für Intel-Prozessoren gemacht und braucht Rosetta von Apple. Gib im Terminal ein: softwareupdate --install-rosetta"
 "notice.job_failed" = "Das hat nicht geklappt"
 

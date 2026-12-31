@@ -262,7 +262,10 @@ fn header(
     let (for_tabs, id) = (shell.clone(), inst.id.clone());
 
     let status: AnyElement = if let Some(run) = run.filter(|run| run.is_running()) {
-        running_since(&inst.id, state.running_label(run), run, state).into_any_element()
+        let label = state.running_label(run);
+        running_since(&inst.id, label, run.started_at, state).into_any_element()
+    } else if state.runs_elsewhere(&inst.id) {
+        running_since(&inst.id, state.t("stage.running"), None, state).into_any_element()
     } else if let Some(run) = run.filter(|run| run.is_active()) {
         let percent = state.launch_task(&inst.id).and_then(ActiveTask::percent);
         h_flex()

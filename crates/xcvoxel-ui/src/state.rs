@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use gpui_kit::SharedString;
 use xcvoxel_app::stores::StoreProblem;
 use xcvoxel_app::{
-    AppError, AppResult, Assistant, CulpritSearch, DetectedClientConfig, DetectedCloudFolder,
-    DeviceSyncConfig, IN_USE, InstanceStorage, Launcher, NewInstance, NewVersion, Removable,
-    StagedUpdate, StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats, current_build,
+    AppError, AppResult, Assistant, BUSY, CulpritSearch, DetectedClientConfig, DetectedCloudFolder,
+    DeviceSyncConfig, IN_USE, InstanceStorage, Launcher, NewInstance, NewVersion, RUNNING,
+    Removable, StagedUpdate, StoreLinks, SyncBackupInfo, SyncConflict, SyncProfileStats,
+    UsedElsewhere, current_build,
 };
 use xcvoxel_auth::{
     APP_NOT_APPROVED, AccountRecord, BROWSER_REDIRECT_UNCONFIGURED, DeviceCodePrompt, NO_LICENSE,
@@ -255,17 +256,20 @@ pub struct InstanceRunState {
     /// When the process of the game started.
     pub started_at: Option<i64>,
     pub logs: LogBuffer,
+    /// Lines the log keeps.
+    pub log_limit: usize,
     pub exit_code: Option<i32>,
     pub crash_hint: Option<CrashHint>,
     pub error: Option<String>,
 }
 
 impl InstanceRunState {
-    pub fn new(stage: LaunchStage) -> Self {
+    pub fn new(stage: LaunchStage, log_limit: usize) -> Self {
         Self {
             stage,
             started_at: None,
             logs: LogBuffer::default(),
+            log_limit,
             exit_code: None,
             crash_hint: None,
             error: None,
@@ -377,6 +381,8 @@ pub struct LauncherState {
     pub tasks: Vec<ActiveTask>,
     pub finished_tasks: Vec<FinishedTask>,
     pub runs: HashMap<String, InstanceRunState>,
+    /// Instances that other programs use at the moment.
+    pub used_elsewhere: UsedElsewhere,
     /// Searches for the mod behind a problem, by instance.
     pub culprit_searches: HashMap<String, CulpritSearch>,
     /// Goes up whenever files of instances may have changed, so open pages read them again.
@@ -473,6 +479,7 @@ impl LauncherState {
             tasks: Vec::new(),
             finished_tasks: Vec::new(),
             runs: HashMap::new(),
+            used_elsewhere: UsedElsewhere::default(),
             culprit_searches: HashMap::new(),
             files_revision: 0,
             pending_content_kind: None,
@@ -651,6 +658,8 @@ impl LauncherState {
         let known = [
             (OFFLINE, "offline.error"),
             (IN_USE, "notice.in_use"),
+            (RUNNING, "notice.running"),
+            (BUSY, "notice.busy"),
             (NEEDS_ROSETTA, "notice.needs_rosetta"),
             (APP_NOT_APPROVED, "accounts.not_approved"),
             (NO_LICENSE, "accounts.no_license"),
@@ -763,16 +772,24 @@ impl LauncherState {
         self.launcher.game_dir(inst)
     }
 
-    /// Whether the game is being prepared or running.
+    /// Whether the game is being prepared or running, no matter which program started it.
     pub fn is_active(&self, id: &str) -> bool {
-        self.run(id).is_some_and(InstanceRunState::is_active)
+        self.run(id).is_some_and(InstanceRunState::is_active) || self.runs_elsewhere(id)
     }
 
-    /// Whether a job works with files of the instance.
+    /// Whether another program started the game, so this one cannot end it.
+    pub fn runs_elsewhere(&self, id: &str) -> bool {
+        self.used_elsewhere.active.contains(id)
+            && !self.run(id).is_some_and(InstanceRunState::is_active)
+    }
+
+    /// Whether a job or another program works with files of the instance.
     pub fn is_changing(&self, id: &str) -> bool {
-        self.tasks.iter().any(|task| {
-            !matches!(task.kind, TaskKind::Launch { .. }) && task.instances.iter().any(|i| i == id)
-        })
+        self.used_elsewhere.changing.contains(id)
+            || self.tasks.iter().any(|task| {
+                !matches!(task.kind, TaskKind::Launch { .. })
+                    && task.instances.iter().any(|i| i == id)
+            })
     }
 
     pub fn pinned_instances(&self) -> impl Iterator<Item = &InstanceRecord> {
@@ -1007,6 +1024,7 @@ impl LauncherState {
         edit(&mut settings);
         if let Some(inst) = self.instance(id).cloned() {
             let result = self.launcher.save_settings(&inst, &settings);
+            self.refresh_log_limits();
             if self.check(result).is_some() {
                 if settings.compatible_mc_versions.is_empty() {
                     self.compatible_versions.remove(id);
@@ -1014,6 +1032,16 @@ impl LauncherState {
                     self.compatible_versions
                         .insert(id.to_string(), settings.compatible_mc_versions);
                 }
+            }
+        }
+    }
+
+    /// Running games write many lines, so their limit is not read again for each of them.
+    fn refresh_log_limits(&mut self) {
+        for id in self.runs.keys().cloned().collect::<Vec<_>>() {
+            let limit = self.game_options(&id).log.max_lines;
+            if let Some(run) = self.runs.get_mut(&id) {
+                run.log_limit = limit;
             }
         }
     }
@@ -1061,6 +1089,16 @@ impl LauncherState {
         self.refresh_instances();
     }
 
+    /// Move an instance to a category with the mouse, in front of `before` or to the end. If the
+    /// library is sorted, only the category changes: the order made by hand is not visible then.
+    pub fn drag_instance(&mut self, id: &str, group: &str, before: Option<&str>) {
+        if self.config.library_sort == LibrarySort::Manual {
+            self.move_instance(id, group, before);
+        } else if self.instance(id).is_some_and(|inst| inst.group_name != group) {
+            self.edit_instance(id, |inst| inst.group_name = group.to_string());
+        }
+    }
+
     /// Move an instance to the place of another one.
     pub fn take_place(&mut self, id: &str, target: &str) {
         let Some(group) = self.instance(target).map(|inst| inst.group_name.clone()) else {
@@ -1069,7 +1107,7 @@ impl LauncherState {
         let order = self.instances.iter().filter(|inst| inst.group_name == group);
         let before = successor(order.map(|inst| inst.id.as_str()), id, target);
         let before = before.map(str::to_string);
-        self.move_instance(id, &group, before.as_deref());
+        self.drag_instance(id, &group, before.as_deref());
     }
 
     // -------------------------------------------------------------------------
@@ -1219,6 +1257,7 @@ impl LauncherState {
     pub fn save_config(&mut self) {
         let result = self.launcher.save_config(&self.config);
         self.check(result);
+        self.refresh_log_limits();
     }
 
     /// Tell the user when this is another version than last time.
@@ -1409,6 +1448,55 @@ pub mod tests {
         assert_eq!(state.marked, marked);
         state.navigate(Page::Skins);
         assert!(state.marked.is_empty());
+    }
+
+    #[test]
+    fn dragging_in_a_sorted_library_only_changes_the_category() {
+        let (_tmp, mut state) = state();
+        let ids: Vec<String> = [("B", "One"), ("A", "One"), ("C", "One"), ("D", "Two")]
+            .map(|(name, group)| create(&mut state, name, "26.3", group))
+            .into();
+        state.config.library_sort = LibrarySort::Name;
+        state.take_place(&ids[0], &ids[2]);
+        state.take_place(&ids[0], &ids[3]);
+        assert_eq!(names(&state), ["A", "C", "B", "D"]);
+        // Over another category and back.
+        state.drag_instance(&ids[0], "One", None);
+        state.config.library_sort = LibrarySort::Manual;
+        assert_eq!(names(&state), ["B", "A", "C", "D"]);
+        state.take_place(&ids[0], &ids[2]);
+        assert_eq!(names(&state), ["A", "C", "B", "D"]);
+    }
+
+    #[test]
+    fn instances_other_programs_use_are_busy() {
+        let (_tmp, mut state) = state();
+        let id = create(&mut state, "One", "26.3", "");
+        state.used_elsewhere.active.insert(id.clone());
+        assert!(state.is_active(&id) && state.runs_elsewhere(&id) && !state.is_changing(&id));
+        // The own start counts first.
+        state.runs.insert(id.clone(), InstanceRunState::new(LaunchStage::Running, 0));
+        assert!(state.is_active(&id) && !state.runs_elsewhere(&id));
+        state.runs.clear();
+        state.used_elsewhere = UsedElsewhere::default();
+        assert!(!state.is_active(&id));
+        state.used_elsewhere.changing.insert(id.clone());
+        assert!(state.is_changing(&id) && !state.is_active(&id));
+        assert_eq!(state.explain(&AppError::Busy), state.t("notice.busy").as_ref());
+        assert_eq!(state.explain(&AppError::AlreadyRunning), state.t("notice.running").as_ref());
+    }
+
+    #[test]
+    fn running_games_hear_of_a_new_limit_for_their_log() {
+        let (_tmp, mut state) = state();
+        let id = create(&mut state, "One", "26.3", "");
+        state.runs.insert(id.clone(), InstanceRunState::new(LaunchStage::Running, 0));
+        state.config.game.log.max_lines = 5000;
+        state.save_config();
+        assert_eq!(state.runs[&id].log_limit, 5000);
+        let log = xcvoxel_core::LogOptions { max_lines: 700, ..Default::default() };
+        state.edit_settings(&id, |settings| settings.game.log = Some(log));
+        assert_eq!(state.runs[&id].log_limit, 700);
     }
 
     #[test]

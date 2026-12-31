@@ -702,8 +702,8 @@ pub fn game_options(
 fn proxy_section(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoElement + use<> {
     let state = &shell.state;
     let p = state.palette;
-    let kind = state.config.proxy.kind;
-    let is_manual = state.config.proxy.is_manual();
+    let kind = shell.proxy_kind;
+    let is_manual = matches!(kind, ProxyKind::Http | ProxyKind::Socks5);
 
     let mode_control = segmented(
         "proxy-kind",

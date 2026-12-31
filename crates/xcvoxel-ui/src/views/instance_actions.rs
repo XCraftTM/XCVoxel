@@ -1,6 +1,7 @@
 //! Play button and action menu shared by the library and the instance page.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Icon, h_flex};
@@ -29,6 +30,8 @@ pub fn play_button(
 
     let button = if state.is_changing(&id) {
         button.loading(true).label(state.t("action.busy"))
+    } else if state.runs_elsewhere(&id) {
+        button.disabled(true).label(state.t("stage.running"))
     } else if run.is_some_and(InstanceRunState::is_active) {
         let running = run.is_some_and(InstanceRunState::is_running);
         let label = if running { "action.stop" } else { "action.cancel" };
@@ -57,7 +60,7 @@ pub fn play_button(
 pub fn running_since(
     id: &str,
     label: SharedString,
-    run: &InstanceRunState,
+    started_at: Option<i64>,
     state: &LauncherState,
 ) -> Stateful<Div> {
     let color = state.palette.status_play;
@@ -67,7 +70,7 @@ pub fn running_since(
         .text_color(color)
         .child(dot(color))
         .child(label);
-    match run.started_at {
+    match started_at {
         Some(at) => exact_time(line, at, state),
         None => line,
     }

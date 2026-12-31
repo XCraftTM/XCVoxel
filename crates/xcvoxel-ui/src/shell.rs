@@ -38,7 +38,7 @@ use crate::keys::{
     FocusSearch, GoBack, GoForward, KEY_CONTEXT, NewInstance, OpenDiscover, OpenDownloads,
     OpenLibrary, OpenPalette, OpenScreenshots, OpenSettings, OpenSkins,
 };
-use crate::main_window;
+use crate::main_window::{self, Closing};
 use crate::middle_scroll::MiddleScroll;
 use crate::motion;
 use crate::reorder::Reorder;
@@ -86,7 +86,8 @@ pub struct Job {
     pub error_title: SharedString,
 }
 
-/// Root view of the launcher window.
+/// Root view of the launcher window. It stays the same as long as the launcher runs, so jobs go on
+/// while the window is closed. What belongs to a window is made again in [`Self::move_to`].
 pub struct XcVoxelShell {
     pub state: LauncherState,
     pub search_input: Entity<InputState>,
@@ -98,7 +99,8 @@ pub struct XcVoxelShell {
     pub sync_webdav_user: Entity<InputState>,
     pub sync_webdav_pass: Entity<InputState>,
     pub sync_passphrase: Entity<InputState>,
-    /// Inputs for global network proxy settings.
+    /// Inputs for global network proxy settings, which only apply once they are saved.
+    pub proxy_kind: ProxyKind,
     pub proxy_host: Entity<InputState>,
     pub proxy_port: Entity<InputState>,
     pub proxy_user: Entity<InputState>,
@@ -135,8 +137,11 @@ pub struct XcVoxelShell {
 
 impl XcVoxelShell {
     pub fn new(state: LauncherState, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(state.t("library.search")));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(state.t("library.search"))
+                .default_value(state.search.clone())
+        });
         let active = state.active_theme();
         let accent_color = parse_hsla(&active.colors.accent_aqua);
         let surface_color = parse_hsla(&active.colors.bg_base);
@@ -249,13 +254,15 @@ impl XcVoxelShell {
         let entity = cx.entity();
         let this = entity.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |shell, cx| shell.may_close(window, cx)).unwrap_or(true)
+            this.update(cx, |shell, cx| shell.may_close(Closing::Closed, window, cx))
+                .unwrap_or(true)
         });
         let awaiting_initial_maximize =
             (state.config.window.maximized && !window.is_maximized()).then(Instant::now);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let mut this = Self {
+        Self {
+            proxy_kind: state.config.proxy.kind,
             state,
             search_input,
             accent_picker,
@@ -291,13 +298,30 @@ impl XcVoxelShell {
             awaiting_initial_maximize,
             focus,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Belong to a new window from now on. The old one may be gone already.
+    pub fn move_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_config();
+        let empty = LauncherState::empty(backend::launcher(cx));
+        let state = std::mem::replace(&mut self.state, empty);
+        *self = Self {
+            jobs: std::mem::take(&mut self.jobs),
+            next_job: self.next_job,
+            login: self.login.take(),
+            ..Self::new(state, window, cx)
         };
-        this.watch_connection(cx);
-        this.watch_clock(cx);
-        this.watch_other_programs(cx);
-        this.watch_updates(cx);
-        this.load_minecraft_versions(cx);
-        this.scan_java(cx);
+    }
+
+    /// Everything that happens once when the launcher starts.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        self.watch_connection(cx);
+        self.watch_clock(cx);
+        self.watch_other_programs(cx);
+        self.watch_updates(cx);
+        self.load_minecraft_versions(cx);
+        self.scan_java(cx);
         let clean_up = |launcher: Launcher| {
             launcher.clean_web_images();
             launcher.clean_up_updates();
@@ -315,22 +339,14 @@ impl XcVoxelShell {
             }
         })
         .detach();
-        this.read_store_links(cx);
-        this.draw_missing_pictures(cx);
-        this
+        self.read_store_links(cx);
+        self.draw_missing_pictures(cx);
     }
 
     /// Icons made of the game's pictures can only be drawn once its file is there.
     pub fn draw_missing_pictures(&mut self, cx: &mut Context<Self>) {
         let draw = |launcher: Launcher| launcher.draw_missing_pictures();
         backend::run_blocking(cx, draw, |_, drawn, cx| reload_pictures(&drawn, cx)).detach();
-    }
-
-    /// Hand the state to the shell of a new window.
-    pub fn take_state(&mut self, cx: &App) -> LauncherState {
-        self.flush_pending_config();
-        let empty = LauncherState::empty(backend::launcher(cx));
-        std::mem::replace(&mut self.state, empty)
     }
 
     /// Record whether the window is maximized and (only when not maximized) its current size.
@@ -373,17 +389,19 @@ impl XcVoxelShell {
         }));
     }
 
-    /// Whether the window may close now. Unfinished work would be lost, so ask first.
-    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Whether the window may close now. If the launcher ends with it and unfinished work would be
+    /// lost, ask first.
+    pub fn may_close(
+        &mut self,
+        closing: Closing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.remember_window_bounds(window, cx);
         self.flush_pending_config();
-        if self.state.config.tray_mode == TrayMode::AlwaysMinimize && !main_window::is_quitting(cx)
-        {
-            return true;
-        }
-        let has_user_jobs =
-            self.jobs.iter().any(|job| !matches!(job.kind, TaskKind::Update { .. }));
-        if !has_user_jobs {
+        let ends = main_window::ends_with_window(closing, self.state.config.tray_mode);
+        if !ends || !self.has_jobs() {
+            main_window::set_closing(closing, cx);
             return true;
         }
         let texts = ["close.title", "close.body", "close.confirm", "close.keep"];
@@ -391,12 +409,13 @@ impl XcVoxelShell {
         let shell = cx.entity();
         window.defer(cx, move |window, cx| {
             let close = move |window: &mut Window, cx: &mut App| {
-                // The launcher may stay for a game, but nobody would hear of the end of a job.
+                // The launcher may still stay for a game.
                 shell.update(cx, |shell, _| {
                     for job in shell.jobs.drain(..) {
                         shell.state.drop_task(&job.kind);
                     }
                 });
+                main_window::set_closing(closing, cx);
                 window.remove_window();
             };
             dialogs::confirm(title, body, ok, cancel, close, window, cx);
@@ -532,15 +551,17 @@ impl XcVoxelShell {
         self.state.instance_storage = None;
         let launcher = backend::launcher(cx);
         let work = async move {
-            work.await?;
+            let done = work.await;
             let (removable, instances) =
                 tokio::join!(launcher.removable(), launcher.all_instances_storage());
-            AppResult::Ok((removable.ok(), instances.ok()))
+            (done, removable, instances)
         };
-        backend::run(cx, work, |shell, result, _| {
-            if let Ok((removable, instances)) = result {
-                shell.state.removable = removable;
-                shell.state.instance_storage = instances;
+        backend::run(cx, work, |shell, (done, removable, instances), _| {
+            // Nobody would know what is left, or the pages would count forever.
+            shell.state.removable = Some(removable.unwrap_or_default());
+            shell.state.instance_storage = Some(instances.unwrap_or_default());
+            if let Err(err) = done {
+                shell.state.notify_error("notice.delete_failed", &err);
             }
         })
         .detach();
@@ -580,13 +601,19 @@ impl XcVoxelShell {
         }
     }
 
-    /// Run a job that shows up in the downloads and goes on when its page is closed.
+    /// Whether the user started something that would be lost if the launcher ended now.
+    pub fn has_jobs(&self) -> bool {
+        self.jobs.iter().any(|job| !matches!(job.kind, TaskKind::Update { .. }))
+    }
+
+    /// Run a job that shows up in the downloads and goes on when its page or the window is closed.
+    /// `done` gets the next window then.
     pub fn start_job<T: Send + 'static, F>(
         &mut self,
         job: Job,
         work: impl FnOnce(Launcher, ProgressSender) -> F,
         done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) where
         F: Future<Output = AppResult<T>> + Send + 'static,
@@ -602,20 +629,24 @@ impl XcVoxelShell {
             async move |this, cx| show_progress(this, cx, kind, updates).await
         })
         .detach();
-        let task = cx.spawn_in(window, {
+        let task = cx.spawn({
             let kind = kind.clone();
             async move |this, cx| {
                 let result = work.await;
-                let _ = this.update_in(cx, |shell, window, cx| {
+                let _ = this.update(cx, |shell, cx| {
                     shell.jobs.retain(|job| job.kind != kind);
                     shell.state.files_revision += 1;
                     let error = result.as_ref().err().map(|err| shell.state.explain(err));
                     shell.state.finish_task(&kind, error.clone().map_or(Ok(()), Err));
                     shell.state.refresh_instances();
                     match result {
-                        Ok(value) => done(shell, value, window, cx),
+                        Ok(value) => main_window::in_window(cx, move |shell, window, cx| {
+                            done(shell, value, window, cx);
+                        }),
                         Err(_) => shell.state.notify(NoticeKind::Error, error_title, error),
                     }
+                    // Without a window, the launcher may have waited only for this.
+                    cx.defer(main_window::quit_if_idle);
                     cx.notify();
                 });
             }
@@ -672,7 +703,8 @@ impl XcVoxelShell {
             return;
         }
 
-        let memory = self.state.game_options(&id).memory;
+        let options = self.state.game_options(&id);
+        let memory = &options.memory;
         let free = backend::launcher(cx).free_memory_mb();
         if let Some(free) = free.filter(|free| memory.warn && *free < u64::from(memory.max_mb)) {
             let gigabytes = |megabytes: u64| format!("{:.1}", megabytes as f64 / 1024.0);
@@ -681,7 +713,8 @@ impl XcVoxelShell {
             let detail = self.state.tf("notice.low_memory_body", &[("free", &free), ("max", &max)]);
             self.state.notify(NoticeKind::Info, title, Some(detail.to_string()));
         }
-        self.state.runs.insert(id.clone(), InstanceRunState::new(LaunchStage::ResolvingMetadata));
+        let run = InstanceRunState::new(LaunchStage::ResolvingMetadata, options.log.max_lines);
+        self.state.runs.insert(id.clone(), run);
         let kind = TaskKind::Launch { id: id.clone(), name };
         self.state.start_task(kind.clone(), vec![id.clone()], Vec::new());
         let (tx, mut events) = mpsc::unbounded_channel();
@@ -769,13 +802,27 @@ impl XcVoxelShell {
         .detach();
     }
 
-    /// Show what the command line or an AI assistant changes while the window is open.
+    /// Show what the command line, an AI assistant or another program changes, and which instances
+    /// they use at the moment.
     fn watch_other_programs(&self, cx: &mut Context<Self>) {
+        let launcher = backend::launcher(cx);
         cx.spawn(async move |this, cx| {
             let mut seen = None;
             loop {
+                let look = {
+                    let launcher = launcher.clone();
+                    async move { launcher.used_elsewhere().await }
+                };
+                let used = cx.update(|cx| backend::start(cx, look)).await;
                 let checked = this.update(cx, |this, cx| {
-                    let changes = backend::launcher(cx).db().changes_elsewhere().ok();
+                    if let Ok(used) = used
+                        && this.state.used_elsewhere != used
+                    {
+                        this.state.used_elsewhere = used;
+                        cx.defer(crate::tray::sync);
+                        cx.notify();
+                    }
+                    let changes = launcher.db().changes_elsewhere().ok();
                     if seen.is_some() && seen != changes {
                         this.refresh(cx);
                     }
@@ -1191,8 +1238,7 @@ impl XcVoxelShell {
 
     /// Whether games or user-started jobs would be interrupted if the launcher ended now.
     pub fn is_busy(&self, cx: &App) -> bool {
-        self.jobs.iter().any(|job| !matches!(job.kind, TaskKind::Update { .. }))
-            || backend::launcher(cx).has_games()
+        self.has_jobs() || backend::launcher(cx).has_games()
     }
 
     /// Download and verify the available update into the staging directory.
@@ -1562,7 +1608,7 @@ impl XcVoxelShell {
     // -------------------------------------------------------------------------
 
     fn read_proxy_form(&self, cx: &Context<Self>) -> Result<(ProxyConfig, Option<String>), String> {
-        let kind = self.state.config.proxy.kind;
+        let kind = self.proxy_kind;
         let host = self.proxy_host.read(cx).value().trim().to_string();
         let port_raw = self.proxy_port.read(cx).value().trim().to_string();
         let port = if matches!(kind, ProxyKind::Http | ProxyKind::Socks5) {
@@ -1588,11 +1634,12 @@ impl XcVoxelShell {
     }
 
     pub fn set_proxy_kind(&mut self, kind: ProxyKind, cx: &mut Context<Self>) {
-        self.state.config.proxy.kind = kind;
-        if !kind.eq(&ProxyKind::Http) && !kind.eq(&ProxyKind::Socks5) {
-            let proxy = self.state.config.proxy.clone();
-            if self.state.check(backend::launcher(cx).set_proxy(proxy, None)).is_some() {
-                self.state.config.proxy.kind = kind;
+        self.proxy_kind = kind;
+        // The others need an address first.
+        if !matches!(kind, ProxyKind::Http | ProxyKind::Socks5) {
+            let proxy = ProxyConfig { kind, ..self.state.config.proxy.clone() };
+            if self.state.check(backend::launcher(cx).set_proxy(proxy.clone(), None)).is_some() {
+                self.state.config.proxy = proxy;
             }
         }
         cx.notify();
@@ -2241,15 +2288,11 @@ impl XcVoxelShell {
         cx.notify();
     }
 
-    /// Text inside inputs does not re-render with the page, so update it on a language change.
+    /// Text inside inputs does not re-render with the page, so they are all made again.
     pub fn set_locale(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.state.config.locale = code.to_string();
         self.state.save_config();
-        let text = self.state.t("library.search");
-        self.search_input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
-        let (shell, automatic) = (cx.entity(), self.state.t("settings.window_auto"));
-        self.game_options = cx.new(|cx| GameOptionsView::new(shell, automatic, None, window, cx));
-        self.pages.update(cx, |pages, _| pages.forget());
+        self.move_to(window, cx);
         cx.defer(crate::tray::sync);
         cx.notify();
     }
@@ -2259,9 +2302,8 @@ impl XcVoxelShell {
     // -------------------------------------------------------------------------
 
     fn log(&mut self, id: &str, stream: LogStream, line: impl Into<SharedString>) {
-        let limit = self.state.game_options(id).log.max_lines;
         if let Some(run) = self.state.runs.get_mut(id) {
-            run.logs.push_with_limit(stream, line, limit);
+            run.logs.push_with_limit(stream, line, run.log_limit);
         }
     }
 
@@ -2301,11 +2343,10 @@ impl XcVoxelShell {
                 }
             }
             LaunchEvent::WindowOpened => {
-                let hides =
-                    self.state.game_options(id).window.hide_launcher || self.state.only_for_game;
-                // Jobs report to the window.
-                if hides && self.jobs.is_empty() {
-                    cx.defer(main_window::hide);
+                if self.state.only_for_game {
+                    cx.defer(|cx| main_window::hide(Closing::WithGame, cx));
+                } else if self.state.game_options(id).window.hide_launcher {
+                    cx.defer(|cx| main_window::hide(Closing::Hidden, cx));
                 }
             }
             LaunchEvent::LogLine { stream, line } => self.log(id, stream, line),
@@ -2336,9 +2377,12 @@ impl XcVoxelShell {
                 if options.log.close_on_quit && *self.state.page() == log {
                     self.open_instance_default(id, cx);
                 }
-                if options.window.quit_launcher && self.jobs.is_empty() {
+                if options.window.quit_launcher && !self.has_jobs() {
                     cx.defer(main_window::quit_after_game);
-                } else if options.window.hide_launcher && !self.state.only_for_game {
+                } else if options.window.hide_launcher
+                    && !self.state.only_for_game
+                    && !main_window::is_quitting(cx)
+                {
                     cx.defer(main_window::show);
                 }
             }
@@ -2498,17 +2542,7 @@ impl XcVoxelShell {
                 .unwrap_or_default()
             },
             |shell, (packs, plugins, needs_instance), window, cx| {
-                let entity = cx.entity();
-                if let Some(pack) = packs.into_iter().next() {
-                    let path = pack.display().to_string();
-                    window.defer(cx, move |window, cx| {
-                        dialogs::modpack::open_file(&entity, path, window, cx);
-                    });
-                } else if let Some(plugin) = plugins.into_iter().next() {
-                    window.defer(cx, move |window, cx| {
-                        dialogs::plugin::open_file(&entity, &plugin, window, cx);
-                    });
-                } else {
+                if packs.is_empty() && plugins.is_empty() {
                     let key = if needs_instance {
                         "drop.open_instance_first"
                     } else {
@@ -2517,9 +2551,28 @@ impl XcVoxelShell {
                     let title = shell.state.t(key);
                     shell.state.notify(NoticeKind::Info, title, None);
                 }
+                Self::open_dropped(packs, plugins, window, cx);
             },
         )
         .detach();
+    }
+
+    /// Ask about each pack and plugin that was dropped, the first one on top.
+    fn open_dropped(
+        packs: Vec<PathBuf>,
+        plugins: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = cx.entity();
+        window.defer(cx, move |window, cx| {
+            for plugin in plugins.iter().rev() {
+                dialogs::plugin::open_file(&shell, plugin, window, cx);
+            }
+            for pack in packs.iter().rev() {
+                dialogs::modpack::open_file(&shell, pack.display().to_string(), window, cx);
+            }
+        });
     }
 
     /// Handle files or folders dropped anywhere inside an instance page: mods, packs, worlds,
@@ -2562,20 +2615,12 @@ impl XcVoxelShell {
                         shell.open_instance(&id, InstanceTab::Content(kind), cx);
                     }
                 }
-                let entity = cx.entity();
-                if let Some(pack) = report.packs.into_iter().next() {
-                    let path = pack.display().to_string();
-                    window.defer(cx, move |window, cx| {
-                        dialogs::modpack::open_file(&entity, path, window, cx);
-                    });
-                } else if let Some(plugin) = report.plugins.into_iter().next() {
-                    window.defer(cx, move |window, cx| {
-                        dialogs::plugin::open_file(&entity, &plugin, window, cx);
-                    });
-                } else if added_total == 0 && !report.skipped.is_empty() {
+                let found_nothing = report.packs.is_empty() && report.plugins.is_empty();
+                if found_nothing && added_total == 0 && !report.skipped.is_empty() {
                     let title = shell.state.t("drop.unrecognized");
                     shell.state.notify(NoticeKind::Info, title, None);
                 }
+                Self::open_dropped(report.packs, report.plugins, window, cx);
             },
         )
         .detach();
