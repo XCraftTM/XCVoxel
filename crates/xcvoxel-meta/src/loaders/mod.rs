@@ -105,13 +105,14 @@ pub fn preferred_version(versions: &[LoaderVersion]) -> Option<&LoaderVersion> {
 }
 
 /// Load the launch profile of a loader build. `cache_dir` keeps installers and their profiles,
-/// so a prepared instance also starts offline.
+/// so a prepared instance also starts offline. `repair` does not trust what is there.
 pub async fn fetch_loader(
     net: &NetClient,
     loader: LoaderKind,
     mc_version: &str,
     version: &str,
     cache_dir: &Path,
+    repair: bool,
 ) -> MetaResult<Option<LoaderBundle>> {
     if let Some(api) = fabric_like::api(loader) {
         return api.profile(net, mc_version, version).await.map(|patch| Some(patch.into()));
@@ -122,7 +123,7 @@ pub async fn fetch_loader(
         }
         LoaderKind::Forge | LoaderKind::NeoForge | LoaderKind::Cleanroom => {
             let url = forge_like::installer_url(net, loader, mc_version, version).await?;
-            LoaderInstaller::fetch(net, &url, cache_dir).await.map(Some)
+            LoaderInstaller::fetch(net, &url, cache_dir, repair).await.map(Some)
         }
         LoaderKind::LiteLoader => {
             prism::fetch_liteloader(net, version).await.map(|patch| Some(patch.into()))

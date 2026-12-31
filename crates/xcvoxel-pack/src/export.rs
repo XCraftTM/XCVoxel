@@ -296,7 +296,11 @@ fn write_curseforge(
         if id == "liteloader" {
             return Err(PackError::Invalid("this format does not know LiteLoader".into()));
         }
-        let ver = source.loader_version.as_deref().unwrap_or("recommended");
+        let mut ver = source.loader_version.clone().unwrap_or_else(|| "recommended".into());
+        // CurseForge names the first NeoForge after its Minecraft version as well.
+        if source.loader == LoaderKind::NeoForge && source.mc_version == "1.20.1" {
+            ver = format!("1.20.1-{ver}");
+        }
         mod_loaders.push(json!({
             "id": format!("{id}-{ver}"),
             "primary": true,
@@ -599,6 +603,34 @@ mod tests {
     use super::*;
     use crate::PackFormat;
     use crate::read::{detect_format, read_pack};
+
+    #[test]
+    fn curseforge_names_the_first_neoforge_after_its_minecraft_version() {
+        let tmp = TempDir::new().expect("temp dir");
+        let source = ExportSource {
+            instance_dir: tmp.path().join("i"),
+            game_dir: tmp.path().join("i/minecraft"),
+            mc_version: "1.20.1".into(),
+            loader: LoaderKind::NeoForge,
+            loader_version: Some("47.1.79".into()),
+            icon: None,
+            stores: Vec::new(),
+            cf_matches: HashMap::new(),
+        };
+        let options = ExportOptions {
+            format: ExportFormat::CurseForge,
+            name: "P".into(),
+            version: "1".into(),
+            summary: String::new(),
+            selected: Vec::new(),
+        };
+        let target = tmp.path().join("pack.zip");
+        export_instance(&source, &options, &target).expect("export");
+        let mut zip = xcvoxel_core::ZipReader::open(&target).expect("zip");
+        let raw = zip.read("manifest.json").expect("manifest");
+        let manifest: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(manifest["minecraft"]["modLoaders"][0]["id"], "neoforge-1.20.1-47.1.79");
+    }
 
     /// Every format has to be readable by the importer again.
     #[tokio::test]

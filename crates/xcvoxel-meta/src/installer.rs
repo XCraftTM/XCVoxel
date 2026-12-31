@@ -100,15 +100,27 @@ struct Receipt {
 
 impl LoaderInstaller {
     /// Download the installer (verified against the checksum on the same server) and read the
-    /// loader profile from it.
-    pub async fn fetch(net: &NetClient, url: &str, cache_dir: &Path) -> MetaResult<LoaderBundle> {
+    /// loader profile from it. `repair` checks an installer that is there once more, and lets it
+    /// build its files again.
+    pub async fn fetch(
+        net: &NetClient,
+        url: &str,
+        cache_dir: &Path,
+        repair: bool,
+    ) -> MetaResult<LoaderBundle> {
         let file_name = url.rsplit('/').next().unwrap_or("installer.jar");
         let jar = safe_join(&cache_dir.join("installers"), file_name)?;
+        if repair {
+            let _ = fs::remove_file(receipt_path(&jar));
+        }
         // An installer that was verified once does not need the network again.
-        if !jar.is_file() {
-            let request =
-                DownloadRequest::new(url, &jar, file_name).hash(published_sha1(net, url).await);
-            net.download_file(&request).await?;
+        let is_there = jar.is_file();
+        if repair || !is_there {
+            let hash = published_sha1(net, url).await;
+            // Without a checksum, there is nothing to compare it with.
+            if hash.is_some() || !is_there {
+                net.download_file(&DownloadRequest::new(url, &jar, file_name).hash(hash)).await?;
+            }
         }
         tokio::task::spawn_blocking(move || Self::open(jar))
             .await
@@ -136,7 +148,7 @@ impl LoaderInstaller {
 
     /// Whether all files of an earlier run are still there.
     pub fn is_done(&self, libraries_dir: &Path) -> bool {
-        let Ok(raw) = fs::read(self.receipt_path()) else {
+        let Ok(raw) = fs::read(receipt_path(&self.jar)) else {
             return false;
         };
         let Ok(receipt) = serde_json::from_slice::<Receipt>(&raw) else {
@@ -146,10 +158,6 @@ impl LoaderInstaller {
             safe_join(libraries_dir, path)
                 .is_ok_and(|file| fs::metadata(file).is_ok_and(|meta| meta.len() == *size))
         })
-    }
-
-    fn receipt_path(&self) -> PathBuf {
-        self.jar.with_extension("done.json")
     }
 
     /// Copy the libraries packed into the installer to the libraries folder and return their
@@ -239,9 +247,14 @@ impl LoaderInstaller {
         receipt.files.sort();
         let json =
             serde_json::to_vec_pretty(&receipt).map_err(|err| MetaError::Parse(err.to_string()))?;
-        write_file_atomic(&self.receipt_path(), &json)?;
+        write_file_atomic(&receipt_path(&self.jar), &json)?;
         Ok(())
     }
+}
+
+/// Says that the installer has built its files.
+fn receipt_path(jar: &Path) -> PathBuf {
+    jar.with_extension("done.json")
 }
 
 async fn run_processor(
@@ -503,6 +516,23 @@ mod tests {
         bundle.installer.expect("installer").unpack_libraries(tmp.path()).expect("unpack");
         let target = tmp.path().join("net/minecraftforge/forge/1.7.10-10/forge-1.7.10-10.jar");
         assert_eq!(fs::read_to_string(target).expect("jar"), "universal");
+    }
+
+    #[tokio::test]
+    async fn repairing_forgets_what_the_installer_has_built() {
+        let tmp = TempDir::new().expect("temp dir");
+        let jar = tmp.path().join("installers/x-installer.jar");
+        write_zip(&jar, &[("install_profile.json", "{}"), ("version.json", "{}")]);
+        // Without an address, the installer cannot be compared with anything and stays.
+        let url = "x-installer.jar";
+        let net = NetClient::new(None, false).expect("client");
+        let fetch = async |repair| {
+            let bundle = LoaderInstaller::fetch(&net, url, tmp.path(), repair).await;
+            bundle.expect("fetch").installer.expect("installer")
+        };
+        fetch(false).await.write_receipt(tmp.path()).expect("receipt");
+        assert!(fetch(false).await.is_done(tmp.path()));
+        assert!(!fetch(true).await.is_done(tmp.path()));
     }
 
     #[test]

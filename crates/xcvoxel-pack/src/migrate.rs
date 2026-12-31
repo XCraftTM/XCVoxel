@@ -360,10 +360,12 @@ fn scan_curseforge(instances: &Path) -> Vec<FoundInstance> {
                 .as_ref()
                 .and_then(|loader| {
                     let (id, version) = loader.name.split_once('-')?;
-                    // Fabric and Quilt add the Minecraft version: `fabric-0.16.9-1.21.1`.
-                    let version =
-                        version.trim_end_matches(&format!("-{}", raw.game_version)).to_string();
-                    Some((loader_from_id(id)?, Some(version)))
+                    // Some add the Minecraft version: `fabric-0.16.9-1.21.1`,
+                    // `neoforge-1.20.1-47.1.79`.
+                    let mc = &raw.game_version;
+                    let version = version.strip_suffix(&format!("-{mc}")).unwrap_or(version);
+                    let version = version.strip_prefix(&format!("{mc}-")).unwrap_or(version);
+                    Some((loader_from_id(id)?, Some(version.to_string())))
                 })
                 .unwrap_or_default();
             Some(FoundInstance {
@@ -399,8 +401,9 @@ fn scan_curseforge(instances: &Path) -> Vec<FoundInstance> {
         .collect()
 }
 
-/// Folders and files of `.minecraft` that belong to the launcher, not to a profile.
-const LAUNCHER_FILES: [&str; 14] = [
+/// Folders and files of `.minecraft` that belong to the launcher, not to a profile. So does
+/// everything that starts with `launcher_`, such as its accounts.
+const LAUNCHER_FILES: [&str; 10] = [
     "assets",
     "libraries",
     "versions",
@@ -409,20 +412,37 @@ const LAUNCHER_FILES: [&str; 14] = [
     "webcache2",
     "logs",
     "crash-reports",
-    "launcher_profiles.json",
-    "launcher_accounts.json",
-    "launcher_log.txt",
-    "launcher_settings.json",
     "usercache.json",
     "treatment_tags.json",
 ];
 
+fn read_json(path: &Path) -> Value {
+    fs::read(path).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default()
+}
+
+/// The profiles of the official launcher. The one from the Microsoft Store has its own list.
+fn official_profiles(root: &Path) -> Vec<Value> {
+    let mut found: Vec<(String, Value)> = Vec::new();
+    for name in ["launcher_profiles.json", "launcher_profiles_microsoft_store.json"] {
+        let list = read_json(&root.join(name));
+        for (id, profile) in list["profiles"].as_object().into_iter().flatten() {
+            let is_same = |(other, known): &(String, Value)| {
+                let same = |key: &str| known[key] == profile[key];
+                other == id || ["name", "type", "lastVersionId", "gameDir"].into_iter().all(same)
+            };
+            match found.iter_mut().find(|known| is_same(known)) {
+                Some((_, known)) if known["lastUsed"].as_str() >= profile["lastUsed"].as_str() => {}
+                Some((_, known)) => known.clone_from(profile),
+                None => found.push((id.clone(), profile.clone())),
+            }
+        }
+    }
+    found.into_iter().map(|(_, profile)| profile).collect()
+}
+
 fn scan_official(root: &Path) -> Vec<FoundInstance> {
-    let Some(raw) = fs::read(root.join("launcher_profiles.json")).ok() else { return Vec::new() };
-    let Ok(raw) = serde_json::from_slice::<Value>(&raw) else { return Vec::new() };
-    let Some(profiles) = raw["profiles"].as_object() else { return Vec::new() };
     let mut found: Vec<FoundInstance> = Vec::new();
-    for profile in profiles.values() {
+    for profile in official_profiles(root) {
         let Some(id) = profile["lastVersionId"].as_str() else { continue };
         let (mc_version, loader, loader_version) = parse_version_id(root, id);
         let Some(mc_version) = mc_version else { continue };
@@ -463,37 +483,38 @@ fn scan_official(root: &Path) -> Vec<FoundInstance> {
 }
 
 /// Installed version ids of the official launcher: `1.21.1`, `fabric-loader-0.16.9-1.21.1`,
-/// `1.20.1-forge-47.2.0`, `neoforge-21.1.51`.
+/// `1.20.1-forge-47.2.0`, `1.7.10-Forge10.13.4.1614-1.7.10`, `neoforge-21.1.51`.
 fn parse_version_id(root: &Path, id: &str) -> (Option<String>, LoaderKind, Option<String>) {
+    let versions = root.join("versions");
     // Loaders name the version they build upon.
     let parent = || {
-        let file = root.join("versions").join(id).join(format!("{id}.json"));
-        let raw: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+        let raw = read_json(&versions.join(id).join(format!("{id}.json")));
         raw["inheritsFrom"].as_str().map(str::to_string)
     };
+    let lower = id.to_ascii_lowercase();
+    let after = |prefix: &str| lower.starts_with(prefix).then(|| &id[prefix.len()..]);
     for (prefix, loader) in
         [("fabric-loader-", LoaderKind::Fabric), ("quilt-loader-", LoaderKind::Quilt)]
     {
-        if let Some((version, mc)) = id.strip_prefix(prefix).and_then(|rest| rest.split_once('-')) {
+        if let Some((version, mc)) = after(prefix).and_then(|rest| rest.split_once('-')) {
             return (Some(mc.to_string()), loader, Some(version.to_string()));
         }
     }
-    if let Some(version) = id.strip_prefix("neoforge-") {
+    if let Some(version) = after("neoforge-") {
         return (parent(), LoaderKind::NeoForge, Some(version.to_string()));
     }
-    if let Some((mc, version)) = id.split_once("-forge-") {
-        return (Some(mc.to_string()), LoaderKind::Forge, Some(version.to_string()));
-    }
-    if let Some((mc, version)) = id.split_once("-forge") {
+    if let Some(at) = lower.find("-forge") {
+        let (mc, version) = (&id[..at], &id[at + "-forge".len()..]);
         let version = version.trim_start_matches(mc).trim_matches('-');
         let version = version.strip_prefix(&format!("{mc}-")).unwrap_or(version);
         let version = version.strip_suffix(&format!("-{mc}")).unwrap_or(version);
         return (Some(mc.to_string()), LoaderKind::Forge, Some(version.to_string()));
     }
-    match id {
-        "latest-release" | "latest-snapshot" => (None, LoaderKind::Vanilla, None),
-        _ => (Some(parent().unwrap_or_else(|| id.to_string())), LoaderKind::Vanilla, None),
+    if let Some(kind) = after("latest-") {
+        let list = read_json(&versions.join("version_manifest_v2.json"));
+        return (list["latest"][kind].as_str().map(str::to_string), LoaderKind::Vanilla, None);
     }
+    (Some(parent().unwrap_or_else(|| id.to_string())), LoaderKind::Vanilla, None)
 }
 
 const NOTE_ENDING: &str = ".pw.toml";
@@ -505,6 +526,51 @@ struct PrismNote {
     version: String,
 }
 
+/// Notes of Prism about where files come from. Those of shaders are next to the files.
+pub(crate) fn is_prism_note(path: &str) -> bool {
+    path.contains("/.index/") || path.ends_with(NOTE_ENDING)
+}
+
+/// All files of the user's own folder, also those behind links: many keep their worlds or resource
+/// packs somewhere else.
+fn files_with_links(dir: &Path) -> PackResult<Vec<(String, PathBuf)>> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        parents: &mut Vec<PathBuf>,
+        out: &mut Vec<(String, PathBuf)>,
+    ) -> PackResult<()> {
+        let real = dir.canonicalize().map_err(PackError::io(dir))?;
+        // A link to a folder around it would never end.
+        if parents.contains(&real) {
+            return Ok(());
+        }
+        parents.push(real);
+        for entry in fs::read_dir(dir).map_err(PackError::io(dir))? {
+            let entry = entry.map_err(PackError::io(dir))?;
+            let path = entry.path();
+            let mut kind = entry.file_type().map_err(PackError::io(&path))?;
+            // Links that lead nowhere are left out.
+            if kind.is_symlink()
+                && let Ok(meta) = fs::metadata(&path)
+            {
+                kind = meta.file_type();
+            }
+            let relative = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if kind.is_dir() {
+                walk(&path, &format!("{relative}/"), parents, out)?;
+            } else if kind.is_file() {
+                out.push((relative, path));
+            }
+        }
+        parents.pop();
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, "", &mut Vec::new(), &mut files)?;
+    Ok(files)
+}
+
 /// Copy a found instance. `game_dir` and `instance_dir` belong to XCVoxel and must be new.
 pub fn copy_instance(
     found: &FoundInstance,
@@ -513,12 +579,11 @@ pub fn copy_instance(
     on_progress: impl Fn(usize, usize),
 ) -> PackResult<()> {
     let mut jobs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (relative, path) in list_files(&found.game_dir)? {
+    for (relative, path) in files_with_links(&found.game_dir)? {
         let top = relative.split('/').next().unwrap_or_default();
-        let foreign = LAUNCHER_FILES.contains(&top) && found.launcher == SourceLauncher::Official;
-        // Notes of Prism about where files come from. Those of shaders are next to the files.
-        let is_note = relative.contains("/.index/") || relative.ends_with(NOTE_ENDING);
-        if foreign || is_note || relative == "minecraftinstance.json" {
+        let foreign = found.launcher == SourceLauncher::Official
+            && (LAUNCHER_FILES.contains(&top) || top.starts_with("launcher_"));
+        if foreign || is_prism_note(&relative) || relative == "minecraftinstance.json" {
             continue;
         }
         jobs.push((path, safe_join(game_dir, &relative)?));
@@ -548,15 +613,20 @@ pub fn copy_instance(
     Ok(())
 }
 
-/// Remember which store the files came from, so updates keep working.
-fn take_over_index(found: &FoundInstance, instance_dir: &Path, game_dir: &Path) -> PackResult<()> {
+fn has_file(game_dir: &Path, kind: ContentKind, name: &str) -> bool {
+    let folder = game_dir.join(kind.dir_name());
+    folder.join(name).is_file() || folder.join(format!("{name}.disabled")).is_file()
+}
+
+/// Remember which store files came from, according to Prism's notes in the folder `noted`.
+pub(crate) fn take_over_notes(
+    noted: &Path,
+    instance_dir: &Path,
+    game_dir: &Path,
+) -> PackResult<()> {
     let index = ContentIndex::new(instance_dir);
-    let exists = |kind: ContentKind, name: &str| {
-        let folder = game_dir.join(kind.dir_name());
-        folder.join(name).is_file() || folder.join(format!("{name}.disabled")).is_file()
-    };
     for kind in ContentKind::ALL {
-        let folder = found.game_dir.join(kind.dir_name());
+        let folder = noted.join(kind.dir_name());
         let entries = [folder.join(".index"), folder].map(fs::read_dir).into_iter().flatten();
         for entry in entries.flatten().flatten() {
             if !entry.file_name().to_string_lossy().ends_with(NOTE_ENDING) {
@@ -566,7 +636,7 @@ fn take_over_index(found: &FoundInstance, instance_dir: &Path, game_dir: &Path) 
             let Ok(Some(file)) = meta_file("x.pw.toml", &raw) else { continue };
             let note = toml::from_str::<PrismNote>(&raw);
             let Some((store_id, project_id, version_id)) = file.origin else { continue };
-            if !exists(kind, &file.file.file_name) {
+            if !has_file(game_dir, kind, &file.file.file_name) {
                 continue;
             }
             let tracked = TrackedFile {
@@ -586,12 +656,20 @@ fn take_over_index(found: &FoundInstance, instance_dir: &Path, game_dir: &Path) 
             index.put(kind, &tracked)?;
         }
     }
+    Ok(())
+}
+
+/// Remember which store the files came from, so updates keep working.
+fn take_over_index(found: &FoundInstance, instance_dir: &Path, game_dir: &Path) -> PackResult<()> {
+    take_over_notes(&found.game_dir, instance_dir, game_dir)?;
+    let index = ContentIndex::new(instance_dir);
     if found.launcher == SourceLauncher::CurseForge
         && let Some(raw) = read_curse_instance(&found.game_dir)
     {
         for addon in raw.installed_addons {
             let Some(file) = addon.installed_file else { continue };
-            let kind = ContentKind::ALL.into_iter().find(|kind| exists(*kind, &file.file_name));
+            let is_there = |kind: &ContentKind| has_file(game_dir, *kind, &file.file_name);
+            let kind = ContentKind::ALL.into_iter().find(is_there);
             if let Some(kind) = kind {
                 let tracked = TrackedFile {
                     name: addon.name,
@@ -713,7 +791,7 @@ mod tests {
         );
         assert_eq!(parse("1.20.1-forge-47.2.0"), expect("1.20.1", LoaderKind::Forge, "47.2.0"));
         assert_eq!(
-            parse("1.7.10-Forge10.13.4.1614-1.7.10".to_lowercase().as_str()),
+            parse("1.7.10-Forge10.13.4.1614-1.7.10"),
             expect("1.7.10", LoaderKind::Forge, "10.13.4.1614")
         );
         assert_eq!(parse("neoforge-21.1.51"), expect("1.21.1", LoaderKind::NeoForge, "21.1.51"));
@@ -724,14 +802,85 @@ mod tests {
             r#"{"profiles":{"a":{"lastVersionId":"latest-release","lastUsed":"1970-01-01T00:00:00Z","name":""},
             "b":{"lastVersionId":"1.8.8","lastUsed":"2026-06-24T14:56:24.515Z","name":""}}}"#,
         );
+        // The Microsoft Store version knows the same profiles, and one that follows new releases.
+        write(
+            root,
+            "launcher_profiles_microsoft_store.json",
+            r#"{"profiles":{"b":{"lastVersionId":"1.8.8","lastUsed":"2026-05-01T00:00:00.000Z","name":"Old"},
+            "c":{"lastVersionId":"latest-release","type":"latest-release","lastUsed":"2026-07-01T00:00:00.000Z","name":""}}}"#,
+        );
+        write(
+            root,
+            "versions/version_manifest_v2.json",
+            r#"{"latest":{"release":"26.4","snapshot":"26.5-snapshot-1"}}"#,
+        );
+        write(root, "launcher_accounts_microsoft_store.json", "secret");
         write(root, "saves/w/level.dat", "x");
         write(root, "assets/a", "x");
         let found = scan_official(root);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].name, "Minecraft 1.8.8");
+        let names: Vec<&str> = found.iter().map(|one| one.name.as_str()).collect();
+        assert_eq!(names, ["Minecraft 1.8.8", "Minecraft 26.4"]);
         let target = root.join("copy");
         copy_instance(&found[0], &target, &target.join("minecraft"), |_, _| {}).expect("copy");
         assert!(target.join("minecraft/saves/w/level.dat").is_file());
         assert!(!target.join("minecraft/assets").exists());
+        let names = fs::read_dir(target.join("minecraft")).expect("dir").flatten();
+        let mut names = names.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        assert!(names.all(|name| !name.starts_with("launcher_")));
+    }
+
+    #[test]
+    fn curseforge_instances_name_their_loader() {
+        let tmp = TempDir::new().expect("temp dir");
+        for (folder, mc, id) in [
+            ("a", "1.20.1", "neoforge-1.20.1-47.1.79"),
+            ("b", "1.21.1", "fabric-0.16.9-1.21.1"),
+            ("c", "1.20.1", "forge-47.2.0"),
+        ] {
+            let raw = format!(
+                r#"{{"name":"{folder}","gameVersion":"{mc}","baseModLoader":{{"name":"{id}"}}}}"#
+            );
+            write(tmp.path(), &format!("{folder}/minecraftinstance.json"), &raw);
+        }
+        let found = scan_curseforge(tmp.path());
+        let loaders: Vec<_> =
+            found.iter().map(|one| (one.loader, one.loader_version.as_deref())).collect();
+        assert_eq!(
+            loaders,
+            [
+                (LoaderKind::NeoForge, Some("47.1.79")),
+                (LoaderKind::Fabric, Some("0.16.9")),
+                (LoaderKind::Forge, Some("47.2.0"))
+            ]
+        );
+    }
+
+    fn link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("link");
+        // Links of the other kind are only for administrators.
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .expect("cmd");
+        #[cfg(windows)]
+        assert!(made.status.success());
+    }
+
+    #[test]
+    fn linked_folders_are_copied_but_never_in_circles() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (game, shared) = (tmp.path().join("game"), tmp.path().join("shared"));
+        write(&shared, "World/level.dat", "x");
+        write(&game, "options.txt", "x");
+        link(&shared, &game.join("saves"));
+        link(&game, &shared.join("back"));
+        link(&tmp.path().join("gone"), &game.join("broken"));
+        let mut files = files_with_links(&game).expect("files");
+        files.sort();
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["options.txt", "saves/World/level.dat"]);
     }
 }

@@ -181,8 +181,7 @@ impl PackForm {
                 Ok(pack) => {
                     let name = pack.plan.name.clone();
                     this.name.update(cx, |input, cx| input.set_placeholder(name, window, cx));
-                    let optional = pack.plan.files.iter().filter(|f| f.optional && !f.enabled);
-                    this.declined = optional.map(|file| file.path.clone()).collect();
+                    this.declined = pack.declined_by_default();
                     this.pack = Some(pack);
                 }
                 Err(err) => {
@@ -205,7 +204,7 @@ impl PackForm {
         let options = PackOptions {
             name: self.name.read(cx).value().trim().to_string(),
             group: self.group.clone(),
-            declined: std::mem::take(&mut self.declined),
+            declined: Some(std::mem::take(&mut self.declined)),
         };
         let name =
             if options.name.is_empty() { pack.plan.name.clone() } else { options.name.clone() };

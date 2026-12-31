@@ -123,23 +123,33 @@ impl Launcher {
         let settings = self.settings(&inst)?;
         let sync_target = self.resolve_instance_sync(&settings)?;
         let mut started = false;
-        let prepared = tokio::select! {
-            prepared = self.prepare(&inst, &request, &settings, sync_target.clone(), false, &on_event) => prepared?,
-            _ = &mut cancelled => return Err(AppError::Cancelled),
-        };
         let config = self.config();
-        let http = self.net().raw_client();
-        let preferred_account = request.account_id.as_deref().or_else(|| {
-            let bound = settings.account_id.as_deref()?;
-            self.accounts().list_accounts().ok()?.iter().any(|acc| acc.id == bound).then_some(bound)
-        });
-        let auth = self.accounts().resolve_launch_auth(&http, preferred_account).await?;
         let (tx, mut events) = mpsc::unbounded_channel();
-        let handle = tokio::select! {
-            handle = start_prepared_instance(prepared, auth, tx) => handle?,
+        let starting = async {
+            let target = sync_target.clone();
+            let prepared =
+                self.prepare(&inst, &request, &settings, target, false, &on_event).await?;
+            let http = self.net().raw_client();
+            let accounts = self.accounts();
+            let preferred_account = request.account_id.as_deref().or_else(|| {
+                let bound = settings.account_id.as_deref()?;
+                let known = accounts.list_accounts().ok()?;
+                known.iter().any(|acc| acc.id == bound).then_some(bound)
+            });
+            let auth = accounts.resolve_launch_auth(&http, preferred_account).await?;
+            AppResult::Ok(start_prepared_instance(prepared, auth, tx).await?)
+        };
+        let mut handle = tokio::select! {
+            // First, so that nothing starts once the user cancelled it.
+            biased;
             _ = &mut cancelled => return Err(AppError::Cancelled),
+            handle = starting => handle?,
         };
         if let Some(game) = lock(&self.inner.games).get_mut(&inst.id) {
+            // Cancelled at the very moment the game started.
+            if matches!(game.state, GameState::Preparing(None)) {
+                handle.kill();
+            }
             game.state = GameState::Running(handle);
         }
 

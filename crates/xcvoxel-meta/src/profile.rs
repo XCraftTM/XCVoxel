@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MetaError, MetaResult};
+use crate::loaders::{LWJGL3_UID, lwjgl_uid};
 use crate::maven::MavenCoord;
 use crate::mojang::{
     ArgumentEntry, Arguments, AssetIndexRef, DownloadArtifact, JavaVersionRef, Library,
@@ -248,7 +249,8 @@ impl LaunchProfile {
     pub fn resolve_jvm_args(&self, ctx: &RuleContext) -> Vec<String> {
         let mut args = self.extra_jvm_args.clone();
         if self.jvm_args.is_empty() {
-            args.extend(default_legacy_jvm_args(ctx));
+            let has_lwjgl3 = lwjgl_uid(&self.libraries) == LWJGL3_UID;
+            args.extend(default_legacy_jvm_args(ctx, has_lwjgl3));
         } else {
             args.extend(resolve_argument_entries(&self.jvm_args, ctx));
         }
@@ -375,6 +377,17 @@ mod tests {
             profile.resolve_game_args(&ctx),
             ["--username", "${auth_player_name}", "--tweakClass", "LiteLoaderTweaker"]
         );
+    }
+
+    #[test]
+    fn only_lwjgl_3_runs_on_the_first_thread_of_a_mac() {
+        let mac = RuleContext { os: OsKind::Osx, ..RuleContext::current() };
+        let flag = "-XstartOnFirstThread".to_string();
+        let mut profile = LaunchProfile::from_vanilla(&vanilla(r#""minecraftArguments": """#));
+        assert!(profile.resolve_jvm_args(&mac).contains(&flag));
+        let old = br#"{"libraries": [{"name": "org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209"}]}"#;
+        profile.replace_lwjgl(&ComponentPatch::parse(old).expect("patch"));
+        assert!(!profile.resolve_jvm_args(&mac).contains(&flag));
     }
 
     #[test]

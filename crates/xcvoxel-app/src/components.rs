@@ -201,7 +201,8 @@ impl Launcher {
         version: &str,
     ) -> AppResult<ComponentPatch> {
         let cache = self.paths().cache_dir();
-        let bundle = fetch_loader(self.net(), loader, &inst.mc_version, version, &cache).await?;
+        let bundle =
+            fetch_loader(self.net(), loader, &inst.mc_version, version, &cache, false).await?;
         bundle.map(|bundle| bundle.patch).ok_or_else(|| AppError::NoVersion {
             project: loader.display_name().to_string(),
             target: inst.mc_version.clone(),

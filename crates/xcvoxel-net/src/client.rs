@@ -614,7 +614,9 @@ impl NetClient {
                 });
             }
 
-            if let Some(cas) = self.cas.clone() {
+            // A second copy of anything else would only take space.
+            let cas = self.cas.clone();
+            if let Some(cas) = cas.filter(|_| CasStore::is_shareable(&req.dest, &expected.hex)) {
                 let staged = temp_path
                     .keep()
                     .map_err(|e| NetError::Io { path: req.dest.clone(), source: e.error })?;

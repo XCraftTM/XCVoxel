@@ -13,7 +13,10 @@ const UPLOAD_URL: &str = "https://api.mclo.gs/1/log";
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_LINES: usize = 25_000;
 
+/// `IP` and `BYTE` in a pattern stand for an IPv4 address and one of its numbers.
 static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+    const BYTE: &str = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)";
+    let address = format!(r"{BYTE}(?:\.{BYTE}){{3}}");
     [
         // Session tokens in every form the game prints them.
         (r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]*)?", "***"),
@@ -23,16 +26,28 @@ static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         // Home folders contain the user's name.
         (r"(?i)([a-z]:[\\/]+users[\\/]+)[^\\/\r\n]+", "$1***"),
         (r"(/(?:home|Users)/)[^/\s]+", "$1***"),
-        // IPv4 addresses, but not local ones and not version numbers.
+        // IPv4 addresses look like version numbers, so something else has to give them away: a
+        // port, the words before them, how Java writes them, or a first number versions never have.
+        (r"\bIP(:\d+|/\d+)", "***.***.***.***$1"),
         (
-            r"\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(:\d+|/\d+)",
-            "***.***.***.***$1",
+            r"(?i)((?:connect\w* (?:to|from|with)|address|host\w*|server|\bip)\W{1,3})IP\b",
+            "$1***.***.***.***",
         ),
+        (r"(?m)/IP([^/\w.-]|\.?$)", "/***.***.***.***$1"),
+        (r"\b(?:25[0-5]|2[0-4]\d|1[013-9]\d|12[0-689])(?:\.BYTE){3}\b", "***.***.***.***"),
         (r"(?i)\b(?:[0-9a-f]{1,4}:){5,7}[0-9a-f]{1,4}\b", "***"),
+        // Short IPv6 addresses: public ones, and those of the own network.
+        (
+            r"(?i)\b(?:[23][0-9a-f]{3}|fe[89ab][0-9a-f]|f[cd][0-9a-f]{2})(?::[0-9a-f]{1,4})*::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?",
+            "***",
+        ),
         (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}", "***@***"),
     ]
     .into_iter()
-    .map(|(pattern, replacement)| (Regex::new(pattern).expect("valid regex"), replacement))
+    .map(|(pattern, replacement)| {
+        let pattern = pattern.replace("IP", &address).replace("BYTE", BYTE);
+        (Regex::new(&pattern).expect("valid regex"), replacement)
+    })
     .collect()
 });
 
@@ -113,6 +128,36 @@ mod tests {
         }
         for useful in ["26.4.1.5", "0.16.9", "1.20.1", ":25565", "Steve", r"\AppData"] {
             assert!(clean.contains(useful), "{useful} is missing in: {clean}");
+        }
+    }
+
+    #[test]
+    fn addresses_are_told_from_version_numbers() {
+        for private in [
+            "Connecting to 93.184.216.34, 25565",
+            "Can't resolve address: 93.184.216.34",
+            "java.net.UnknownHostException: play.example.org/93.184.216.34",
+            "Steve[/93.184.216.34] lost connection",
+            "kicked by 203.0.113.9.",
+            "Connecting to 2001:db8::1, 25565",
+            "Connecting to [2a02:8071:b783::17]:25565",
+            "reached fe80::1c2d:3e4f:5a6b:7c8d%12",
+        ] {
+            let clean = scrub_log(private, &[]);
+            assert!(clean.contains("***"), "{clean}");
+            for part in ["184.216", "0.113", "db8", "b783", "::1"] {
+                assert!(!clean.contains(part), "{clean}");
+            }
+        }
+        for useful in [
+            "- create 6.0.4.2",
+            "Forge 14.23.5.2859, MCP 9.42",
+            "Loading libraries/net/neoforged/neoforge/26.4.1.5/neoforge-26.4.1.5.jar",
+            "Bound to 127.0.0.1 at 12:34:56",
+            "java.lang.NoSuchMethodError: net.Feed::add",
+            "Abc::def 2024:12:31",
+        ] {
+            assert_eq!(scrub_log(useful, &[]), useful);
         }
     }
 

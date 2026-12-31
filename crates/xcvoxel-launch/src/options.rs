@@ -8,12 +8,18 @@ use crate::error::{LaunchError, LaunchResult};
 const GRAPHICS_OPTION_KEY: &str = "preferredGraphicsBackend";
 
 /// Apply the per-instance Vulkan/OpenGL graphics preference to `minecraft/options.txt`
-/// for Minecraft 26.x+ releases without modifying any other user setting.
+/// for Minecraft 26.x+ releases without modifying any other user setting. `Auto` leaves the
+/// choice to the game, where the player can change it.
 pub fn apply_graphics_backend_option(
     game_dir: &Path,
     mc_version: &str,
     backend: GraphicsBackend,
 ) -> LaunchResult<()> {
+    let desired_value = match backend {
+        GraphicsBackend::Auto => return Ok(()),
+        GraphicsBackend::Vulkan => "\"vulkan\"",
+        GraphicsBackend::OpenGl => "\"opengl\"",
+    };
     let supports_vulkan =
         mc_version.parse::<McVersion>().map(|v| v.supports_vulkan_backend()).unwrap_or(false);
     if !supports_vulkan {
@@ -21,42 +27,16 @@ pub fn apply_graphics_backend_option(
     }
 
     let options_path = game_dir.join("options.txt");
-    let desired_value = match backend {
-        GraphicsBackend::Auto => "\"default\"",
-        GraphicsBackend::Vulkan => "\"vulkan\"",
-        GraphicsBackend::OpenGl => "\"opengl\"",
+    let wanted = format!("{GRAPHICS_OPTION_KEY}:{desired_value}");
+    let existing = match fs::read_to_string(&options_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        read => read.map_err(LaunchError::io(&options_path))?,
     };
-
-    if !options_path.exists() {
-        if backend == GraphicsBackend::Auto {
-            return Ok(());
-        }
-        let line = format!("{GRAPHICS_OPTION_KEY}:{desired_value}\n");
-        write_file_atomic(&options_path, line.as_bytes())?;
-        return Ok(());
-    }
-
-    let existing = fs::read_to_string(&options_path)
-        .map_err(|source| LaunchError::Io { path: options_path.clone(), source })?;
-
-    let mut found = false;
-    let mut lines: Vec<String> = existing
-        .lines()
-        .map(|line| {
-            if line.starts_with(&format!("{GRAPHICS_OPTION_KEY}:")) {
-                found = true;
-                format!("{GRAPHICS_OPTION_KEY}:{desired_value}")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-
-    if !found {
-        if backend == GraphicsBackend::Auto {
-            return Ok(());
-        }
-        lines.push(format!("{GRAPHICS_OPTION_KEY}:{desired_value}"));
+    let prefix = format!("{GRAPHICS_OPTION_KEY}:");
+    let mut lines: Vec<&str> = existing.lines().collect();
+    match lines.iter_mut().find(|line| line.starts_with(&prefix)) {
+        Some(line) => *line = &wanted,
+        None => lines.push(&wanted),
     }
 
     let mut updated = lines.join("\n");
@@ -86,6 +66,12 @@ mod tests {
         let text2 = fs::read_to_string(&opts).unwrap();
         assert!(text2.contains("preferredGraphicsBackend:\"vulkan\""));
         assert!(!text2.contains("preferredGraphicsBackend:\"opengl\""));
+
+        // The player's own choice in the game.
+        fs::write(&opts, "preferredGraphicsBackend:\"vulkan\"\n").unwrap();
+        apply_graphics_backend_option(tmp.path(), "26.4.1", GraphicsBackend::Auto).unwrap();
+        let kept = fs::read_to_string(&opts).unwrap();
+        assert_eq!(kept, "preferredGraphicsBackend:\"vulkan\"\n");
 
         // Classic 1.21.11 is untouched.
         let tmp_legacy = TempDir::new().expect("legacy tmp");

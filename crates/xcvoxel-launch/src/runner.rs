@@ -409,13 +409,14 @@ pub async fn start_prepared_instance(
 
         let exit_code = status.and_then(exit_code);
         let ended_at = unix_now();
+        // Nobody waits for this command: the game is over, however long it takes. It is started
+        // before anybody hears of that, because the launcher may close then.
         let post_exit = parse_user_command(&prepared.options.commands.post_exit, &variables);
-        if let Some(mut command) = base_command(&post_exit, &prepared) {
-            let result = command.stdout(Stdio::null()).stderr(Stdio::null()).status().await;
-            if let Err(err) = result {
-                let line = format!("{}: {err}", post_exit[0]);
-                let _ = event_tx.send(LaunchEvent::LogLine { stream: LogStream::Launcher, line });
-            }
+        if let Some(mut command) = base_command(&post_exit, &prepared)
+            && let Err(err) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        {
+            let line = format!("{}: {err}", post_exit[0]);
+            let _ = event_tx.send(LaunchEvent::LogLine { stream: LogStream::Launcher, line });
         }
         let crash_hint = if killed {
             None
@@ -487,6 +488,76 @@ mod tests {
         assert!(!preview.contains("SECRET"));
         assert!(!preview.contains("myProxyPass"));
         assert!(!preview.contains("socksPass"));
+    }
+
+    /// A program that ends at once takes the place of Java.
+    #[tokio::test]
+    async fn the_game_is_over_before_the_command_after_it() {
+        let (java, command) = if cfg!(windows) {
+            ("hostname.exe", "ping -n 11 127.0.0.1")
+        } else {
+            ("/bin/echo", "sleep 10")
+        };
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let dir = tmp.path().to_path_buf();
+        let instance = serde_json::json!({
+            "id": "i", "slug": "i", "name": "I", "group_name": "", "sort_order": 0,
+            "mc_version": "1.0", "loader": "vanilla", "loader_version": null,
+            "graphics_backend": "auto", "icon_key": "x", "plate": "", "banner": "",
+            "playtime_secs": 0, "last_played_at": null, "created_at": 0, "updated_at": 0,
+            "pinned": false,
+        });
+        let details = serde_json::json!({
+            "id": "1.0", "type": "release", "mainClass": "Main", "assets": "a",
+            "assetIndex": { "id": "a", "sha1": "", "size": 0, "url": "" },
+            "downloads": { "client": { "sha1": "", "size": 0, "url": "" } },
+        });
+        let mut options = xcvoxel_core::GameOptions::default();
+        options.commands.post_exit = command.into();
+        let prepared = PreparedLaunch {
+            instance: serde_json::from_value(instance).expect("instance"),
+            loader_version: None,
+            instance_dir: dir.clone(),
+            game_dir: dir.clone(),
+            natives_dir: dir.clone(),
+            libraries_dir: dir.clone(),
+            assets_dir: dir.clone(),
+            game_assets_dir: dir,
+            home_dir: None,
+            java: xcvoxel_java::JavaInstallation {
+                path: java.into(),
+                version_string: "21".into(),
+                major: 21,
+                vendor: String::new(),
+                arch: String::new(),
+                managed: false,
+            },
+            profile: xcvoxel_meta::LaunchProfile::from_vanilla(
+                &serde_json::from_value(details).expect("details"),
+            ),
+            classpath: Vec::new(),
+            agent_args: Vec::new(),
+            proxy_args: Vec::new(),
+            secrets: Vec::new(),
+            log_config_arg: None,
+            options,
+            quick_play: None,
+        };
+        let auth = LaunchAuth { username: "A".into(), uuid: "0".into(), access_token: "0".into() };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let _handle = start_prepared_instance(prepared, auth, tx).await.expect("start");
+        let ended = async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    LaunchEvent::Exited { .. } => return true,
+                    LaunchEvent::LogLine { stream: LogStream::Launcher, line } => panic!("{line}"),
+                    _ => {}
+                }
+            }
+            false
+        };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(8), ended).await;
+        assert_eq!(ended, Ok(true));
     }
 
     #[test]

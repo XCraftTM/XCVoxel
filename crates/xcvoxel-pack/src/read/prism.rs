@@ -270,6 +270,7 @@ pub(super) fn read(path: &Path) -> PackResult<PreparedPack> {
         settings,
         icon,
         notices,
+        is_instance: true,
         ..PreparedPack::default()
     })
 }
@@ -300,6 +301,7 @@ fn read_folder(path: &Path) -> PackResult<PreparedPack> {
         overrides,
         link: settings.pack.take(),
         settings,
+        is_instance: true,
         ..PreparedPack::default()
     })
 }

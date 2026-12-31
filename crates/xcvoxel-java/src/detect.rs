@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use xcvoxel_core::LauncherPaths;
@@ -33,6 +35,9 @@ impl JavaInstallation {
         own == arch
     }
 }
+
+/// How long a program may take to say which version of Java it is.
+const PROBE_TIME: Duration = Duration::from_secs(10);
 
 /// File in the folder of a runtime that is not complete yet.
 pub(crate) const UNFINISHED_MARK: &str = ".unfinished";
@@ -98,7 +103,7 @@ pub fn detect_installations(paths: &LauncherPaths) -> Vec<JavaInstallation> {
             .cmp(&a.major)
             .then_with(|| b.managed.cmp(&a.managed))
             .then_with(|| b.is_64_bit().cmp(&a.is_64_bit()))
-            .then_with(|| b.version_string.cmp(&a.version_string))
+            .then_with(|| version_key(&b.version_string).cmp(&version_key(&a.version_string)))
     });
     found
 }
@@ -112,7 +117,13 @@ pub fn select_exact_runtime<'a>(
     installations
         .iter()
         .filter(|j| j.major == required_major && j.is_for(arch))
-        .max_by_key(|j| (j.managed, j.version_string.clone()))
+        .max_by_key(|j| (j.managed, version_key(&j.version_string)))
+}
+
+/// The numbers of a version, because `21.0.10` is newer than `21.0.9`.
+fn version_key(version: &str) -> Vec<u32> {
+    let numbers = version.split(|c: char| !c.is_ascii_digit());
+    numbers.filter_map(|number| number.parse().ok()).collect()
 }
 
 /// Inspect a `java` binary, preferring the fast `<home>/release` file before falling back
@@ -127,13 +138,34 @@ pub fn probe_java_executable(java_bin: &Path, managed: bool) -> Option<JavaInsta
         }
     }
 
-    let output = Command::new(java_bin).arg("-version").output().ok()?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-    parse_java_version_output(&combined, java_bin, managed)
+    let output = output_within(Command::new(java_bin).arg("-version"), PROBE_TIME).ok()?;
+    parse_java_version_output(&output, java_bin, managed)
+}
+
+/// What a program writes, if it ends in time. It writes into a file: other programs it started
+/// could keep a pipe open.
+fn output_within(command: &mut Command, limit: Duration) -> io::Result<String> {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000); // CREATE_NO_WINDOW
+    let mut output = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() > limit {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    output.rewind()?;
+    let mut raw = Vec::new();
+    output.read_to_end(&mut raw)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// Parse `<java_home>/release` key-value metadata without spawning a JVM process.
@@ -359,6 +391,28 @@ OpenJDK 64-Bit Server VM (build 25.412-b08, mixed mode)"#;
         assert_eq!(legacy.major, 8);
         assert_eq!(legacy.vendor, "Eclipse Adoptium");
         assert!(legacy.is_64_bit());
+    }
+
+    #[test]
+    fn versions_are_compared_by_their_numbers() {
+        assert!(version_key("21.0.10") > version_key("21.0.9"));
+        assert!(version_key("1.8.0_412") > version_key("1.8.0_51"));
+        assert!(version_key("21.0.5+11-LTS") > version_key("21.0.5"));
+    }
+
+    #[test]
+    fn programs_that_never_answer_are_ended() {
+        let run = |program: &str, args: &[&str], limit| {
+            output_within(Command::new(program).args(args), Duration::from_millis(limit))
+        };
+        let (shell, option) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+        let answer = run(shell, &[option, "echo out&& echo err 1>&2"], 10_000).expect("answer");
+        assert_eq!(answer.split_whitespace().collect::<Vec<_>>(), ["out", "err"]);
+        let start = Instant::now();
+        let (program, args): (_, &[&str]) =
+            if cfg!(windows) { ("ping", &["-n", "30", "127.0.0.1"]) } else { ("sleep", &["30"]) };
+        assert!(run(program, args, 200).is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

@@ -10,11 +10,12 @@ use xcvoxel_instance::{ContentIndex, ContentKind};
 use xcvoxel_net::{DownloadProgress, verify_file};
 use xcvoxel_pack::{
     DownloadedPack, ExportFormat, ExportOptions, ExportSource, ExportSummary, InstallRequest,
-    InstalledPack, PreparedPack, download_pack, export_instance, prepare_store_pack, read_pack,
-    read_pack_url,
+    InstalledPack, PreparedPack, download_pack, export_instance, has_pack_record,
+    prepare_store_pack, read_pack, read_pack_url, record_installed_pack,
 };
 use xcvoxel_store::{InstanceDirs, LocalFile, ReleaseChannel, Target, Version};
 
+use crate::busy::InstanceGuard;
 use crate::error::{AppError, AppResult, blocking, blocking_while_wanted};
 use crate::instances::{ICON_SIZE, NewInstance};
 use crate::launcher::Launcher;
@@ -26,8 +27,8 @@ pub struct PackOptions {
     /// Empty for the pack's name.
     pub name: String,
     pub group: String,
-    /// Paths of optional files that are not wanted.
-    pub declined: HashSet<String>,
+    /// Paths of optional files that are not wanted. `None` for the pack's own choice.
+    pub declined: Option<HashSet<String>>,
 }
 
 impl Launcher {
@@ -76,8 +77,9 @@ impl Launcher {
             graphics: None,
         })?;
         let folder = self.new_instance_dir(&record)?;
+        let declined = options.declined.unwrap_or_else(|| pack.declined_by_default());
         let (staging, pack) =
-            self.download_pack(&record, pack, options.declined, on_progress).await?;
+            self.download_pack(&record, pack, declined, false, on_progress).await?;
         let launcher = self.clone();
         blocking_while_wanted(move |is_wanted| {
             let _staging = staging;
@@ -110,8 +112,15 @@ impl Launcher {
     {
         let guard = self.hold(id)?;
         let record = self.instance(id)?;
+        if !has_pack_record(&self.instance_dir(&record))
+            && let Err(err) = self.record_installed_pack(&record, guard.clone()).await
+        {
+            // Its files stay then, except for mods the new version brings as well.
+            warn!(%err, "could not find out which files belong to the installed pack");
+        }
+        let declined = pack.declined_by_default();
         let (staging, pack) =
-            self.download_pack(&record, pack, HashSet::new(), on_progress).await?;
+            self.download_pack(&record, pack, declined, true, on_progress).await?;
         let launcher = self.clone();
         blocking_while_wanted(move |is_wanted| {
             let _held = (guard, staging);
@@ -123,11 +132,32 @@ impl Launcher {
         .await
     }
 
+    /// Instances from other launchers do not say which files are the pack's, but the version of the
+    /// pack they have does.
+    async fn record_installed_pack(
+        &self,
+        inst: &InstanceRecord,
+        guard: InstanceGuard,
+    ) -> AppResult<()> {
+        let Some(link) = self.settings(inst)?.pack else { return Ok(()) };
+        let pack =
+            self.prepare_store_pack(&link.store_id, &link.project_id, &link.version_id).await?;
+        let staging = self.staging()?;
+        let (instance, game) = (self.instance_dir(inst), self.game_dir(inst));
+        blocking(move || {
+            let _guard = guard;
+            let dirs = InstanceDirs { instance: &instance, game: &game, staging: staging.path() };
+            Ok(record_installed_pack(dirs, &pack)?)
+        })
+        .await
+    }
+
     async fn download_pack<P>(
         &self,
         record: &InstanceRecord,
         pack: PreparedPack,
         declined: HashSet<String>,
+        is_update: bool,
         on_progress: P,
     ) -> AppResult<(Unfinished, DownloadedPack)>
     where
@@ -139,8 +169,8 @@ impl Launcher {
             game: &self.game_dir(record),
             staging: staging.path(),
         };
-        let request =
-            InstallRequest { net: self.net(), dirs, concurrency: self.concurrency(), declined };
+        let concurrency = self.concurrency();
+        let request = InstallRequest { net: self.net(), dirs, concurrency, declined, is_update };
         let downloaded = download_pack(request, pack, on_progress).await?;
         Ok((staging, downloaded))
     }
