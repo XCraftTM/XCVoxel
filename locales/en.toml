@@ -1453,6 +1453,8 @@ name = "English"
 "notice.in_use" = "Another program still uses some of these files. Close it and try again. Others may be in the recycle bin already."
 "notice.has_links" = "A part of this world is only linked and would be missing in a copy. Move it into the folder of the world first."
 "notice.searching" = "A search for the mod behind a problem is going on in this instance. End it first."
+"notice.running" = "The game of this instance is running. Close it first."
+"notice.busy" = "Something else is changing this instance right now. Try again when it is done."
 "notice.needs_rosetta" = "This version was made for Intel processors and needs Rosetta from Apple. Enter this in the Terminal: softwareupdate --install-rosetta"
 "notice.job_failed" = "That did not work"
 

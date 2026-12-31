@@ -602,7 +602,7 @@ fn render_section(
     if collapsed || is_empty {
         // Nothing in there makes room, so the category itself takes instances in.
         let area = shell.instance_order.area(name.clone(), cx, move |shell, id, _| {
-            shell.state.move_instance(id, &name, None);
+            shell.state.drag_instance(id, &name, None);
         });
         return area.child(section).into_any_element();
     }
@@ -782,6 +782,12 @@ fn tile(
     let run = state.run(&id);
     let running = run.is_some_and(InstanceRunState::is_running);
     let preparing = run.is_some_and(InstanceRunState::is_active) && !running;
+    let elsewhere = state.runs_elsewhere(&id);
+    // How long it has been running, and since when.
+    let since = match run {
+        Some(run) if running => Some((state.running_time(run), run.started_at)),
+        _ => elsewhere.then_some((None, None)),
+    };
     let open_id = id.clone();
     let (marked, is_marking) = (state.marked.contains(&id), !state.marked.is_empty());
 
@@ -832,9 +838,9 @@ fn tile(
                 progress_bar(SharedString::from(format!("tile-progress-{id}")), percent).small(),
             ))
         })
-        .children(run.filter(|run| run.is_running()).map(|run| {
-            let label = state.running_time(run).unwrap_or_else(|| state.t("stage.running"));
-            running_since(&id, label, run, state)
+        .children(since.map(|(time, started_at)| {
+            let label = time.unwrap_or_else(|| state.t("stage.running"));
+            running_since(&id, label, started_at, state)
                 .absolute()
                 .left(u(10.0))
                 .bottom(u(10.0))
@@ -844,7 +850,7 @@ fn tile(
                 .bg(p.bg_void.alpha(0.8))
                 .text_size(u(12.5))
         }))
-        .when(!preparing, |el| {
+        .when(!preparing && !elsewhere, |el| {
             el.child(
                 div()
                     .absolute()
@@ -927,11 +933,13 @@ fn row(state: &LauncherState, inst: &InstanceRecord, cx: &mut Context<XcVoxelShe
     let run = state.run(&id);
     let running = run.is_some_and(InstanceRunState::is_running);
     let preparing = run.is_some_and(InstanceRunState::is_active) && !running;
+    let elsewhere = state.runs_elsewhere(&id);
     let open_id = id.clone();
     let marked = state.marked.contains(&id);
     let last_played = div().id(SharedString::from(format!("played-{id}")));
     let last_played = match (run.filter(|run| run.is_running()), inst.last_played_at) {
-        (Some(run), _) => running_since(&id, state.running_label(run), run, state),
+        (Some(run), _) => running_since(&id, state.running_label(run), run.started_at, state),
+        (None, _) if elsewhere => running_since(&id, state.t("stage.running"), None, state),
         (None, Some(at)) => exact_time(last_played.child(state.relative_time(at)), at, state),
         (None, None) => last_played.child(state.t("library.never_played")),
     };
@@ -980,7 +988,7 @@ fn row(state: &LauncherState, inst: &InstanceRecord, cx: &mut Context<XcVoxelShe
         } else {
             div()
                 .when(!running, |el| el.invisible().group_hover(group.clone(), |s| s.visible()))
-                .child(quick_play(state, inst, cx))
+                .when(!elsewhere, |el| el.child(quick_play(state, inst, cx)))
                 .into_any_element()
         })
         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {

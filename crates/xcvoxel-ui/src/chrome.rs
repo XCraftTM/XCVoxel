@@ -20,6 +20,7 @@ use crate::components::{
     icon_surface, menu_width, pressable, small_icon, u,
 };
 use crate::dialogs;
+use crate::main_window::Closing;
 use crate::motion;
 use crate::shell::XcVoxelShell;
 use crate::state::{ActiveTask, Browse, InstanceTab, LauncherState, Page, SettingsSection};
@@ -98,7 +99,7 @@ pub fn bare_title_bar(
 
 fn window_bar(cx: &mut Context<XcVoxelShell>) -> TitleBar {
     let close = cx.listener(|this, _, window, cx| {
-        if this.may_close(window, cx) {
+        if this.may_close(Closing::Closed, window, cx) {
             window.remove_window();
         }
     });
@@ -346,7 +347,8 @@ pub fn rail(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> impl IntoEl
                     | Page::Project(Browse { instance: Some(open), .. }, _)
                     if *open == id
             );
-            let running = state.run(&id).is_some_and(|run| run.is_running());
+            let running =
+                state.run(&id).is_some_and(|run| run.is_running()) || state.runs_elsewhere(&id);
             let name = SharedString::from(inst.name.clone());
             let menu = instance_menu(&cx.entity(), &id);
             let pin = pressable(SharedString::from(format!("pin-{id}")), name.clone(), p)

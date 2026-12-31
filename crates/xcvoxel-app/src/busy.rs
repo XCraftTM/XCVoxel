@@ -4,6 +4,7 @@
 //! while files change, `<id>` while a game is being prepared or runs. A game goes on when the
 //! program that started it ends, so `<id>.game` also says which process it is.
 
+use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use xcvoxel_core::write_file_atomic;
 
-use crate::error::{AppError, AppResult, blocking_while_wanted};
+use crate::error::{AppError, AppResult, blocking, blocking_while_wanted};
 use crate::launcher::{Launcher, lock};
 
 /// Keeps others from changing or starting an instance. Work on other threads goes on after it was
@@ -34,6 +35,15 @@ impl Drop for Held {
         self.file = None;
         lock(&self.launcher.inner.changing).remove(&self.id);
     }
+}
+
+/// Ids of the instances that other programs use at the moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsedElsewhere {
+    /// Their games are being prepared or running.
+    pub active: HashSet<String>,
+    /// Their files are being changed.
+    pub changing: HashSet<String>,
 }
 
 /// The process of a game. Numbers of processes are used again, so its start counts too.
@@ -95,6 +105,27 @@ impl Launcher {
     /// Whether any program works with any instance.
     pub fn is_any_busy(&self) -> AppResult<bool> {
         Ok(self.instances()?.iter().any(|inst| self.is_active(&inst.id) || self.is_held(&inst.id)))
+    }
+
+    /// Instances that are used, but not by this program.
+    pub async fn used_elsewhere(&self) -> AppResult<UsedElsewhere> {
+        let launcher = self.clone();
+        blocking(move || {
+            let mut used = UsedElsewhere::default();
+            for inst in launcher.instances()? {
+                if launcher.is_active(&inst.id)
+                    && !lock(&launcher.inner.games).contains_key(&inst.id)
+                {
+                    used.active.insert(inst.id.clone());
+                }
+                if launcher.is_held(&inst.id) && !lock(&launcher.inner.changing).contains(&inst.id)
+                {
+                    used.changing.insert(inst.id);
+                }
+            }
+            Ok(used)
+        })
+        .await
     }
 
     /// Like [`Self::hold`], but does not look for a running game.
@@ -238,6 +269,20 @@ mod tests {
         assert!(assistant.is_held("one"), "a thread still works");
         drop(clone);
         assistant.hold("one").expect("free again");
+    }
+
+    #[tokio::test]
+    async fn only_what_others_use_counts_as_used_elsewhere() {
+        let (_folder, [window, assistant]) = two_programs();
+        let new = || crate::instances::tests::fabric("Test");
+        let [one, two] = [(); 2].map(|()| window.create_instance(new()).expect("create").id);
+        let _guard = window.hold(&one).expect("free");
+        let _mark = window.take_mark(&two).expect("free");
+        let used = assistant.used_elsewhere().await.expect("look");
+        assert_eq!(used.changing, HashSet::from([one.clone()]));
+        assert_eq!(used.active, HashSet::from([two]));
+        let used = window.used_elsewhere().await.expect("look");
+        assert!(used.changing.is_empty(), "this program does it itself");
     }
 
     #[test]

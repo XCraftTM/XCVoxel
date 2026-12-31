@@ -1453,6 +1453,8 @@ name = "Deutsch"
 "notice.in_use" = "Ein anderes Programm benutzt einige dieser Dateien noch. Schließe es und versuche es noch einmal. Andere sind vielleicht schon im Papierkorb."
 "notice.has_links" = "Ein Teil dieser Welt ist nur verknüpft und würde in einer Kopie fehlen. Verschiebe ihn zuerst in den Ordner der Welt."
 "notice.searching" = "In dieser Instanz läuft gerade die Suche nach der Mod hinter einem Problem. Beende sie zuerst."
+"notice.running" = "Das Spiel dieser Instanz läuft gerade. Beende es zuerst."
+"notice.busy" = "Diese Instanz wird gerade schon geändert. Versuche es danach noch einmal."
 "notice.needs_rosetta" = "Diese Version ist für Intel-Prozessoren gemacht und braucht Rosetta von Apple. Gib im Terminal ein: softwareupdate --install-rosetta"
 "notice.job_failed" = "Das hat nicht geklappt"
 

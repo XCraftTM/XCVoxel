@@ -15,7 +15,7 @@ use crate::launcher::Launcher;
 const CLEAN_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Bytes that can be freed without losing anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Removable {
     /// Downloaded files that no instance uses any more.
     pub unused_files: u64,

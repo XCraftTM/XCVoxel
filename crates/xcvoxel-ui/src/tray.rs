@@ -7,7 +7,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use xcvoxel_core::TrayMode;
 
-use crate::main_window;
+use crate::main_window::{self, Closing};
 
 const TRAY_PNG: &[u8] = include_bytes!("../../../packaging/icons/32x32.png");
 
@@ -143,7 +143,7 @@ fn build_snapshot(cx: &App) -> Option<TraySnapshot> {
 
     let mut pinned = Vec::new();
     for inst in state.pinned_instances() {
-        if running.iter().all(|(id, ..)| *id != inst.id) {
+        if !state.is_active(&inst.id) {
             let label = state.tf("tray.play_entry", &[("name", &inst.name)]).to_string();
             pinned.push((inst.id.clone(), label));
         }
@@ -202,12 +202,12 @@ fn handle_command(cmd: TrayCommand, cx: &mut App) {
         TrayCommand::Menu(id) => {
             if id == ACTION_SHOW_HIDE {
                 if main_window::is_open(cx) {
-                    main_window::hide(cx);
+                    main_window::hide(Closing::Hidden, cx);
                 } else {
                     main_window::show(cx);
                 }
             } else if id == ACTION_QUIT {
-                main_window::quit_from_tray(cx);
+                main_window::quit(cx);
             } else if let Some(inst_id) = id.strip_prefix(PREFIX_PLAY) {
                 let inst_id = inst_id.to_string();
                 if let Some(shell) = main_window::shell(cx) {

@@ -39,7 +39,7 @@ mod unfinished;
 mod worlds;
 
 pub use assistants::{Assistant, mcp_entry};
-pub use busy::InstanceGuard;
+pub use busy::{InstanceGuard, UsedElsewhere};
 pub use command_line::{command_line, in_terminals, set_in_terminals};
 pub use components::{Part, part_of};
 pub use content::{DropImportReport, DroppedItem, classify_drop};
@@ -47,7 +47,7 @@ pub use culprit::{CulpritSearch, CulpritStep};
 pub use deletion::Deletion;
 pub use device_sync::DeviceSyncRun;
 pub use diagnosis::{Change, Diagnosis, Fact, LogToRead, ModChange, Reason, Suspect};
-pub use error::{AppError, AppResult, IN_USE, SEARCHING};
+pub use error::{AppError, AppResult, BUSY, IN_USE, RUNNING, SEARCHING};
 pub use game_pictures::GamePicture;
 pub use games::LaunchRequest;
 pub use instances::{DuplicateGroup, DuplicateOptions, NewInstance, duplicate_entries};
