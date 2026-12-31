@@ -12,7 +12,9 @@ use xcvoxel_net::{HashAlgorithm, hash_bytes};
 
 use crate::error::{InstanceError, InstanceResult};
 use crate::index::{ContentIndex, TrackedFile, enabled_name};
-use crate::mod_meta::{DependencyKind, ModMetadata, PackMetadata, inspect_mod, inspect_pack};
+use crate::mod_meta::{
+    DependencyKind, ModMetadata, PackMetadata, descriptions, for_loader, inspect_pack,
+};
 use crate::pack_format::{self, Formats};
 
 pub const DISABLED_SUFFIX: &str = ".disabled";
@@ -81,6 +83,7 @@ pub struct ContentItem {
     pub size: u64,
     /// Last modification time as Unix seconds (0 if unavailable).
     pub modified: i64,
+    /// What the file says to the mod loader of the instance.
     pub meta: Option<ModMetadata>,
     pub pack: Option<PackMetadata>,
     /// Icon copied out of the archive.
@@ -211,7 +214,8 @@ impl ContentItem {
 struct Inspected {
     size: u64,
     modified: Option<SystemTime>,
-    meta: Option<ModMetadata>,
+    /// One for each mod loader.
+    metas: Vec<ModMetadata>,
     pack: Option<PackMetadata>,
     icon: Option<PathBuf>,
 }
@@ -233,8 +237,10 @@ impl ContentScanner {
         instance_dir: &Path,
         game_dir: &Path,
         kind: ContentKind,
+        loader: LoaderKind,
     ) -> Vec<ContentItem> {
-        self.scan_dir(&game_dir.join(kind.dir_name()), kind, &ContentIndex::new(instance_dir))
+        let index = ContentIndex::new(instance_dir);
+        self.scan_dir(&game_dir.join(kind.dir_name()), kind, loader, &index)
     }
 
     /// Scan any folder, for example the data packs of one world.
@@ -242,6 +248,7 @@ impl ContentScanner {
         &self,
         dir: &Path,
         kind: ContentKind,
+        loader: LoaderKind,
         index: &ContentIndex,
     ) -> Vec<ContentItem> {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -255,13 +262,19 @@ impl ContentScanner {
             .collect();
 
         let mut items = in_parallel(&paths, |part| {
-            part.iter().filter_map(|path| self.item(path, kind, index)).collect()
+            part.iter().filter_map(|path| self.item(path, kind, loader, index)).collect()
         });
         items.sort_by_cached_key(|item| (item.title().to_lowercase(), item.file_name.clone()));
         items
     }
 
-    fn item(&self, path: &Path, kind: ContentKind, index: &ContentIndex) -> Option<ContentItem> {
+    fn item(
+        &self,
+        path: &Path,
+        kind: ContentKind,
+        loader: LoaderKind,
+        index: &ContentIndex,
+    ) -> Option<ContentItem> {
         let file_name = path.file_name()?.to_string_lossy().into_owned();
         let stat = fs::metadata(path).ok()?;
         let modified = stat.modified().ok();
@@ -289,7 +302,7 @@ impl ContentScanner {
             path: path.to_path_buf(),
             size: stat.len(),
             modified: modified_secs,
-            meta: info.meta,
+            meta: for_loader(&info.metas, loader).cloned(),
             pack: info.pack,
             icon: info.icon,
             tracked: index.get(kind, &file_name),
@@ -304,18 +317,18 @@ impl ContentScanner {
         size: u64,
         modified: Option<SystemTime>,
     ) -> Inspected {
-        let (mut meta, mut pack) = (None, None);
+        let (mut metas, mut pack) = (Vec::new(), None);
         if kind == ContentKind::Mod {
-            meta = inspect_mod(path).ok().flatten();
+            metas = descriptions(path).unwrap_or_default();
         } else {
             pack = inspect_pack(path).ok().flatten();
         }
-        let entry = meta
-            .as_ref()
+        let entry = metas
+            .first()
             .and_then(|meta| meta.icon.as_deref())
             .or_else(|| pack.as_ref().and_then(|pack| pack.icon.as_deref()));
         let icon = entry.and_then(|entry| self.store_icon(path, entry));
-        Inspected { size, modified, meta, pack, icon }
+        Inspected { size, modified, metas, pack, icon }
     }
 
     /// Save a small PNG of an icon. The name is the hash of the source, so equal icons share it.
@@ -642,6 +655,7 @@ mod tests {
             tmp.path(),
             &tmp.path().join("minecraft"),
             ContentKind::Mod,
+            LoaderKind::Fabric,
         )
     }
 
