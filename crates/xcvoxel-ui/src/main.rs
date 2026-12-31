@@ -18,6 +18,7 @@ mod rich_text;
 mod shell;
 mod skeleton;
 mod smooth_scroll;
+mod start_failure;
 mod state;
 mod theme_bridge;
 mod tray;
@@ -36,7 +37,7 @@ use xcvoxel_app::{AppResult, Launcher, Restart, StartRequest, display_version};
 use xcvoxel_core::LauncherPaths;
 
 use crate::assets::{XcVoxelAssets, register_fonts};
-use crate::state::LauncherState;
+use crate::state::{LauncherState, NoticeKind};
 use crate::theme_bridge::apply_theme;
 
 /// Close after some milliseconds, to check in scripts that the launcher starts.
@@ -76,6 +77,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(%err, "could not start");
+            // Nobody would close the window for a script.
+            if smoke_exit().is_none() {
+                start_failure::show(&err);
+            }
             ExitCode::FAILURE
         }
     }
@@ -108,6 +113,10 @@ fn run(start: Instant) -> AppResult<()> {
 
     let launcher = Launcher::open(paths)?;
     let mut state = LauncherState::new(launcher.clone())?;
+    if launcher.config_was_unreadable() {
+        let title = state.t("start.config_reset");
+        state.notify(NoticeKind::Error, title, Some(state.t("start.config_reset_body").into()));
+    }
     state.notice_update(&display_version());
     let active_theme = state.active_theme();
     info!(

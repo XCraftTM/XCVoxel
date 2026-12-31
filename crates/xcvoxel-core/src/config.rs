@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
+use tracing::warn;
 
 use crate::error::{CoreError, CoreResult};
 use crate::model::GraphicsBackend;
@@ -510,11 +513,14 @@ impl LauncherConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(path)
-            .map_err(|source| CoreError::Io { path: path.to_path_buf(), source })?;
-        let mut config: Self = toml::from_str(&raw).map_err(CoreError::toml(path))?;
+        let raw =
+            fs::read(path).map_err(|source| CoreError::Io { path: path.to_path_buf(), source })?;
+        let table: Table = String::from_utf8_lossy(&raw).parse().map_err(CoreError::toml(path))?;
+        let mut config: Self = read_leniently(table.clone()).map_err(CoreError::toml(path))?;
         // The first versions kept this outside of `game`.
-        if let Ok(old) = toml::from_str::<OldMemory>(&raw) {
+        if !table.contains_key("game")
+            && let Ok(old) = table.try_into::<OldMemory>()
+        {
             config.game.memory = MemoryOptions::up_to(old.default_max_memory_mb);
         }
         Ok(config)
@@ -522,8 +528,58 @@ impl LauncherConfig {
 
     /// Persist configuration atomically as human-readable TOML.
     pub fn save(&self, path: &Path) -> CoreResult<()> {
-        let encoded = toml::to_string_pretty(self)?;
-        write_file_atomic(path, encoded.as_bytes())
+        save_toml(path, self)
+    }
+}
+
+/// Read settings without the values this version does not understand. All fields need a default.
+fn read_leniently<T: DeserializeOwned>(mut table: Table) -> Result<T, toml::de::Error> {
+    table.clone().try_into().or_else(|_| {
+        drop_unreadable(&mut table, &|part| part.try_into::<T>().is_ok());
+        table.try_into()
+    })
+}
+
+fn drop_unreadable(table: &mut Table, is_readable: &dyn Fn(Table) -> bool) {
+    table.retain(|key, value| {
+        let is_readable = |value| is_readable(Table::from_iter([(key.to_string(), value)]));
+        if let Value::Table(inner) = value {
+            drop_unreadable(inner, &|inner| is_readable(Value::Table(inner)));
+        }
+        let keep = is_readable(value.clone());
+        if !keep {
+            warn!(key, %value, "left out a setting this version does not understand");
+        }
+        keep
+    });
+}
+
+/// Write settings atomically. What the file has beyond them comes from a newer version and stays.
+pub fn save_toml<T: Serialize + DeserializeOwned>(path: &Path, settings: &T) -> CoreResult<()> {
+    let mut table = Table::try_from(settings)?;
+    let old = fs::read_to_string(path).ok().and_then(|raw| raw.parse::<Table>().ok());
+    if let Some(old) = old
+        && let Ok(understood) = read_leniently::<T>(old.clone())
+    {
+        keep_unknown(&mut table, old, &Table::try_from(understood)?);
+    }
+    write_file_atomic(path, toml::to_string_pretty(&table)?.as_bytes())
+}
+
+/// Add the keys of `old` that are missing in `understood`, which is what this version read of it.
+fn keep_unknown(table: &mut Table, old: Table, understood: &Table) {
+    for (key, value) in old {
+        match (value, understood.get(&key)) {
+            (value, None) => {
+                table.entry(key).or_insert(value);
+            }
+            (Value::Table(old), Some(Value::Table(understood))) => {
+                if let Some(Value::Table(table)) = table.get_mut(&key) {
+                    keep_unknown(table, old, understood);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -563,6 +619,58 @@ mod tests {
         fs::write(&path, "default_max_memory_mb = 8192\ndefault_jvm_args = \"\"").expect("old");
         let old = LauncherConfig::load_or_default(&path).expect("old");
         assert_eq!(old.game.memory.max_mb, 8192);
+
+        // The old value stays in the file, but must not come back.
+        let changed = LauncherConfig {
+            game: GameOptions { memory: MemoryOptions::up_to(2048), ..old.game.clone() },
+            ..old
+        };
+        changed.save(&path).expect("save");
+        assert_eq!(LauncherConfig::load_or_default(&path).expect("changed"), changed);
+    }
+
+    #[test]
+    fn values_of_a_newer_version_fall_back_to_the_default() {
+        let tmp = TempDir::new().expect("temp dir");
+        let path = tmp.path().join("config.toml");
+        let raw = "theme_id = \"abyss-oled\"\nmotion = \"wobbly\"\nmax_concurrent_downloads = 999\n\
+                   [proxy]\nkind = \"telepathy\"\nport = 3128\n\
+                   [discover.layouts]\nmod = \"list\"\nshader = \"spiral\"\n";
+        fs::write(&path, raw).expect("write");
+        let config = LauncherConfig::load_or_default(&path).expect("load");
+        assert_eq!((config.theme_id.as_str(), config.motion), ("abyss-oled", Motion::Full));
+        assert_eq!(config.max_concurrent_downloads, 32);
+        assert_eq!((config.proxy.kind, config.proxy.port), (ProxyKind::System, 3128));
+        let layouts = BTreeMap::from([("mod".to_string(), LibraryLayout::List)]);
+        assert_eq!(config.discover.layouts, layouts);
+
+        fs::write(&path, "theme_id = ").expect("write");
+        let broken = LauncherConfig::load_or_default(&path);
+        assert!(matches!(broken, Err(CoreError::TomlParse { .. })));
+    }
+
+    #[test]
+    fn saving_keeps_what_a_newer_version_wrote() {
+        let tmp = TempDir::new().expect("temp dir");
+        let path = tmp.path().join("config.toml");
+        let mut config = LauncherConfig {
+            java_paths: BTreeMap::from([("21".into(), "java".into())]),
+            ..Default::default()
+        };
+        config.save(&path).expect("save");
+        let raw = fs::read_to_string(&path).expect("read");
+        let raw = raw.replace("[window]", "[window]\nshade = 3").replace("\"full\"", "\"wobbly\"");
+        fs::write(&path, format!("hologram = true\n{raw}\n[teleport]\nspeed = 9\n"))
+            .expect("write");
+
+        config.java_paths.clear();
+        config.window.maximized = true;
+        config.save(&path).expect("save");
+        assert_eq!(LauncherConfig::load_or_default(&path).expect("load"), config);
+        let raw: Table = fs::read_to_string(&path).expect("read").parse().expect("toml");
+        assert_eq!(raw["hologram"].as_bool(), Some(true));
+        assert_eq!(raw["window"]["shade"].as_integer(), Some(3));
+        assert_eq!(raw["teleport"]["speed"].as_integer(), Some(9));
     }
 
     #[test]

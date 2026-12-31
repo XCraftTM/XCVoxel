@@ -8,19 +8,8 @@ use xcvoxel_core::{
 };
 
 use crate::error::{DbError, DbResult};
+use crate::http_cache::HttpCache;
 use crate::migrations::run_migrations;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpCacheEntry {
-    pub url: String,
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-    pub body: Vec<u8>,
-    pub fetched_at: i64,
-    pub expires_at: i64,
-    /// When the answer may be deleted. `None` keeps it, because it is needed to play offline.
-    pub delete_after: Option<i64>,
-}
 
 /// Embedded SQLite database wrapper for XCVoxel launcher state.
 pub struct Database {
@@ -53,6 +42,29 @@ impl Database {
     /// A number that changes when another program, or another connection, writes to the database.
     pub fn changes_elsewhere(&self) -> DbResult<i64> {
         Ok(self.conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// Older versions kept answers of servers in here. Those needed to play offline move into the
+    /// cache, the others are asked for again.
+    pub fn move_cache(&self, cache: &Path) -> DbResult<()> {
+        let has_answers = "SELECT EXISTS (SELECT 1 FROM http_cache)";
+        if !self.conn.query_row(has_answers, [], |row| row.get::<_, bool>(0))? {
+            return Ok(());
+        }
+        HttpCache::open(cache)?;
+        self.conn.execute("ATTACH ?1 AS cache", [cache.to_string_lossy()])?;
+        let moved = self.conn.execute_batch(
+            "INSERT OR IGNORE INTO cache.http_cache
+                 (url, etag, last_modified, body, fetched_at, expires_at, delete_after)
+             SELECT url, etag, last_modified, body, fetched_at, expires_at, delete_after
+                 FROM main.http_cache WHERE delete_after IS NULL;
+             DELETE FROM main.http_cache;",
+        );
+        self.conn.execute_batch("DETACH cache")?;
+        moved?;
+        // Only gives space back, so it does not matter if another program is in the way.
+        let _ = self.conn.execute_batch("VACUUM main");
+        Ok(())
     }
 
     /// Seed built-in modular content stores on first run without overwriting user edits.
@@ -517,77 +529,6 @@ impl Database {
         let changed = self.conn.execute("DELETE FROM stores WHERE id = ?1", params![id])?;
         Ok(changed > 0)
     }
-
-    // -------------------------------------------------------------------------
-    // HTTP Cache
-    // -------------------------------------------------------------------------
-
-    pub fn get_cache(&self, url: &str) -> DbResult<Option<HttpCacheEntry>> {
-        self.conn
-            .query_row(
-                "SELECT url, etag, last_modified, body, fetched_at, expires_at, delete_after
-                 FROM http_cache WHERE url = ?1",
-                params![url],
-                |row| {
-                    Ok(HttpCacheEntry {
-                        url: row.get(0)?,
-                        etag: row.get(1)?,
-                        last_modified: row.get(2)?,
-                        body: row.get(3)?,
-                        fetched_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        delete_after: row.get(6)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(DbError::from)
-    }
-
-    pub fn put_cache(&self, entry: &HttpCacheEntry) -> DbResult<()> {
-        self.conn.execute(
-            "INSERT INTO http_cache
-                (url, etag, last_modified, body, fetched_at, expires_at, delete_after)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(url) DO UPDATE SET
-                etag = excluded.etag,
-                last_modified = excluded.last_modified,
-                body = excluded.body,
-                fetched_at = excluded.fetched_at,
-                expires_at = excluded.expires_at,
-                delete_after = excluded.delete_after",
-            params![
-                entry.url,
-                entry.etag,
-                entry.last_modified,
-                entry.body,
-                entry.fetched_at,
-                entry.expires_at,
-                entry.delete_after,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Delete answers nobody needs any more. Returns how many.
-    pub fn prune_cache(&self, now_unix: i64) -> DbResult<usize> {
-        let delete = "DELETE FROM http_cache WHERE delete_after < ?1";
-        Ok(self.conn.execute(delete, params![now_unix])?)
-    }
-
-    /// Size of the answers that [`Self::clear_cache`] deletes.
-    pub fn cache_size(&self) -> DbResult<u64> {
-        let size = "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM http_cache
-             WHERE delete_after IS NOT NULL";
-        let bytes: i64 = self.conn.query_row(size, [], |row| row.get(0))?;
-        Ok(bytes.unsigned_abs())
-    }
-
-    /// Delete everything but what is needed to play, and give its space back.
-    pub fn clear_cache(&self) -> DbResult<()> {
-        self.prune_cache(i64::MAX)?;
-        Ok(self.conn.execute_batch("VACUUM")?)
-    }
 }
 
 fn normalize_group_name(name: &str) -> String {
@@ -782,54 +723,34 @@ mod tests {
     }
 
     #[test]
-    fn http_cache_stores_and_prunes_entries() {
-        let db = Database::open_in_memory().expect("in-memory db");
-        for (url, delete_after) in [("search", Some(200)), ("version", None)] {
-            db.put_cache(&HttpCacheEntry {
-                url: url.into(),
-                etag: Some("\"abc\"".into()),
-                last_modified: None,
-                body: b"{}".to_vec(),
-                fetched_at: 50,
-                expires_at: 100,
-                delete_after,
-            })
-            .expect("put cache");
-        }
-
-        assert_eq!(db.prune_cache(150).unwrap(), 0);
-        assert!(db.get_cache("search").unwrap().is_some());
-        assert_eq!(db.prune_cache(250).unwrap(), 1);
-        assert!(db.get_cache("search").unwrap().is_none());
-        assert!(db.get_cache("version").unwrap().is_some());
+    fn data_of_a_newer_version_is_refused() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let path = tmp.path().join("launcher.db");
+        let db = Database::open(&path).expect("open");
+        let newer = "INSERT INTO schema_migrations (version, name) VALUES (9999, 'future')";
+        db.conn.execute(newer, []).expect("newer");
+        drop(db);
+        assert!(matches!(Database::open(&path), Err(DbError::Newer)));
     }
 
     #[test]
-    fn clearing_the_cache_leaves_what_is_needed_to_play() {
+    fn answers_needed_to_play_move_into_the_cache() {
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let path = tmp.path().join("test.db");
-        // The launcher and its downloads have a connection each.
-        let (db, _other) = (Database::open(&path).expect("db"), Database::open(&path).expect("db"));
-        for (url, delete_after) in [("search", Some(200)), ("version", None)] {
-            let body = vec![b' '; 1_000_000];
-            let url = url.to_string();
-            let (etag, last_modified) = (None, None);
-            db.put_cache(&HttpCacheEntry {
-                url,
-                etag,
-                last_modified,
-                body,
-                fetched_at: 50,
-                expires_at: 100,
-                delete_after,
-            })
-            .expect("put cache");
+        let cache = tmp.path().join("cache/http.db");
+        let db = Database::open(&tmp.path().join("launcher.db")).expect("open");
+        db.conn
+            .execute_batch(
+                "INSERT INTO http_cache (url, body, fetched_at, expires_at, delete_after)
+                 VALUES ('version', x'01', 1, 2, NULL), ('search', x'02', 1, 2, 3)",
+            )
+            .expect("old answers");
+        for _ in 0..2 {
+            db.move_cache(&cache).expect("move");
+            let cache = HttpCache::open(&cache).expect("cache");
+            assert_eq!(cache.get("version").expect("get").expect("entry").body, [1]);
+            assert!(cache.get("search").expect("get").is_none());
         }
-        assert_eq!(db.cache_size().unwrap(), 1_000_000);
-        db.clear_cache().expect("clear");
-        assert_eq!(db.cache_size().unwrap(), 0);
-        assert!(db.get_cache("version").unwrap().is_some());
-        drop((db, _other));
-        assert!(std::fs::metadata(&path).unwrap().len() < 1_500_000);
+        let left = "SELECT COUNT(*) FROM http_cache";
+        assert_eq!(db.conn.query_row(left, [], |row| row.get::<_, i64>(0)).expect("count"), 0);
     }
 }
