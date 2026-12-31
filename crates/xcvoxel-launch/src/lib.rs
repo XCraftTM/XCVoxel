@@ -26,8 +26,7 @@ pub use runner::{
     LaunchEvent, LogStream, RunningInstanceHandle, build_command_args, start_prepared_instance,
 };
 pub use sync::{
-    SyncReport, install_dev_build, pull_profile, pull_shared_files, push_profile,
-    push_shared_files, seed_profile_from_instance,
+    SyncReport, install_dev_build, pull_profile, push_profile, seed_profile_from_instance,
 };
 pub use system::free_memory_mb;
 pub use trace::{Exception, Frame, Trace, last_exception};

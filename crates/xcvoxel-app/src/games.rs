@@ -12,8 +12,9 @@ use tracing::warn;
 use xcvoxel_auth::AuthError;
 use xcvoxel_core::{InstanceRecord, LoaderKind};
 use xcvoxel_launch::{
-    LaunchEvent, PrepareConfig, PreparedLaunch, QuickPlay, RunningInstanceHandle, client_file,
-    install_dev_build, prepare_instance, pull_profile, push_profile, start_prepared_instance,
+    LaunchEvent, LogStream, PrepareConfig, PreparedLaunch, QuickPlay, RunningInstanceHandle,
+    client_file, install_dev_build, prepare_instance, pull_profile, push_profile,
+    start_prepared_instance,
 };
 use xcvoxel_net::DownloadProgress;
 
@@ -175,8 +176,12 @@ impl Launcher {
                             Ok(push_profile(&profile_dir, &instance_dir, &game_dir, &profile)?)
                         })
                         .await;
-                        if let Err(err) = pushed {
-                            warn!(%err, "could not share the game's settings");
+                        match pushed {
+                            Ok(report) if report.problems.is_empty() => {}
+                            Ok(report) => {
+                                warn!(problems = ?report.problems, "could not share all settings");
+                            }
+                            Err(err) => warn!(%err, "could not share the game's settings"),
                         }
                     }
                     let crashed =
@@ -255,16 +260,25 @@ impl Launcher {
         let is_modded = inst.loader != LoaderKind::Vanilla;
         let use_hardlinks = self.config().use_hardlinks;
         let project = settings.dev_project.clone();
+        let tell = on_event.clone();
         blocking(move || {
             if let Some((profile_dir, profile)) = sync_target {
-                pull_profile(
+                let pulled = pull_profile(
                     &profile_dir,
                     &instance_dir,
                     &game_dir,
                     &profile,
                     is_modded,
                     use_hardlinks,
-                )?;
+                );
+                // The game is worth more than its shared settings.
+                let problems =
+                    pulled.map_or_else(|err| vec![err.to_string()], |report| report.problems);
+                for problem in problems {
+                    warn!(problem, "could not take over shared settings");
+                    let line = format!("Some shared settings could not be used: {problem}");
+                    tell(LaunchEvent::LogLine { stream: LogStream::Launcher, line });
+                }
             }
             if let Some(project) = project {
                 install_dev_build(&project, &game_dir)?;
