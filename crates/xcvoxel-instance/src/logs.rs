@@ -1,7 +1,7 @@
 //! Log files and crash reports of a game folder.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -11,7 +11,7 @@ use xcvoxel_core::CoreError;
 use crate::error::InstanceResult;
 
 /// Enough for any log a person reads. Mod loops can write gigabytes.
-const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_LOG_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogFile {
@@ -44,16 +44,46 @@ pub fn list_logs(game_dir: &Path) -> Vec<LogFile> {
     logs
 }
 
+/// Text of a log. Of a huge one only the end, which tells why the game stopped.
 pub fn read_log(path: &Path) -> InstanceResult<String> {
-    let io_error = |source| CoreError::Io { path: path.to_path_buf(), source };
-    let file = File::open(path).map_err(io_error)?;
-    let mut bytes = Vec::new();
-    if path.extension().is_some_and(|ext| ext == "gz") {
-        GzDecoder::new(file).take(MAX_LOG_BYTES).read_to_end(&mut bytes).map_err(io_error)?;
-    } else {
-        file.take(MAX_LOG_BYTES).read_to_end(&mut bytes).map_err(io_error)?;
+    let read = || -> io::Result<(Vec<u8>, u64)> {
+        let mut file = File::open(path)?;
+        if path.extension().is_some_and(|ext| ext == "gz") {
+            return read_end(GzDecoder::new(file));
+        }
+        let skipped = file.metadata()?.len().saturating_sub(MAX_LOG_BYTES as u64);
+        file.seek(SeekFrom::Start(skipped))?;
+        let (bytes, left_out) = read_end(file)?;
+        Ok((bytes, skipped + left_out))
+    };
+    let (bytes, left_out) =
+        read().map_err(|source| CoreError::Io { path: path.to_path_buf(), source })?;
+    let text = String::from_utf8_lossy(&bytes);
+    if left_out == 0 {
+        return Ok(text.into_owned());
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let whole_lines = text.split_once('\n').map_or(&*text, |(_, rest)| rest);
+    let megabytes = left_out.div_ceil(1024 * 1024);
+    Ok(format!(
+        "[XCVoxel] This log is too long, its first {megabytes} MB are left out\n{whole_lines}"
+    ))
+}
+
+/// The last [`MAX_LOG_BYTES`], and how many came before them. If reading fails in the middle, like
+/// with a log that was not packed to its end, everything up to there counts.
+fn read_end(mut reader: impl Read) -> io::Result<(Vec<u8>, u64)> {
+    let (mut bytes, mut left_out) = (Vec::new(), 0);
+    loop {
+        let read = (&mut reader).take(MAX_LOG_BYTES as u64).read_to_end(&mut bytes);
+        let excess = bytes.len().saturating_sub(MAX_LOG_BYTES);
+        bytes.drain(..excess);
+        left_out += excess as u64;
+        match read {
+            Err(err) if bytes.is_empty() => return Err(err),
+            Ok(0) | Err(_) => return Ok((bytes, left_out)),
+            Ok(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -91,5 +121,27 @@ mod tests {
             };
             assert_eq!((text.as_str(), log.crash_report), (expected, expected == "boom"));
         }
+    }
+
+    #[test]
+    fn huge_and_damaged_logs_keep_their_end() {
+        let tmp = TempDir::new().expect("temp dir");
+        let text = "spam line\n".repeat(7_000_000) + "THE CRASH";
+        let plain = tmp.path().join("latest.log");
+        fs::write(&plain, &text).expect("log");
+        let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
+        packed.write_all(text.as_bytes()).expect("write");
+        let gz = tmp.path().join("old.log.gz");
+        fs::write(&gz, packed.finish().expect("finish")).expect("log");
+        for path in [&plain, &gz] {
+            let read = read_log(path).expect("read");
+            assert!(read.len() <= MAX_LOG_BYTES + 100);
+            assert!(read.starts_with("[XCVoxel] ") && read.ends_with("\nTHE CRASH"));
+            assert_eq!(read.lines().nth(1), Some("spam line"));
+        }
+
+        let whole = fs::read(&gz).expect("read");
+        fs::write(&gz, &whole[..whole.len() / 1000]).expect("cut");
+        assert!(read_log(&gz).expect("read").starts_with("spam line\n"));
     }
 }

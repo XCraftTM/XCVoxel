@@ -23,7 +23,7 @@ pub use content::{
     ContentItem, ContentKind, ContentProblem, ContentScanner, broken_by_update, find_problems,
     find_problems_for, version_from_name,
 };
-pub use error::{InstanceError, InstanceResult};
+pub use error::{HAS_LINKS, InstanceError, InstanceResult};
 pub use export_list::{ModListFormat, export_mod_list};
 pub use index::{ContentIndex, TrackedFile};
 pub use logs::LogFile;

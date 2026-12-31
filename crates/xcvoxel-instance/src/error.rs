@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+/// How the error says that a world cannot be copied because of links.
+pub const HAS_LINKS: &str = "a part of this world is only linked and would be missing in a copy";
+
 pub type InstanceResult<T> = Result<T, InstanceError>;
 
 #[derive(Debug, Error)]
@@ -27,6 +30,9 @@ pub enum InstanceError {
 
     #[error("'{0}' already exists")]
     AlreadyExists(String),
+
+    #[error("{0}: {HAS_LINKS}")]
+    HasLinks(PathBuf),
 
     #[error("server did not answer: {0}")]
     Ping(String),
