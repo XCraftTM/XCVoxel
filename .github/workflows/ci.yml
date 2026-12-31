@@ -71,5 +71,4 @@ jobs:
 
       # Dependencies that are only no longer maintained are listed, but do not fail this.
       - name: Compare Cargo.lock with the RustSec database
-        # 0740: the fixed zbus 6.10 needs a newer Rust than this workspace. Zbus 5 has the fix since 5.19.2.
-        run: cargo audit --ignore RUSTSEC-2026-0740
+        run: cargo audit
