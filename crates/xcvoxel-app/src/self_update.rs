@@ -72,7 +72,7 @@ impl Launcher {
     pub async fn apply_update(&self, staged: StagedUpdate) -> AppResult<Restart> {
         let launcher = self.clone();
         blocking(move || {
-            if launcher.is_any_busy()? {
+            if launcher.is_any_busy() {
                 return Err(AppError::Busy);
             }
             Ok(staged.apply()?)

@@ -111,8 +111,12 @@ impl Launcher {
     }
 
     /// Whether any program works with any instance.
-    pub fn is_any_busy(&self) -> AppResult<bool> {
-        Ok(self.instances()?.iter().any(|inst| self.is_active(&inst.id) || self.is_held(&inst.id)))
+    pub fn is_any_busy(&self) -> bool {
+        // There is a file for each instance that was ever used, also for those not saved yet.
+        let files = fs::read_dir(self.paths().cache_dir().join("running")).into_iter().flatten();
+        let names = files.flatten().map(|file| file.file_name().to_string_lossy().into_owned());
+        let mut ids = names.map(|name| name.split('.').next().unwrap_or_default().to_string());
+        ids.any(|id| self.is_active(&id) || self.is_held(&id))
     }
 
     /// Instances that are used, but not by this program.
@@ -271,6 +275,7 @@ mod tests {
             assert!(matches!(program.hold("one"), Err(AppError::Busy)));
             assert!(program.is_held("one") && !program.is_active("one"));
         }
+        assert!(assistant.is_any_busy(), "although `one` is not in the library");
         assert!(assistant.hold_all(["two", "one"]).is_err());
         drop(assistant.hold("two").expect("not held by the attempt before"));
         drop(guard);

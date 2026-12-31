@@ -388,6 +388,8 @@ mod tests {
         }
         for source in [
             r"\\host\share\a.mrpack",
+            // Elsewhere, this is a path on this computer.
+            #[cfg(windows)]
             "//host/share/a.mrpack",
             "https://example.org/pack.toml",
             "a.mrpack",

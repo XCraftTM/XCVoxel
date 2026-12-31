@@ -76,13 +76,15 @@ impl Launcher {
             icon_key: icon.clone().unwrap_or_default(),
             graphics: None,
         })?;
+        // Nobody else knows the instance yet, but the launcher must not be replaced meanwhile.
+        let guard = self.hold(&record.id)?;
         let folder = self.new_instance_dir(&record)?;
         let declined = options.declined.unwrap_or_else(|| pack.declined_by_default());
         let (staging, pack) =
             self.download_pack(&record, pack, declined, false, on_progress).await?;
         let launcher = self.clone();
         blocking_while_wanted(move |is_wanted| {
-            let _staging = staging;
+            let _held = (guard, staging);
             let installed = pack.install(is_wanted)?;
             take_versions(&mut record, &installed);
             // Technic packs only tell their loader once they are unpacked.
