@@ -342,7 +342,10 @@ fn render_device_sync(shell: &XcVoxelShell, cx: &mut Context<XcVoxelShell>) -> A
         let body = v_flex()
             .gap(u(2.0))
             .child(state.tn("sync.conflict_pill", state.sync_conflicts.len()))
-            .child(hint(state.t("sync.conflict_intro"), p));
+            // A deleted instance is explained by its own question.
+            .when(state.sync_conflicts.iter().any(|conflict| !conflict.is_deletion), |body| {
+                body.child(hint(state.t("sync.conflict_intro"), p))
+            });
         div().px(u(14.0)).pb(u(12.0)).child(notice_box(
             IconName::TriangleAlert,
             p.status_warn,
