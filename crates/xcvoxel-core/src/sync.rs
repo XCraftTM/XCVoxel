@@ -197,16 +197,8 @@ pub fn normalize_game_path(raw: &str, allow_saves: bool) -> Option<String> {
         }
     }
     let first = parts.first()?.to_ascii_lowercase();
-    let blocked = [
-        "logs",
-        "crash-reports",
-        "mods",
-        "coremods",
-        "natives",
-        "libraries",
-        "assets",
-        ".index",
-    ];
+    let blocked =
+        ["logs", "crash-reports", "mods", "coremods", "natives", "libraries", "assets", ".index"];
     if blocked.contains(&first.as_str()) || (!allow_saves && first == "saves") {
         return None;
     }

@@ -2,23 +2,31 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use url::{Host, Url};
 use xcvoxel_core::{safe_join, write_file_atomic};
 
 use crate::error::{SyncError, SyncResult};
 
+/// For questions and answers without content.
+const SHORT: Duration = Duration::from_secs(30);
+/// For content. The client already gives up when nothing arrives for a while.
+const LONG: Duration = Duration::from_secs(10 * 60);
+
 /// Minimal key-value abstraction implemented by every sync storage backend.
 #[async_trait]
 pub trait RemoteStore: Send + Sync {
-    /// Verify the backend is reachable and writable.
+    /// Make the place if it does not exist, and verify that it is reachable and writable.
     async fn probe(&self) -> SyncResult<()>;
 
     /// Fetch bytes for `key`, or `Ok(None)` when the key does not exist.
     async fn get(&self, key: &str) -> SyncResult<Option<Vec<u8>>>;
+
+    async fn exists(&self, key: &str) -> SyncResult<bool>;
 
     /// Write bytes atomically to `key`, creating parent directories/collections as needed.
     async fn put(&self, key: &str, data: &[u8]) -> SyncResult<()>;
@@ -41,10 +49,6 @@ pub struct FolderStore {
 impl FolderStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 }
 
@@ -76,10 +80,18 @@ impl RemoteStore for FolderStore {
         .map_err(|err| SyncError::Backend(err.to_string()))?
     }
 
+    async fn exists(&self, key: &str) -> SyncResult<bool> {
+        Ok(tokio::fs::try_exists(safe_join(&self.root, key)?).await.unwrap_or(false))
+    }
+
     async fn put(&self, key: &str, data: &[u8]) -> SyncResult<()> {
-        let path = safe_join(&self.root, key)?;
+        let (root, path) = (self.root.clone(), safe_join(&self.root, key)?);
         let bytes = data.to_vec();
         tokio::task::spawn_blocking(move || {
+            // Without its drive, the folder would be made somewhere else.
+            if !root.is_dir() {
+                return Err(SyncError::VaultMissing);
+            }
             write_file_atomic(&path, &bytes)?;
             Ok(())
         })
@@ -141,7 +153,9 @@ pub struct WebDavStore {
 }
 
 impl WebDavStore {
+    /// `client` is the launcher's own, which knows the proxy.
     pub fn new(
+        client: Client,
         base_url: &str,
         username: impl Into<String>,
         password: impl Into<String>,
@@ -156,8 +170,6 @@ impl WebDavStore {
                 "WebDAV address must use https:// (or http://localhost for local testing)".into(),
             ));
         }
-        let client =
-            Client::builder().user_agent(concat!("XCVoxel/", env!("CARGO_PKG_VERSION"))).build()?;
         Ok(Self { client, base_url: parsed, username: username.into(), password: password.into() })
     }
 
@@ -169,12 +181,27 @@ impl WebDavStore {
         self.base_url.join(clean).map_err(|err| SyncError::InvalidUrl(err.to_string()))
     }
 
-    fn auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.username.is_empty() && self.password.is_empty() {
-            builder
+    async fn send(&self, request: RequestBuilder, limit: Duration) -> SyncResult<Response> {
+        let request = if self.username.is_empty() && self.password.is_empty() {
+            request
         } else {
-            builder.basic_auth(&self.username, Some(&self.password))
+            request.basic_auth(&self.username, Some(&self.password))
+        };
+        let answer = request.timeout(limit).send().await?;
+        match answer.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SyncError::Unauthorized),
+            _ => Ok(answer),
         }
+    }
+
+    async fn make_collection(&self, url: Url) -> SyncResult<StatusCode> {
+        let mkcol = Method::from_bytes(b"MKCOL").expect("valid method");
+        Ok(self.send(self.client.request(mkcol, url), SHORT).await?.status())
+    }
+
+    async fn find(&self, url: Url, depth: &str) -> SyncResult<Response> {
+        let propfind = Method::from_bytes(b"PROPFIND").expect("valid method");
+        self.send(self.client.request(propfind, url).header("Depth", depth), LONG).await
     }
 
     async fn ensure_collection(&self, dir_key: &str) -> SyncResult<()> {
@@ -189,17 +216,12 @@ impl WebDavStore {
                 .base_url
                 .join(&format!("{current}/"))
                 .map_err(|err| SyncError::InvalidUrl(err.to_string()))?;
-            let mkcol = Method::from_bytes(b"MKCOL").expect("valid method");
-            let resp = self.auth(self.client.request(mkcol, url)).send().await?;
-            match resp.status() {
+            match self.make_collection(url).await? {
                 StatusCode::CREATED
                 | StatusCode::OK
                 | StatusCode::NO_CONTENT
                 | StatusCode::METHOD_NOT_ALLOWED
                 | StatusCode::CONFLICT => {}
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                    return Err(SyncError::Unauthorized);
-                }
                 status => {
                     return Err(SyncError::Backend(format!("WebDAV MKCOL returned {status}")));
                 }
@@ -212,78 +234,56 @@ impl WebDavStore {
 #[async_trait]
 impl RemoteStore for WebDavStore {
     async fn probe(&self) -> SyncResult<()> {
-        let propfind = Method::from_bytes(b"PROPFIND").expect("valid method");
-        let resp = self
-            .auth(self.client.request(propfind, self.base_url.clone()).header("Depth", "0"))
-            .send()
-            .await?;
-        match resp.status() {
-            s if s.is_success() || s == StatusCode::MULTI_STATUS => Ok(()),
+        match self.find(self.base_url.clone(), "0").await?.status() {
+            s if s.is_success() => Ok(()),
             StatusCode::NOT_FOUND => {
                 // Attempt to create the target collection when the user entered a fresh subfolder.
-                let mkcol = Method::from_bytes(b"MKCOL").expect("valid method");
-                let created =
-                    self.auth(self.client.request(mkcol, self.base_url.clone())).send().await?;
-                if created.status().is_success()
-                    || created.status() == StatusCode::METHOD_NOT_ALLOWED
-                {
-                    Ok(())
-                } else if matches!(
-                    created.status(),
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-                ) {
-                    Err(SyncError::Unauthorized)
-                } else {
-                    Err(SyncError::Backend(format!(
-                        "WebDAV endpoint returned {}",
-                        created.status()
-                    )))
+                match self.make_collection(self.base_url.clone()).await? {
+                    s if s.is_success() || s == StatusCode::METHOD_NOT_ALLOWED => Ok(()),
+                    s => Err(SyncError::Backend(format!("WebDAV endpoint returned {s}"))),
                 }
             }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SyncError::Unauthorized),
             status => Err(SyncError::Backend(format!("WebDAV endpoint returned {status}"))),
         }
     }
 
     async fn get(&self, key: &str) -> SyncResult<Option<Vec<u8>>> {
-        let url = self.url_for(key)?;
-        let resp = self.auth(self.client.get(url)).send().await?;
+        let resp = self.send(self.client.get(self.url_for(key)?), LONG).await?;
         match resp.status() {
             StatusCode::NOT_FOUND => Ok(None),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SyncError::Unauthorized),
             s if s.is_success() => Ok(Some(resp.bytes().await?.to_vec())),
             status => Err(SyncError::Backend(format!("WebDAV GET {key} returned {status}"))),
         }
     }
 
+    async fn exists(&self, key: &str) -> SyncResult<bool> {
+        match self.send(self.client.head(self.url_for(key)?), SHORT).await?.status() {
+            StatusCode::NOT_FOUND => Ok(false),
+            s if s.is_success() => Ok(true),
+            status => Err(SyncError::Backend(format!("WebDAV HEAD {key} returned {status}"))),
+        }
+    }
+
     async fn put(&self, key: &str, data: &[u8]) -> SyncResult<()> {
         let url = self.url_for(key)?;
-        let send = || self.auth(self.client.put(url.clone()).body(data.to_vec())).send();
-        let resp = send().await?;
-        if matches!(resp.status(), StatusCode::CONFLICT | StatusCode::NOT_FOUND)
+        let put = || self.send(self.client.put(url.clone()).body(data.to_vec()), LONG);
+        let mut status = put().await?.status();
+        if matches!(status, StatusCode::CONFLICT | StatusCode::NOT_FOUND)
             && let Some((parent, _)) = key.rsplit_once('/')
         {
             self.ensure_collection(parent).await?;
-            let retry = send().await?;
-            return match retry.status() {
-                s if s.is_success() => Ok(()),
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SyncError::Unauthorized),
-                status => Err(SyncError::Backend(format!("WebDAV PUT {key} returned {status}"))),
-            };
+            status = put().await?.status();
         }
-        match resp.status() {
-            s if s.is_success() => Ok(()),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SyncError::Unauthorized),
-            status => Err(SyncError::Backend(format!("WebDAV PUT {key} returned {status}"))),
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(SyncError::Backend(format!("WebDAV PUT {key} returned {status}")))
         }
     }
 
     async fn delete(&self, key: &str) -> SyncResult<()> {
-        let url = self.url_for(key)?;
-        let resp = self.auth(self.client.delete(url)).send().await?;
-        match resp.status() {
+        match self.send(self.client.delete(self.url_for(key)?), SHORT).await?.status() {
             s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SyncError::Unauthorized),
             status => Err(SyncError::Backend(format!("WebDAV DELETE {key} returned {status}"))),
         }
     }
@@ -297,21 +297,12 @@ impl RemoteStore for WebDavStore {
                 .join(&format!("{clean}/"))
                 .map_err(|err| SyncError::InvalidUrl(err.to_string()))?
         };
-        let propfind = Method::from_bytes(b"PROPFIND").expect("valid method");
-        let resp =
-            self.auth(self.client.request(propfind, url).header("Depth", "1")).send().await?;
+        let resp = self.find(url, "1").await?;
         match resp.status() {
-            StatusCode::NOT_FOUND => return Ok(Vec::new()),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(SyncError::Unauthorized);
-            }
-            s if s.is_success() || s == StatusCode::MULTI_STATUS => {}
-            status => {
-                return Err(SyncError::Backend(format!("WebDAV PROPFIND returned {status}")));
-            }
+            StatusCode::NOT_FOUND => Ok(Vec::new()),
+            s if s.is_success() => Ok(extract_webdav_children(&resp.text().await?, clean)),
+            status => Err(SyncError::Backend(format!("WebDAV PROPFIND returned {status}"))),
         }
-        let xml = resp.text().await?;
-        Ok(extract_webdav_children(&xml, clean))
     }
 }
 
@@ -358,6 +349,7 @@ mod tests {
         let store = FolderStore::new(tmp.path().join("vault"));
         store.probe().await.unwrap();
         assert_eq!(store.get("vault.json").await.unwrap(), None);
+        assert!(!store.exists("devices/pc.json").await.unwrap());
 
         store.put("devices/pc.json", b"hello").await.unwrap();
         store.put("devices/laptop.json", b"world").await.unwrap();
@@ -370,13 +362,19 @@ mod tests {
             vec!["devices/laptop.json", "devices/pc.json"]
         );
 
+        assert!(store.exists("devices/pc.json").await.unwrap());
         store.delete("devices/pc.json").await.unwrap();
         assert_eq!(store.get("devices/pc.json").await.unwrap(), None);
+
+        // The drive is gone.
+        std::fs::remove_dir_all(tmp.path().join("vault")).unwrap();
+        assert!(matches!(store.put("a", b"x").await, Err(SyncError::VaultMissing)));
+        assert!(!tmp.path().join("vault").exists());
     }
 
     #[tokio::test]
     async fn webdav_store_lists_puts_and_rejects_insecure_remote_urls() {
-        assert!(WebDavStore::new("http://example.com/dav", "u", "p").is_err());
+        assert!(WebDavStore::new(Client::new(), "http://example.com/dav", "u", "p").is_err());
 
         let server = MockServer::start().await;
         Mock::given(method("PROPFIND"))
@@ -401,9 +399,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let store = WebDavStore::new(&format!("{}/dav", server.uri()), "user", "pass").unwrap();
+        let store =
+            WebDavStore::new(Client::new(), &format!("{}/dav", server.uri()), "user", "pass")
+                .unwrap();
         store.probe().await.unwrap();
         store.put("vault.json", b"{}").await.unwrap();
+        assert!(!store.exists("vault.json").await.unwrap());
         assert_eq!(
             store.list_prefix("devices").await.unwrap(),
             vec!["devices/laptop-2.json", "devices/pc-1.json"]

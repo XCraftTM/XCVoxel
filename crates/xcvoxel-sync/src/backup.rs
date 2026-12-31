@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use xcvoxel_core::{safe_join, unix_now, write_file_atomic};
 
 use crate::error::{SyncError, SyncResult};
@@ -42,16 +43,9 @@ impl BackupStore {
         Self { root: root.into() }
     }
 
-    /// Save a snapshot of `(logical_key -> original_bytes)` before applying remote changes.
-    /// Returns `Ok(None)` if `originals` is empty.
-    pub fn record(
-        &self,
-        reason: impl Into<String>,
-        originals: &BTreeMap<String, Vec<u8>>,
-    ) -> SyncResult<Option<SyncBackupInfo>> {
-        if originals.is_empty() {
-            return Ok(None);
-        }
+    /// Start a backup, and delete the oldest ones.
+    pub fn start(&self, reason: impl Into<String>) -> SyncResult<BackupWriter> {
+        self.prune(MAX_BACKUPS - 1)?;
         let now = unix_now();
         let mut id = format!("backup-{now}");
         let mut suffix = 1u32;
@@ -62,34 +56,14 @@ impl BackupStore {
         let dir = self.root.join(&id);
         let files_dir = dir.join("files");
         fs::create_dir_all(&files_dir).map_err(SyncError::io(&files_dir))?;
-
-        let mut files = BTreeMap::new();
-        let mut total_bytes = 0u64;
-        for (ix, (key, bytes)) in originals.iter().enumerate() {
-            let stored = format!("{ix:04}.bin");
-            write_file_atomic(&files_dir.join(&stored), bytes)?;
-            total_bytes += bytes.len() as u64;
-            files.insert(key.clone(), stored);
-        }
-
         let manifest = BackupManifest {
-            id: id.clone(),
+            id,
             created_at: now,
             reason: reason.into(),
-            files,
-            total_bytes,
+            files: BTreeMap::new(),
+            total_bytes: 0,
         };
-        let info = SyncBackupInfo {
-            id,
-            created_at: manifest.created_at,
-            reason: manifest.reason.clone(),
-            file_count: manifest.files.len(),
-            total_bytes: manifest.total_bytes,
-        };
-        let encoded = serde_json::to_vec_pretty(&manifest)?;
-        write_file_atomic(&dir.join(MANIFEST_NAME), &encoded)?;
-        self.prune()?;
-        Ok(Some(info))
+        Ok(BackupWriter { dir, manifest })
     }
 
     /// List available rollback snapshots, newest first.
@@ -119,30 +93,63 @@ impl BackupStore {
         Ok(items)
     }
 
-    /// Load the backed-up `(logical_key -> bytes)` map for `id`.
-    pub fn load(&self, id: &str) -> SyncResult<BTreeMap<String, Vec<u8>>> {
+    /// The saved copies of backup `id` by their logical key.
+    pub fn load(&self, id: &str) -> SyncResult<BTreeMap<String, PathBuf>> {
         let dir = safe_join(&self.root, id)?;
         let manifest_path = dir.join(MANIFEST_NAME);
         let raw = fs::read(&manifest_path).map_err(SyncError::io(&manifest_path))?;
         let manifest: BackupManifest = serde_json::from_slice(&raw)?;
         let files_dir = dir.join("files");
-        let mut out = BTreeMap::new();
-        for (key, stored) in manifest.files {
-            let path = safe_join(&files_dir, &stored)?;
-            let bytes = fs::read(&path).map_err(SyncError::io(&path))?;
-            out.insert(key, bytes);
-        }
-        Ok(out)
+        let copy = |(key, stored): (String, String)| Ok((key, safe_join(&files_dir, &stored)?));
+        manifest.files.into_iter().map(copy).collect()
     }
 
-    fn prune(&self) -> SyncResult<()> {
-        let items = self.list()?;
-        for stale in items.into_iter().skip(MAX_BACKUPS) {
+    fn prune(&self, keep: usize) -> SyncResult<()> {
+        for stale in self.list()?.into_iter().skip(keep) {
             if let Ok(dir) = safe_join(&self.root, &stale.id) {
                 let _ = fs::remove_dir_all(dir);
             }
         }
         Ok(())
+    }
+}
+
+/// A backup that is being made. It counts even if the sync ends early.
+pub struct BackupWriter {
+    dir: PathBuf,
+    manifest: BackupManifest,
+}
+
+impl BackupWriter {
+    pub fn add_file(&mut self, key: &str, file: &Path) -> SyncResult<()> {
+        self.add(key, |target| fs::copy(file, target).map_err(SyncError::io(file)))
+    }
+
+    pub fn add_bytes(&mut self, key: &str, bytes: &[u8]) -> SyncResult<()> {
+        let write = |target: &Path| fs::write(target, bytes).map_err(SyncError::io(target));
+        self.add(key, |target| write(target).map(|()| bytes.len() as u64))
+    }
+
+    fn add(&mut self, key: &str, save: impl FnOnce(&Path) -> SyncResult<u64>) -> SyncResult<()> {
+        // The first copy is what was there before.
+        if self.manifest.files.contains_key(key) {
+            return Ok(());
+        }
+        let stored = format!("{:04}.bin", self.manifest.files.len());
+        self.manifest.total_bytes += save(&self.dir.join("files").join(&stored))?;
+        self.manifest.files.insert(key.to_string(), stored);
+        Ok(())
+    }
+}
+
+impl Drop for BackupWriter {
+    fn drop(&mut self) {
+        let saved = serde_json::to_vec_pretty(&self.manifest)
+            .map_err(SyncError::from)
+            .and_then(|raw| Ok(write_file_atomic(&self.dir.join(MANIFEST_NAME), &raw)?));
+        if let Err(err) = saved {
+            warn!(%err, "a backup has no list of its files");
+        }
     }
 }
 
@@ -156,14 +163,20 @@ mod tests {
     fn backups_record_restore_and_prune_oldest() {
         let tmp = TempDir::new().unwrap();
         let store = BackupStore::new(tmp.path().join("backups"));
+        let file = tmp.path().join("house.litematic");
         for i in 0..12 {
-            let mut files = BTreeMap::new();
-            files.insert("launcher/portable_config.json".into(), format!("v{i}").into_bytes());
-            store.record(format!("sync-{i}"), &files).unwrap();
+            let mut backup = store.start(format!("sync-{i}")).unwrap();
+            backup.add_bytes("launcher/portable_config.json", b"settings").unwrap();
+            fs::write(&file, format!("v{i:02}")).unwrap();
+            backup.add_file("instances/a/custom/house.litematic", &file).unwrap();
         }
         let list = store.list().unwrap();
         assert_eq!(list.len(), MAX_BACKUPS);
+        assert_eq!((list[0].file_count, list[0].total_bytes), (2, 11));
         let restored = store.load(&list[0].id).unwrap();
-        assert!(restored.contains_key("launcher/portable_config.json"));
+        assert_eq!(fs::read(&restored["launcher/portable_config.json"]).unwrap(), b"settings");
+        assert!(
+            fs::read(&restored["instances/a/custom/house.litematic"]).unwrap().starts_with(b"v")
+        );
     }
 }

@@ -39,6 +39,8 @@ pub(crate) struct Inner {
     pub games: Mutex<HashMap<String, Game>>,
     /// Instances whose files change right now, see `busy.rs`.
     pub changing: Mutex<HashSet<String>>,
+    /// Two syncs between devices at the same time would write over each other's state.
+    pub device_sync: tokio::sync::Mutex<()>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -88,6 +90,7 @@ impl Launcher {
                 stores: RwLock::default(),
                 games: Mutex::default(),
                 changing: Mutex::default(),
+                device_sync: tokio::sync::Mutex::default(),
                 paths,
             }),
         };
