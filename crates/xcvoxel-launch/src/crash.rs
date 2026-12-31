@@ -306,9 +306,11 @@ pattern!(
     FORGE_MISSING,
     r"Mod ID: '([^']+)', Requested by: '[^']+', Expected range: '[^']*', Actual version: '\[MISSING\]'"
 );
+// Forge: `Found a duplicate mod jei at [...]`, since 1.13 `Duplicate mods found` and then
+// `Mod ID: 'jei' from mod files: a.jar, b.jar`
 pattern!(
     DUPLICATE,
-    r"(?:DuplicateModsFoundException|Found a duplicate mod|Duplicate mods?).*?([a-z][a-z0-9_\-]+)"
+    r"(?:Found a duplicate mod |Duplicate mods?(?: found)?: \W*)([a-z][a-z0-9_\-]+)|Mod ID: '([^']+)' from mod files"
 );
 pattern!(MIXIN_FROM_MOD, r"from mod ([a-z][a-z0-9_\-]*[a-z0-9_])");
 pattern!(
@@ -525,6 +527,14 @@ mod tests {
             (
                 "\tMod ID: 'geckolib', Requested by: 'dragons', Expected range: '[4,)', Actual version: '[MISSING]'",
                 CrashKind::MissingMods { ids: vec!["geckolib".into()] },
+            ),
+            (
+                "net.minecraftforge.fml.loading.EarlyLoadingException: Duplicate mods found\n\tMod ID: 'jei' from mod files: jei-1.jar, jei-2.jar",
+                CrashKind::DuplicateMod { id: "jei".into() },
+            ),
+            (
+                "Found a duplicate mod mantle at [/a.jar, /b.jar]\nDuplicateModsFoundException: null",
+                CrashKind::DuplicateMod { id: "mantle".into() },
             ),
             (
                 "Caused by: org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError\nmixin foo.mixins.json:BarMixin from mod foo failed injection check",

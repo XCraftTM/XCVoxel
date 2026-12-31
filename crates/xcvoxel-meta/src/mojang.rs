@@ -69,9 +69,11 @@ impl VersionDetails {
     }
 }
 
-pub(crate) fn default_legacy_jvm_args(ctx: &RuleContext) -> Vec<String> {
+/// Arguments for versions that do not name their own. Only LWJGL 3, which some loaders bring to
+/// them, needs the first thread on macOS. LWJGL 2 shows no window there.
+pub(crate) fn default_legacy_jvm_args(ctx: &RuleContext, has_lwjgl3: bool) -> Vec<String> {
     let mut args = Vec::new();
-    if ctx.os == crate::rules::OsKind::Osx {
+    if ctx.os == crate::rules::OsKind::Osx && has_lwjgl3 {
         args.push("-XstartOnFirstThread".to_string());
     }
     if ctx.os == crate::rules::OsKind::Windows {

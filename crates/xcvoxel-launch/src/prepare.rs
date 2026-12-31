@@ -213,9 +213,9 @@ where
         let unpacked = blocking(move || Ok(installer.unpack_libraries(&dir)?)).await?;
         plan.downloads.retain(|file| !unpacked.contains(&file.path));
     }
-    let needs_install = installer.as_ref().filter(|installer| {
-        installer.has_processors() && (cfg.repair || !installer.is_done(&libraries_dir))
-    });
+    let needs_install = installer
+        .as_ref()
+        .filter(|installer| installer.has_processors() && !installer.is_done(&libraries_dir));
     if let Some(installer) = needs_install {
         plan.downloads
             .extend(installer.tool_libraries().iter().filter_map(Library::class_path_file));
@@ -409,9 +409,10 @@ async fn apply_loader(
             preferred_version(&versions).ok_or_else(no_build)?.version.clone()
         }
     };
-    let bundle = fetch_loader(net, loader, mc_version, &version, &cfg.paths.cache_dir())
-        .await?
-        .ok_or_else(no_build)?;
+    let bundle =
+        fetch_loader(net, loader, mc_version, &version, &cfg.paths.cache_dir(), cfg.repair)
+            .await?
+            .ok_or_else(no_build)?;
     profile.apply(own.as_ref().unwrap_or(&bundle.patch));
     Ok((Some(version), bundle.installer))
 }
