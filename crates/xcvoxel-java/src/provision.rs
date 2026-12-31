@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -181,6 +182,10 @@ where
         .await?;
 
     let runtime_root = runtime_dir(paths, component, arch);
+    let _lock = lock(&runtime_root).await;
+    if let Some(installed) = finished(&runtime_root) {
+        return Ok(installed);
+    }
     begin(&runtime_root)?;
 
     let mut requests = Vec::new();
@@ -242,6 +247,27 @@ where
     finish(&runtime_root)
 }
 
+/// Wait until nobody else installs a runtime, in this program or another one, and keep others out
+/// as long as the file is open. `None` on drives without locks.
+async fn lock(root: &Path) -> Option<Arc<File>> {
+    let path = root.with_file_name(format!("{}.lock", root.file_name()?.to_str()?));
+    let wait = move || {
+        fs::create_dir_all(path.parent()?).ok()?;
+        let file = File::options().write(true).create(true).truncate(false).open(&path).ok()?;
+        file.lock().ok()?;
+        Some(Arc::new(file))
+    };
+    tokio::task::spawn_blocking(wait).await.ok()?
+}
+
+/// The runtime somebody else has installed meanwhile.
+fn finished(root: &Path) -> Option<JavaInstallation> {
+    if root.join(UNFINISHED_MARK).exists() {
+        return None;
+    }
+    probe_java_executable(&find_java_executable_in(root)?, true)
+}
+
 /// Mark a runtime as incomplete, so nobody uses it if its download is cut off.
 fn begin(root: &Path) -> JavaResult<()> {
     let mark = root.join(UNFINISHED_MARK);
@@ -289,7 +315,11 @@ pub async fn provision_adoptium_runtime<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
-    let folder = runtime_dir(paths, &format!("temurin-{major}"), arch);
+    let dest_root = runtime_dir(paths, &format!("temurin-{major}"), arch);
+    let lock = lock(&dest_root).await;
+    if let Some(installed) = finished(&dest_root) {
+        return Ok(installed);
+    }
     let (os, arch) = adoptium_os_arch(arch);
     let url = format!(
         "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?os={os}&architecture={arch}&image_type=jre"
@@ -308,11 +338,13 @@ where
         .size(Some(pkg.size));
     net.download_batch(vec![archive], 1, on_progress).await?;
 
-    let dest_root = folder;
     let archive_for_extract = archive_path.clone();
     let dest_for_extract = dest_root.clone();
     let pkg_name = pkg.name.clone();
+    let held = lock.clone();
     tokio::task::spawn_blocking(move || -> JavaResult<()> {
+        // This goes on if somebody cancels the installation.
+        let _held = held;
         if dest_for_extract.exists() {
             let _ = fs::remove_dir_all(&dest_for_extract);
         }
@@ -436,4 +468,37 @@ fn extract_targz_safely(archive_path: &Path, dest_root: &Path) -> JavaResult<()>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_runtime_is_installed_by_one_at_a_time() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("temurin-21");
+        let first = lock(&root).await;
+        assert!(first.is_some());
+        assert!(lock(&tmp.path().join("temurin-17")).await.is_some());
+
+        let waiting = tokio::spawn({
+            let root = root.clone();
+            async move {
+                let _lock = lock(&root).await;
+                finished(&root)
+            }
+        });
+        begin(&root).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin").join(java_binary_name()), "").unwrap();
+        fs::write(root.join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        finish(&root).unwrap();
+        drop(first);
+        assert_eq!(waiting.await.unwrap().expect("the one that was just installed").major, 21);
+    }
 }
