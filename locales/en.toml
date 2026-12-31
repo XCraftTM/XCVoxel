@@ -1305,6 +1305,7 @@ name = "English"
 "accounts.callback_err_title" = "Sign-in did not finish"
 "accounts.callback_err_body" = "Return to XCVoxel for details or sign in with a code."
 "accounts.not_approved" = "Your account is fine, but Mojang has not approved XCVoxel yet. The sign-in works after that."
+"accounts.expired" = "The sign-in has expired. Sign in again with this account."
 "accounts.no_license" = "This account does not own Minecraft: Java Edition. Sign in with the one that bought the game."
 "accounts.no_player_name" = "This account owns the game but has no player name yet. Choose one on minecraft.net, then sign in again."
 

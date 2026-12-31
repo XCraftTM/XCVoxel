@@ -22,7 +22,8 @@ on:
 
 concurrency:
   group: nightly
-  cancel-in-progress: true
+  # The next one waits, because it would otherwise cut off the upload.
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -44,11 +45,13 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       timestamp: ${{ steps.meta.outputs.timestamp }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master of 2026-12-10
+        with:
+          toolchain: stable
 
       - name: Compute version and check for new commits
         id: meta
@@ -100,13 +103,14 @@ jobs:
       XCVOXEL_BUILD_COMMIT: ${{ needs.prepare.outputs.commit }}
       XCVOXEL_BUILD_TIMESTAMP: ${{ needs.prepare.outputs.timestamp }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master of 2026-12-10
         with:
+          toolchain: stable
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
 
@@ -154,7 +158,12 @@ jobs:
           cargo build --release --locked -p xcvoxel-ui -p xcvoxel-cli
           tools=~/.cache/.cargo-packager/AppImage
           source=https://github.com/tauri-apps/binary-releases/releases/download/apprun-old
+          case "$ARCH" in
+            x86_64) sum=f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f ;;
+            aarch64) sum=072f17c0895a85c490282fe5395c5007e5fc75da727e553b3b8fb680feb11578 ;;
+          esac
           curl -sSfL --create-dirs -o "$tools/AppRun-${ARCH}" "$source/AppRun-${ARCH}"
+          echo "$sum  $tools/AppRun-${ARCH}" | sha256sum --check --strict
           chmod 755 "$tools/AppRun-${ARCH}"
           cargo packager --release --formats appimage --packages xcvoxel-ui
           for img in dist/*.AppImage; do
@@ -184,7 +193,7 @@ jobs:
           done
           codesign --verify --deep --strict dist/XCVoxel.app
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-${{ matrix.os }}
           if-no-files-found: error
@@ -205,15 +214,16 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       COMMIT: ${{ needs.prepare.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master of 2026-12-10
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -233,6 +243,10 @@ jobs:
             echo ""
           } > notes.md
 
+      # Code of dependencies runs while it is compiled, so this step does not know the key.
+      - name: Build the tool that signs
+        run: cargo build --locked -p xtask
+
       - name: Sign nightly update manifest
         env:
           XCVOXEL_UPDATE_PRIVATE_KEY: ${{ secrets.XCVOXEL_UPDATE_PRIVATE_KEY }}
@@ -241,7 +255,7 @@ jobs:
             echo "::error::XCVOXEL_UPDATE_PRIVATE_KEY secret is missing."
             exit 1
           fi
-          cargo xtask describe --tag nightly --channel nightly \
+          target/debug/xtask describe --tag nightly --channel nightly \
             --version "$VERSION" --commit "$COMMIT" --notes-file notes.md dist
 
       - name: Publish rolling nightly pre-release
@@ -253,35 +267,26 @@ jobs:
 
           if ! gh release view nightly >/dev/null 2>&1; then
             gh release create nightly --prerelease --target "$GITHUB_SHA" \
-              --title "$title" --notes-file notes.md dist/*
-            exit 0
+              --title "$title" --notes-file notes.md
           fi
 
           # Collect old package assets before uploading new ones.
           old_assets="$(gh release view nightly --json assets --jq '.assets[].name' | \
             grep -v -E '^(update\.json|update\.json\.sig|SHA256SUMS\.txt)$' || true)"
 
-          # 1. Move the `nightly` tag to the built commit and upload new binary packages first.
-          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
-            -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          # 1. Upload the new packages. Launchers go on using the old ones until step 2.
           new_binaries=()
           for file in dist/*; do
-            base="$(basename "$file")"
-            case "$base" in
+            case "$(basename "$file")" in
               update.json|update.json.sig|SHA256SUMS.txt) ;;
               *) new_binaries+=("$file") ;;
             esac
           done
-          if [ "${#new_binaries[@]}" -gt 0 ]; then
-            gh release upload nightly --clobber "${new_binaries[@]}"
-          fi
+          gh release upload nightly --clobber "${new_binaries[@]}"
 
           # 2. Upload signed manifest + checksums AFTER all binaries are reachable.
-          meta=()
-          for f in dist/SHA256SUMS.txt dist/update.json.sig dist/update.json; do
-            [ -f "$f" ] && meta+=("$f")
-          done
-          gh release upload nightly --clobber "${meta[@]}"
+          gh release upload nightly --clobber \
+            dist/SHA256SUMS.txt dist/update.json.sig dist/update.json
 
           # 3. Update release metadata and delete superseded binary assets.
           gh release edit nightly --prerelease --title "$title" --notes-file notes.md
@@ -290,3 +295,8 @@ jobs:
               gh release delete-asset nightly "$asset" --yes || true
             fi
           done
+
+          # 4. The tag comes last: it says that this commit is done, so a nightly that failed
+          # before is built again the next time.
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
+            -f sha="$GITHUB_SHA" -F force=true >/dev/null

@@ -10,7 +10,7 @@ pub mod vault;
 
 pub use error::{
     APP_NOT_APPROVED, AuthError, AuthResult, BROWSER_REDIRECT_UNCONFIGURED, NO_LICENSE,
-    NO_PLAYER_NAME,
+    NO_PLAYER_NAME, SIGN_IN_EXPIRED,
 };
 pub use msa::{
     BrowserAuthListener, BrowserCallbackPage, CompletedMinecraftAuth, DeviceCodePrompt,

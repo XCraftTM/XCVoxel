@@ -4,6 +4,7 @@ pub type AuthResult<T> = Result<T, AuthError>;
 
 pub const APP_NOT_APPROVED: &str = "Microsoft accepted the sign-in, but Mojang has not approved this launcher's client ID yet (aka.ms/mce-reviewappid)";
 pub const NO_LICENSE: &str = "this Microsoft account does not own Minecraft: Java Edition";
+pub const SIGN_IN_EXPIRED: &str = "the sign-in has expired; please sign in again";
 pub const NO_PLAYER_NAME: &str = "this account owns Minecraft: Java Edition, but has no player name yet; choose one on minecraft.net";
 pub const BROWSER_REDIRECT_UNCONFIGURED: &str = "browser sign-in is not enabled on this Microsoft app registration yet (missing http://localhost redirect URI); use the code or QR sign-in instead";
 
@@ -15,7 +16,7 @@ pub enum AuthError {
     #[error("account '{0}' not found")]
     AccountNotFound(String),
 
-    #[error("stored session expired and no refresh token is available; please sign in again")]
+    #[error("{SIGN_IN_EXPIRED}")]
     ReauthRequired,
 
     #[error("Microsoft device code flow expired before completion")]
@@ -59,4 +60,16 @@ pub enum AuthError {
 
     #[error("failed to parse accounts file: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl AuthError {
+    /// Whether nobody could be asked: there is no connection, or the server is down or has too
+    /// much to do. It says nothing about the account.
+    pub(crate) fn is_outage(&self) -> bool {
+        match self {
+            Self::Http(err) => err.is_connect() || err.is_timeout() || err.is_request(),
+            Self::HttpStatus { status, .. } => *status == 429 || *status >= 500,
+            _ => false,
+        }
+    }
 }

@@ -234,16 +234,17 @@ async fn a_folder_is_updated_from_the_right_file() {
     };
     let here = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     let work_dir = tmp.path().join("work");
+    let net = NetClient::new(Some(tmp.path().join("blobs")), false).expect("client");
     let installation = Installation::Portable(folder.clone());
     let read = || std::fs::read_to_string(folder.join(&program)).expect("read");
 
     let elsewhere = release("1.0.0", vec![file("good.zip", &["plan9-mips"])]);
     assert!(!installation.can_install(&elsewhere));
-    let result = installation.install(&elsewhere, &work_dir, |_| {}).await;
+    let result = installation.install(&net, &elsewhere, &work_dir, |_| {}).await;
     assert!(matches!(result, Err(UpdateError::NoFile)));
 
     let damaged = release("1.0.0", vec![file("broken.zip", &[&here])]);
-    assert!(installation.install(&damaged, &work_dir, |_| {}).await.is_err());
+    assert!(installation.install(&net, &damaged, &work_dir, |_| {}).await.is_err());
     assert_eq!(read(), "old");
 
     let good = release("1.0.0", vec![file("good.zip", &["plan9-mips", &here])]);
@@ -251,9 +252,10 @@ async fn a_folder_is_updated_from_the_right_file() {
     let on_progress = |p: xcvoxel_net::DownloadProgress| {
         LOADED.store(p.downloaded_bytes, Ordering::Relaxed);
     };
-    installation.install(&good, &work_dir, on_progress).await.expect("update");
+    installation.install(&net, &good, &work_dir, on_progress).await.expect("update");
     assert_eq!(read(), "new");
     assert_eq!(LOADED.load(Ordering::Relaxed), bytes.len() as u64);
+    assert!(!tmp.path().join("blobs").exists(), "no other instance needs a copy");
 }
 
 #[tokio::test]
@@ -289,16 +291,17 @@ async fn staged_download_leaves_running_files_untouched_until_applied() {
         }],
     );
     let work_dir = tmp.path().join("work");
+    let net = NetClient::new(Some(tmp.path().join("blobs")), false).expect("client");
     let installation = Installation::Portable(folder.clone());
 
-    let staged = installation.download(&good, &work_dir, |_| {}).await.expect("download");
+    let staged = installation.download(&net, &good, &work_dir, |_| {}).await.expect("download");
     assert!(staged.package_path().is_file());
     assert_eq!(std::fs::read_to_string(folder.join(&program)).expect("read"), "old");
 
     // Calling download again reuses the already verified file without another HTTP request.
     static REUSED_EVENTS: AtomicUsize = AtomicUsize::new(0);
     let staged_again = installation
-        .download(&good, &work_dir, |_| {
+        .download(&net, &good, &work_dir, |_| {
             REUSED_EVENTS.fetch_add(1, Ordering::Relaxed);
         })
         .await

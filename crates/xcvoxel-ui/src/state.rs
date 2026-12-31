@@ -10,7 +10,7 @@ use xcvoxel_app::{
 };
 use xcvoxel_auth::{
     APP_NOT_APPROVED, AccountRecord, BROWSER_REDIRECT_UNCONFIGURED, DeviceCodePrompt, NO_LICENSE,
-    NO_PLAYER_NAME,
+    NO_PLAYER_NAME, SIGN_IN_EXPIRED,
 };
 use xcvoxel_core::{
     ContentType, DEFAULT_GROUP_NAME, DEFAULT_SYNC_PROFILE_ID, GameOptions, GraphicsBackend,
@@ -655,6 +655,7 @@ impl LauncherState {
             (HAS_LINKS, "notice.has_links"),
             (NEEDS_ROSETTA, "notice.needs_rosetta"),
             (APP_NOT_APPROVED, "accounts.not_approved"),
+            (SIGN_IN_EXPIRED, "accounts.expired"),
             (NO_LICENSE, "accounts.no_license"),
             (NO_PLAYER_NAME, "accounts.no_player_name"),
             (BROWSER_REDIRECT_UNCONFIGURED, "accounts.browser_redirect_unconfigured"),

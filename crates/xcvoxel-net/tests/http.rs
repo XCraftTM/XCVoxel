@@ -3,11 +3,12 @@
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use wiremock::matchers::{header, header_exists, method, path};
+use wiremock::matchers::{header, header_exists, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+use xcvoxel_core::{ProxyConfig, ProxyKind};
 use xcvoxel_net::{
     DownloadProgress, DownloadRequest, ExpectedHash, HashAlgorithm, Headers, NetClient, NetError,
-    from_disk, hash_bytes,
+    SECRET_QUERY, from_disk, hash_bytes,
 };
 
 /// Nothing listens here.
@@ -186,4 +187,64 @@ async fn raw_requests_obey_the_redirect_rule_and_size_limit() {
     let big =
         net.request_raw("GET", &format!("{}/big", server.uri()), &vec![], None, 1024, &deny).await;
     assert!(matches!(big, Err(NetError::TooLarge { .. })));
+}
+
+#[tokio::test]
+async fn keys_in_the_address_are_neither_saved_nor_shown() {
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path("/packs"))
+        .and(query_param("k", "geheim"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("mine"))
+        .mount(&server)
+        .await;
+    let net = client(&tmp);
+    let headers: Headers = vec![(format!("{SECRET_QUERY}k"), "geheim".into())];
+    let packs = format!("{}/packs?page=1", server.uri());
+    let answer = net.get_bytes_cached_with(&packs, &headers, 60).await.expect("answer");
+    assert_eq!(answer, b"mine");
+
+    let cache = net.get_bytes_cached_with(&packs, &headers, 60);
+    assert_eq!(from_disk(cache).await.expect("saved"), b"mine");
+    let without = Headers::new();
+    let other = net.get_bytes_cached_with(&packs, &without, 60);
+    assert!(from_disk(other).await.is_err(), "somebody without the key does not see the answer");
+    for file in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+        let raw = std::fs::read(file.path()).unwrap();
+        assert!(!raw.windows(6).any(|part| part == b"geheim"), "{:?}", file.path());
+    }
+
+    // Down, but this computer is online.
+    let net = net.with_connection_check(server.uri());
+    for address in [format!("{}/other", server.uri()), format!("{NOWHERE}packs")] {
+        let err = net.get_bytes_with(&address, &headers).await.expect_err(&address);
+        assert!(!format!("{err} {err:?}").contains("geheim"), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_manual_proxy_gets_everything_but_this_computer() {
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path("/file"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("file"))
+        .mount(&server)
+        .await;
+    let proxy = |port| ProxyConfig {
+        kind: ProxyKind::Http,
+        host: "127.0.0.1".into(),
+        port,
+        ..ProxyConfig::default()
+    };
+    let net = client(&tmp);
+    net.apply_proxy(&proxy(server.address().port()), None).expect("proxy");
+    let far_away = net.get_bytes("http://store.invalid/file").await.expect("through the proxy");
+    assert_eq!(far_away, b"file");
+
+    net.apply_proxy(&proxy(9), None).expect("proxy");
+    let port = server.address().port();
+    for host in ["127.0.0.1", "localhost"] {
+        let here = net.get_bytes(&format!("http://{host}:{port}/file")).await;
+        assert_eq!(here.expect("without the proxy"), b"file");
+    }
 }

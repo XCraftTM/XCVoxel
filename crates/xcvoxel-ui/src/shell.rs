@@ -1264,28 +1264,37 @@ impl XcVoxelShell {
         cx.notify();
     }
 
-    /// Apply a verified staged update and restart the launcher, unless games or jobs are running.
+    /// Apply a verified staged update and restart the launcher, unless games or jobs are running,
+    /// here or in other programs.
     pub fn apply_staged_update(&mut self, cx: &mut Context<Self>) {
         if self.is_busy(cx) {
-            let [title, body] = ["update.ready", "update.ready_body"].map(|key| self.state.t(key));
-            self.state.notify(NoticeKind::Info, title, Some(body.to_string()));
+            self.say_update_waits();
             cx.notify();
             return;
         }
         let Some(staged) = self.state.staged_update.take() else {
             return;
         };
-        let launcher = backend::launcher(cx);
+        let (launcher, update) = (backend::launcher(cx), staged.clone());
         backend::run(
             cx,
-            async move { launcher.apply_update(staged).await },
+            async move { launcher.apply_update(update).await },
             move |shell, res, cx| match res {
                 Ok(restart) => main_window::restart(restart, cx),
+                Err(AppError::Busy) => {
+                    shell.state.staged_update = Some(staged);
+                    shell.say_update_waits();
+                }
                 Err(err) => shell.state.notify_error("update.failed", &err),
             },
         )
         .detach();
         cx.notify();
+    }
+
+    fn say_update_waits(&mut self) {
+        let [title, body] = ["update.ready", "update.ready_body"].map(|key| self.state.t(key));
+        self.state.notify(NoticeKind::Info, title, Some(body.to_string()));
     }
 
     // -------------------------------------------------------------------------
@@ -2361,7 +2370,11 @@ impl XcVoxelShell {
             if let Some(run) = self.state.runs.get_mut(id) {
                 run.error = Some(text.clone());
             }
-            self.report_failure("notice.launch_failed", id, Some(text), true, cx);
+            let must_sign_in = matches!(err, AppError::Auth(AuthError::ReauthRequired));
+            self.report_failure("notice.launch_failed", id, Some(text), !must_sign_in, cx);
+            if must_sign_in {
+                self.open_page(Page::Settings(SettingsSection::Accounts), cx);
+            }
         }
         cx.notify();
     }

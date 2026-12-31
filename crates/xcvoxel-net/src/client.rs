@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::header::{ETAG, IF_NONE_MATCH, LAST_MODIFIED, LOCATION, RETRY_AFTER};
-use reqwest::{Method, StatusCode};
+use reqwest::redirect::Policy;
+use reqwest::{Method, NoProxy, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
@@ -59,7 +60,16 @@ const REPORT_EVERY: u64 = 256 * 1024;
 type OnBytes<'a> = &'a (dyn Fn(u64) + Send + Sync);
 
 /// Extra request headers. Never sent to another host after a redirect.
+///
+/// A name that starts with [`SECRET_QUERY`] is part of the address instead, for servers that want
+/// their key there. Like headers, it is not in errors, logs and the cache.
 pub type Headers = Vec<(String, String)>;
+
+/// See [`Headers`]. No real header can start with it.
+pub const SECRET_QUERY: char = '?';
+
+/// A manual proxy is not asked for these. It would look for them on its own computer.
+const THIS_COMPUTER: &str = "localhost, 127.0.0.0/8, ::1";
 
 #[derive(Debug, Clone, Default)]
 pub struct DownloadRequest {
@@ -109,39 +119,24 @@ struct HttpClients {
 }
 
 fn build_http_clients(proxy: &ProxyConfig, password: Option<&str>) -> NetResult<HttpClients> {
-    let make_proxy = || -> NetResult<Option<reqwest::Proxy>> {
+    let apply = |builder: reqwest::ClientBuilder| -> NetResult<reqwest::ClientBuilder> {
         match proxy.kind {
-            ProxyKind::System | ProxyKind::None => Ok(None),
+            ProxyKind::System => Ok(builder),
+            ProxyKind::None => Ok(builder.no_proxy()),
             ProxyKind::Http | ProxyKind::Socks5 => {
-                let Some(endpoint) = proxy.endpoint_url() else {
-                    return Err(NetError::InvalidUrl(
-                        "proxy host and port are required".to_string(),
-                    ));
-                };
+                let endpoint = proxy.endpoint_url().ok_or_else(|| {
+                    NetError::InvalidUrl("proxy host and port are required".to_string())
+                })?;
                 let mut built = reqwest::Proxy::all(&endpoint)
-                    .map_err(|_| NetError::InvalidUrl(endpoint.clone()))?;
+                    .map_err(|_| NetError::InvalidUrl(endpoint))?
+                    .no_proxy(NoProxy::from_string(THIS_COMPUTER));
                 let user = proxy.username.trim();
                 if !user.is_empty() {
                     built = built.basic_auth(user, password.unwrap_or(""));
                 }
-                Ok(Some(built))
+                Ok(builder.proxy(built))
             }
         }
-    };
-
-    let apply = |mut b: reqwest::ClientBuilder| -> NetResult<reqwest::ClientBuilder> {
-        match proxy.kind {
-            ProxyKind::System => {}
-            ProxyKind::None => {
-                b = b.no_proxy();
-            }
-            ProxyKind::Http | ProxyKind::Socks5 => {
-                if let Some(p) = make_proxy()? {
-                    b = b.proxy(p);
-                }
-            }
-        }
-        Ok(b)
     };
 
     let base = || {
@@ -151,11 +146,21 @@ fn build_http_clients(proxy: &ProxyConfig, password: Option<&str>) -> NetResult<
             .read_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(12)
     };
-    let http = apply(base())?.build().map_err(NetError::ClientInit)?;
-    let http_manual = apply(base().redirect(reqwest::redirect::Policy::none()))?
-        .build()
-        .map_err(NetError::ClientInit)?;
+    let follow = Policy::custom(|attempt| {
+        if attempt.previous().last().is_some_and(|from| gives_up_encryption(from, attempt.url())) {
+            return attempt.error("the next address is not encrypted");
+        }
+        Policy::limited(MAX_REDIRECTS).redirect(attempt)
+    });
+    let http = apply(base().redirect(follow))?.build().map_err(NetError::ClientInit)?;
+    let http_manual =
+        apply(base().redirect(Policy::none()))?.build().map_err(NetError::ClientInit)?;
     Ok(HttpClients { http, http_manual })
+}
+
+/// Nobody may read or change on the way what was asked for with encryption.
+fn gives_up_encryption(from: &Url, to: &Url) -> bool {
+    from.scheme() == "https" && to.scheme() != "https"
 }
 
 /// Shared async HTTP/2 client with retries, rate limiting, SQLite cache, and CAS blob caching.
@@ -209,6 +214,11 @@ impl NetClient {
             online: Arc::new(watch::Sender::new(true)),
             connection_check: CONNECTION_CHECK.to_string(),
         })
+    }
+
+    /// The same client, but downloads leave no copy in the blob store.
+    pub fn without_blobs(&self) -> Self {
+        Self { cas: None, ..self.clone() }
     }
 
     /// Rebuild the underlying HTTP clients with updated proxy settings. Takes effect immediately
@@ -580,7 +590,7 @@ impl NetClient {
         let (mut downloaded, mut reported) = (0_u64, 0_u64);
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|source| NetError::Http { url: req.url.clone(), source })?;
+            let chunk = chunk.map_err(|source| http_error(&req.url, source))?;
             downloaded += chunk.len() as u64;
             if let Some(hasher) = &mut hasher {
                 hasher.update(&chunk);
@@ -797,13 +807,18 @@ impl NetClient {
             }
             if current.origin() == origin {
                 for (name, value) in headers {
-                    req = req.header(name, value);
+                    req = match name.strip_prefix(SECRET_QUERY) {
+                        Some(name) => req.query(&[(name, value)]),
+                        None => req.header(name, value),
+                    };
                 }
             }
             if let Some(body) = &body {
                 req = req.body(body.clone());
             }
-            let resp = req.send().await.map_err(SendError::Request)?;
+            // The address may have a secret in it, which must not get into logs.
+            let sent = req.send().await.map_err(reqwest::Error::without_url);
+            let resp = sent.map_err(SendError::Request)?;
             if !resp.status().is_redirection() || resp.status() == StatusCode::NOT_MODIFIED {
                 return Ok(resp);
             }
@@ -814,8 +829,7 @@ impl NetClient {
                 .and_then(|target| current.join(target).ok())
                 .filter(|next| matches!(next.scheme(), "http" | "https"))
                 .ok_or(SendError::BadRedirect)?;
-            // Never step down from an encrypted to an unencrypted connection.
-            if (current.scheme() == "https" && next.scheme() != "https")
+            if gives_up_encryption(&current, &next)
                 || allow_redirect.is_some_and(|allowed| !allowed(&next))
             {
                 return Err(SendError::BadRedirect);
@@ -837,9 +851,17 @@ impl SendError {
         match self {
             Self::InvalidUrl => NetError::InvalidUrl(url.to_string()),
             Self::BadRedirect => NetError::BlockedRedirect(url.to_string()),
-            Self::Request(source) => NetError::Http { url: url.to_string(), source },
+            Self::Request(source) if source.is_redirect() => {
+                NetError::BlockedRedirect(url.to_string())
+            }
+            Self::Request(source) => http_error(url, source),
         }
     }
+}
+
+/// Errors of `reqwest` name the address themselves, with secrets that are not in `url`.
+fn http_error(url: &str, source: reqwest::Error) -> NetError {
+    NetError::Http { url: url.to_string(), source: source.without_url() }
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -860,10 +882,7 @@ async fn file_len(path: &Path) -> u64 {
 }
 
 async fn read_body(url: &str, resp: reqwest::Response) -> NetResult<Vec<u8>> {
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|source| NetError::Http { url: url.to_string(), source })
+    resp.bytes().await.map(|b| b.to_vec()).map_err(|source| http_error(url, source))
 }
 
 async fn read_limited(url: &str, resp: reqwest::Response, limit: usize) -> NetResult<Vec<u8>> {
@@ -874,7 +893,7 @@ async fn read_limited(url: &str, resp: reqwest::Response, limit: usize) -> NetRe
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|source| NetError::Http { url: url.to_string(), source })?;
+        let chunk = chunk.map_err(|source| http_error(url, source))?;
         if out.len() + chunk.len() > limit {
             return Err(too_large());
         }
@@ -898,4 +917,19 @@ fn cache_key(url: &str, headers: &Headers) -> String {
 fn verify_optional_sha1(body: &[u8], expected_sha1: Option<&str>) -> bool {
     expected_sha1
         .is_none_or(|expected| hash_bytes(body, HashAlgorithm::Sha1).eq_ignore_ascii_case(expected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirects_never_lose_encryption() {
+        let url = |raw: &str| Url::parse(raw).expect("address");
+        let [safe, plain] = ["https://a.example/x", "http://a.example/x"].map(url);
+        assert!(gives_up_encryption(&safe, &plain));
+        assert!(!gives_up_encryption(&plain, &safe));
+        assert!(!gives_up_encryption(&plain, &plain));
+        assert!(!gives_up_encryption(&safe, &safe));
+    }
 }

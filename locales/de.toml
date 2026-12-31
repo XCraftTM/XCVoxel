@@ -1305,6 +1305,7 @@ name = "Deutsch"
 "accounts.callback_err_title" = "Anmeldung nicht abgeschlossen"
 "accounts.callback_err_body" = "Kehre für Details zu XCVoxel zurück oder melde dich mit einem Code an."
 "accounts.not_approved" = "Mit deinem Konto ist alles in Ordnung, aber Mojang hat XCVoxel noch nicht freigegeben. Erst danach geht die Anmeldung."
+"accounts.expired" = "Die Anmeldung ist abgelaufen. Melde dich mit diesem Konto noch einmal an."
 "accounts.no_license" = "Diesem Konto gehört Minecraft: Java Edition nicht. Melde dich mit dem an, das das Spiel gekauft hat."
 "accounts.no_player_name" = "Diesem Konto gehört das Spiel, es hat aber noch keinen Spielernamen. Such dir auf minecraft.net einen aus und melde dich dann noch einmal an."
 
