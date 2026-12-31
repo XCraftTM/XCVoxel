@@ -3,6 +3,7 @@
 mod cards;
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -16,7 +17,7 @@ use gpui_kit::{
 };
 use xcvoxel_app::{AppError, AppResult};
 use xcvoxel_store::{
-    FormattedText, GalleryImage, LinkKind, ProjectDetails, ReleaseChannel, Version,
+    FormattedText, GalleryImage, LinkKind, ProjectDetails, ReleaseChannel, StoreProvider, Version,
 };
 
 use self::cards::Extras;
@@ -24,8 +25,8 @@ use super::content::type_label;
 use super::discover::{install_button, pick_button, releases};
 use crate::backend;
 use crate::components::{
-    ListScroll as _, button, card, choice, cover, empty_state, hint, list_item, list_slot,
-    nav_tabs, pressable, remote_icon, small_icon, switch, time_ago, u,
+    Disableable as _, ListScroll as _, button, card, choice, cover, empty_state, hint, list_item,
+    list_slot, nav_tabs, pressable, remote_icon, small_icon, switch, time_ago, u,
 };
 use crate::dialogs::install::{self, Wanted};
 use crate::dialogs::lightbox::{self, Picture};
@@ -57,7 +58,8 @@ pub struct ProjectPage {
     id: String,
     tab: Tab,
     details: Option<AppResult<ProjectDetails>>,
-    description: Option<RichText>,
+    /// The text, and the store it is from.
+    description: Option<(RichText, Arc<dyn StoreProvider>)>,
     versions: Option<AppResult<Vec<Version>>>,
     /// Also list versions that do not fit the instance.
     show_all: bool,
@@ -112,9 +114,10 @@ impl ProjectPage {
         let question = move || {
             let (launcher, store, id) = (launcher.clone(), store.clone(), id.clone());
             async move {
-                let details = launcher.registry().get(&store)?.project(&id).await?;
+                let store = launcher.registry().get(&store)?.clone();
+                let details = store.project(&id).await?;
                 let description = RichText::read(&details.body);
-                Ok((details, description))
+                Ok((details, (description, store)))
             }
         };
         backend::ask(cx, Duration::ZERO, question, |this, loaded: AppResult<_>, is_new, cx| {
@@ -330,7 +333,10 @@ impl ProjectPage {
 
     fn about(&self, state: &LauncherState) -> AnyElement {
         let p = state.palette;
-        let text = self.description.as_ref().map(|text| rich_text("description", text, p));
+        let text = self
+            .description
+            .as_ref()
+            .map(|(text, store)| rich_text("description", text, p).of_store(Some(store.clone())));
         v_flex()
             .id("about")
             .size_full()
@@ -362,8 +368,9 @@ impl ProjectPage {
                     "versions",
                     shown.len(),
                     cx.processor(move |this, range: Range<usize>, _, cx| {
+                        let releases = releases(&this.shell.read(cx).state);
                         let ixs = range.filter_map(|row| shown.get(row).copied());
-                        ixs.filter_map(|ix| this.version_row(ix, cx)).collect::<Vec<_>>()
+                        ixs.filter_map(|ix| this.version_row(ix, &releases, cx)).collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.scroll)
@@ -374,7 +381,12 @@ impl ProjectPage {
             .into_any_element()
     }
 
-    fn version_row(&self, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
+    fn version_row(
+        &self,
+        ix: usize,
+        releases: &[String],
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let state = &self.shell.read(cx).state;
         let p = state.palette;
         let (Some(Ok(details)), Some(Ok(versions))) = (&self.details, &self.versions) else {
@@ -383,7 +395,7 @@ impl ProjectPage {
         let version = versions.get(ix)?;
         let project = &details.summary;
         let mut facts = Vec::new();
-        let ranges = format::version_ranges(&releases(state), &version.mc_versions);
+        let ranges = format::version_ranges(releases, &version.mc_versions);
         facts.push(if ranges.is_empty() {
             version.mc_versions.join(", ")
         } else {
@@ -395,6 +407,8 @@ impl ProjectPage {
         let wanted = Wanted::version(project.clone(), version.clone());
         let current = self.installed.as_ref() == Some(&version.id);
         let inst = self.instance(state);
+        let is_busy =
+            inst.is_some_and(|inst| state.is_active(&inst.id) || state.is_changing(&inst.id));
         // Installing another version replaces the one that is there.
         let installed_label =
             if self.installed.is_some() { "action.change" } else { "action.install" };
@@ -403,12 +417,13 @@ impl ProjectPage {
             install_button(("install-version", ix), &self.shell, state, wanted, id, current)
         } else {
             let (shell, id) = (self.shell.clone(), inst.map(|inst| inst.id.clone()));
-            button(("install-version", ix)).label(state.t(installed_label)).on_click(
-                move |_, window, cx| {
+            button(("install-version", ix))
+                .label(state.t(installed_label))
+                .disabled(is_busy)
+                .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     install::start(&shell, wanted.clone(), id.as_deref(), window, cx);
-                },
-            )
+                })
         };
         let (shell, for_log) = (self.shell.clone(), version.clone());
         Some(list_slot(
@@ -509,6 +524,7 @@ fn failed(state: &LauncherState, err: &AppError, action: Option<AnyElement>) -> 
 
 struct Changelog {
     shell: Entity<XcVoxelShell>,
+    store: Option<Arc<dyn StoreProvider>>,
     text: Option<AppResult<Option<RichText>>>,
     _task: Task<()>,
 }
@@ -523,6 +539,7 @@ pub fn open_changelog(
     let title = SharedString::from(version.name.clone());
     let (launcher, shell) = (backend::launcher(cx), shell.clone());
     let version = version.clone();
+    let store = launcher.registry().get(&version.store_id).ok().cloned();
     let view = cx.new(|cx| {
         let work = async move {
             let text = match version.changelog {
@@ -536,7 +553,7 @@ pub fn open_changelog(
             Ok(text.map(|text| RichText::read(&text)).filter(|text| !text.is_empty()))
         };
         let task = backend::run(cx, work, |this: &mut Changelog, text, _| this.text = Some(text));
-        Changelog { shell, text: None, _task: task }
+        Changelog { shell, store, text: None, _task: task }
     });
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.title(title.clone()).w(px(620.0)).child(view.clone())
@@ -552,7 +569,9 @@ impl Render for Changelog {
             Some(Ok(None)) => {
                 hint(state.t("project.no_changelog"), state.palette).into_any_element()
             }
-            Some(Ok(Some(text))) => rich_text("text", text, state.palette).into_any_element(),
+            Some(Ok(Some(text))) => rich_text("text", text, state.palette)
+                .of_store(self.store.clone())
+                .into_any_element(),
         };
         v_flex().id("changelog").pt(u(6.0)).max_h(u(480.0)).overflow_y_scrollbar().child(body)
     }

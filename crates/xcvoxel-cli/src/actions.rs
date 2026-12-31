@@ -449,6 +449,7 @@ where
     Ok(json!({
         "installed": report.installed.iter().map(|(_, file)| file).collect::<Vec<_>>(),
         "downloadInBrowser": in_browser(&report.manual),
+        "notInstalled": report.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "errors": errors,
     }))
 }
@@ -591,7 +592,8 @@ where
     let version = match &want.version {
         Some(version) => {
             let registry = launcher.registry();
-            Some(registry.get(&project.store_id)?.version(&project.id, version).await?)
+            let store = registry.get(&project.store_id)?;
+            Some(store.version(&project.id, project.content_type, version).await?)
         }
         None => None,
     };
@@ -611,6 +613,7 @@ where
     Ok(json!({
         "installed": report.installed.iter().map(|(_, file)| file).collect::<Vec<_>>(),
         "downloadInBrowser": in_browser(&report.manual),
+        "notInstalled": report.left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "warnings": warnings,
     }))
 }

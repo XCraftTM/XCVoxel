@@ -4,6 +4,7 @@ use std::sync::{Arc, PoisonError};
 
 use tracing::warn;
 use xcvoxel_core::{StoreConfigRecord, StoreKind, StoreTrustTier};
+use xcvoxel_net::{HashAlgorithm, hash_bytes};
 use xcvoxel_plugin::{InstalledPlugin, PluginHost, PluginKind, plugin_store};
 use xcvoxel_store::StoreRegistry;
 use xcvoxel_store_builtin::{AuthMethod, SecretNeed, build_store, probe_store, secret_need};
@@ -33,6 +34,23 @@ fn secret_key(store_id: &str) -> String {
 
 pub(crate) fn plugin_secret_key(plugin_id: &str, key: &str) -> String {
     format!("plugin:{plugin_id}:{key}")
+}
+
+/// The id for a store the user adds. Its server chose the one in `record`, and only gets what
+/// belongs to it if the user already added the same address.
+fn store_id(record: &StoreConfigRecord, known: &[StoreConfigRecord]) -> String {
+    let is_same = |store: &&StoreConfigRecord| {
+        store.trust_tier == StoreTrustTier::UserAdded && store.base_url == record.base_url
+    };
+    if let Some(store) = known.iter().find(is_same) {
+        return store.id.clone();
+    }
+    if known.iter().all(|store| store.id != record.id) {
+        return record.id.clone();
+    }
+    let address = record.base_url.as_deref().unwrap_or_default();
+    let hash = hash_bytes(address.as_bytes(), HashAlgorithm::Sha256);
+    format!("{}-{}", record.id, &hash[..16])
 }
 
 impl Launcher {
@@ -141,6 +159,13 @@ impl Launcher {
 
     /// Add a store found with [`Self::probe_store`]. Adding it again updates it.
     pub fn add_store(&self, record: &StoreConfigRecord, secret: Option<&str>) -> AppResult<()> {
+        let known = self.db().list_stores()?;
+        let id = store_id(record, &known);
+        if known.iter().all(|store| store.id != id) {
+            // Left behind if it could not be removed together with an older store.
+            let _ = self.inner.vault.delete_secret(&secret_key(&id));
+        }
+        let record = &StoreConfigRecord { id, ..record.clone() };
         if let Some(secret) = secret.map(str::trim).filter(|secret| !secret.is_empty()) {
             self.inner.vault.set_secret(&secret_key(&record.id), secret)?;
         }
@@ -198,6 +223,44 @@ mod tests {
     use crate::instances::tests::launcher;
 
     use super::*;
+
+    #[test]
+    fn a_new_store_never_takes_the_place_of_another() {
+        let (_tmp, launcher) = launcher();
+        let add = |address: &str, name: &str, secret: Option<&str>| {
+            let store = StoreConfigRecord {
+                id: "ext.team".into(),
+                name: name.into(),
+                kind: StoreKind::ModrinthCompat,
+                base_url: Some(address.into()),
+                enabled: true,
+                priority: 100,
+                trust_tier: StoreTrustTier::UserAdded,
+                accent_color: String::new(),
+                config_json: "{}".into(),
+                created_at: 0,
+            };
+            launcher.add_store(&store, secret).expect("add");
+        };
+        let added = || -> Vec<StoreConfigRecord> {
+            let stores = launcher.db().list_stores().expect("stores").into_iter();
+            stores.filter(|store| store.trust_tier == StoreTrustTier::UserAdded).collect()
+        };
+        add("https://a.example.org/v2", "A", Some("key"));
+        add("https://b.example.org/v2", "B", None);
+        let stores = added();
+        assert_eq!(stores.len(), 2);
+        let [a, b] = ["A", "B"].map(|name| stores.iter().find(|s| s.name == name).expect(name));
+        assert_eq!(a.id, "ext.team");
+        assert!(launcher.has_store_secret(a) && !launcher.has_store_secret(b));
+
+        // Each of them is still found by its address, also without the other one.
+        launcher.delete_store("ext.team").expect("delete");
+        add("https://b.example.org/v2", "B again", None);
+        let stores = added();
+        assert_eq!((stores.len(), stores[0].name.as_str()), (1, "B again"));
+        assert_eq!(stores[0].id, b.id);
+    }
 
     #[test]
     fn stores_without_their_key_are_left_out() {

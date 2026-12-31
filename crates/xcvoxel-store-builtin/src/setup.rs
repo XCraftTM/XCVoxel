@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use xcvoxel_core::{StoreConfigRecord, StoreKind, StoreTrustTier, unix_now};
 use xcvoxel_net::{Headers, NetClient, NetError};
-use xcvoxel_store::{StoreError, StoreProvider, StoreResult};
+use xcvoxel_store::{EXTERNAL, StoreError, StoreProvider, StoreResult};
 
 use crate::atlauncher::AtLauncher;
 use crate::curseforge::CurseForge;
@@ -243,7 +243,7 @@ impl Probe<'_> {
         options: &StoreOptions,
     ) -> StoreConfigRecord {
         StoreConfigRecord {
-            id: format!("ext.{}", id.to_ascii_lowercase()),
+            id: format!("{EXTERNAL}{}", id.to_ascii_lowercase()),
             name,
             kind,
             base_url: Some(base_url),

@@ -222,7 +222,7 @@ struct RawVersions {
 
 #[derive(Deserialize)]
 struct RawLookup {
-    versions: HashMap<String, RawVersion>,
+    versions: HashMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -406,7 +406,7 @@ impl XcStore {
             identify: is_static || manifest.can("hash_sha512"),
             batch_updates: is_static || manifest.can("updates"),
             lookup_by_slug: true,
-            fine_search: false,
+            ..StoreCapabilities::default()
         };
         Ok(Self {
             info: info_from(record, manifest.content_types(), capabilities),
@@ -566,7 +566,10 @@ impl XcStore {
             .collect::<StoreResult<Vec<_>>>()?;
         Ok(Version {
             store_id: self.info.id.clone(),
-            project_id: raw.project_id.unwrap_or_else(|| project_id.to_string()),
+            project_id: raw
+                .project_id
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| project_id.to_string()),
             id: raw.id,
             name: raw.name,
             channel: match raw.channel.as_deref() {
@@ -692,9 +695,12 @@ impl XcStore {
         };
         let mut found = HashMap::new();
         for (index, file) in files.iter().enumerate() {
-            if let Some(raw) = answer.versions.remove(&file.sha512) {
-                found.insert(index, self.version_from("", raw)?);
-            }
+            let Some(raw) = answer.versions.remove(&file.sha512) else { continue };
+            // An unusable version, or one of no project, is as good as none.
+            let version = serde_json::from_value(raw).ok();
+            let version = version.and_then(|raw| self.version_from("", raw).ok());
+            let version = version.filter(|version| !version.project_id.is_empty());
+            found.extend(version.map(|version| (index, version)));
         }
         Ok(found)
     }
@@ -822,6 +828,13 @@ impl StoreProvider for XcStore {
         Ok(SearchPage { items: query.page_of(found), total })
     }
 
+    fn may_show(&self, url: &str) -> bool {
+        match &self.source {
+            Source::Script(script) => Url::parse(url).is_ok_and(|url| script.may_use(&url)),
+            _ => true,
+        }
+    }
+
     async fn project(&self, id: &str) -> StoreResult<ProjectDetails> {
         let raw = if let Some(catalog) = self.catalog().await? {
             let found =
@@ -930,8 +943,10 @@ impl StoreProvider for XcStore {
         };
         let mut found = HashMap::new();
         for (index, file) in files.iter().enumerate() {
-            if let Some((project, version)) = Self::find_file(&catalog, file) {
-                found.insert(index, self.version_from(&project.id, version.clone())?);
+            if let Some((project, version)) = Self::find_file(&catalog, file)
+                && let Ok(version) = self.version_from(&project.id, version.clone())
+            {
+                found.insert(index, version);
             }
         }
         Ok(found)
@@ -948,8 +963,9 @@ impl StoreProvider for XcStore {
         };
         let mut found = HashMap::new();
         for (index, file) in files.iter().enumerate() {
-            if let Some((project, _)) = Self::find_file(&catalog, file) {
-                let versions = self.versions_of(project, content_type, target)?;
+            if let Some((project, _)) = Self::find_file(&catalog, file)
+                && let Ok(versions) = self.versions_of(project, content_type, target)
+            {
                 found.extend(xcvoxel_store::resolve::pick(versions).map(|v| (index, v)));
             }
         }
@@ -1108,6 +1124,62 @@ mod tests {
 
         let versions = store.versions("p1", ContentType::Mod, &Target::default()).await;
         assert!(versions.is_err(), "weak checksums are not enough");
+    }
+
+    #[tokio::test]
+    async fn one_bad_answer_does_not_spoil_the_others() {
+        let server = MockServer::start().await;
+        let version = |id: &str, project: Option<&str>| {
+            json!({ "id": id, "name": id, "projectId": project,
+                "files": [{ "name": "a.jar", "url": "https://e.org/a.jar", "hashes": { "sha512": "a" } }] })
+        };
+        let answer = json!({ "versions": {
+            "good": version("v1", Some("p1")), "homeless": version("v2", None),
+            "empty": version("v3", Some("")), "broken": { "id": 5 },
+        } });
+        Mock::given(path("/api/hashes/lookup"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+        let manifest =
+            manifest(&server, json!({ "mode": "dynamic", "apiBase": "/api" })).expect("manifest");
+        let net = NetClient::new(None, false).expect("client");
+        let store = XcStore::new(&net, &record(), &manifest, Vec::new()).expect("store");
+        let files = ["homeless", "good", "broken", "empty"].map(|hash| LocalFile {
+            path: "x.jar".into(),
+            sha1: String::new(),
+            sha256: String::new(),
+            sha512: hash.into(),
+            fingerprint: 0,
+        });
+        let found = store.identify(&files).await.expect("identify");
+        assert_eq!((found.len(), found[&1].project_id.as_str()), (1, "p1"));
+    }
+
+    struct Script;
+
+    #[async_trait]
+    impl StoreScript for Script {
+        async fn call(&self, function: &'static str, _: Vec<Value>) -> StoreResult<Value> {
+            Err(StoreError::Unsupported(function))
+        }
+
+        fn may_use(&self, url: &Url) -> bool {
+            url.host_str() == Some("e.org")
+        }
+
+        fn fill_secrets(&self, text: &str) -> String {
+            text.to_string()
+        }
+    }
+
+    #[test]
+    fn texts_of_plugins_only_show_pictures_of_allowed_servers() {
+        let net = NetClient::new(None, false).expect("client");
+        let (can, script) = (StoreCapabilities::default(), Arc::new(Script));
+        let store = XcStore::from_script(&net, &record(), vec![ContentType::Mod], can, script);
+        assert!(store.may_show("https://e.org/a.png"));
+        assert!(!store.may_show("https://other.org/a.png") && !store.may_show("a.png"));
     }
 
     #[test]

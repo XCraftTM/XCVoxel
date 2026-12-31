@@ -4,16 +4,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use futures_util::future::join_all;
+use futures_util::{StreamExt as _, stream};
 use tracing::warn;
 use xcvoxel_core::{ContentType, in_parallel};
 use xcvoxel_instance::index::enabled_name;
 use xcvoxel_instance::{ContentItem, TrackedFile, broken_by_update, version_from_name};
 use xcvoxel_net::FileHashes;
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::model::{LocalFile, ReleaseChannel, Target, Version};
 use crate::registry::StoreRegistry;
 use crate::resolve::pick_with_channel;
+
+/// Projects that are looked up at the same time. More would keep the user's own searches waiting
+/// behind them.
+const LOOKUPS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCandidate {
@@ -32,7 +37,7 @@ pub struct ContentUpdates {
     /// Names on disk of files that stay as they are, because the mod with the given name does
     /// not work with any newer version.
     pub held_back: BTreeMap<String, String>,
-    /// Stores that could not be asked.
+    /// Stores that could not be asked about everything.
     pub errors: Vec<String>,
 }
 
@@ -161,20 +166,25 @@ pub async fn find_updates_with_channel(
         }
     }
     let checks = by_store.into_iter().map(|(store_id, files)| async move {
-        let result =
-            check_store(registry, store_id, &files, content_type, target, min_channel).await;
-        (store_id, result)
+        let mut failed = Vec::new();
+        let args = (content_type, target, min_channel);
+        let result = check_store(registry, store_id, &files, args, &mut failed).await;
+        (store_id, result, failed)
     });
     let (mut updates, mut errors) = (Vec::new(), Vec::new());
-    for (store_id, result) in join_all(checks).await {
+    for (store_id, result, failed) in join_all(checks).await {
         match result {
             Ok(found) => updates.extend(found),
             Err(err) => errors.push(format!("{store_id}: {err}")),
         }
+        if let Some((_, err)) = failed.first() {
+            let names: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+            errors.push(format!("{store_id} ({}): {err}", names.join(", ")));
+        }
     }
+    updates.retain(|update| !is_rejected(update));
     updates.sort_by_key(|update| update.tracked.name.to_lowercase());
 
-    let updated: HashSet<String> = updates.iter().map(|update| update.file_name.clone()).collect();
     // An enabled mod that does not even fit the target Minecraft version or loader (for example
     // right after changing an instance's MC version) must not hold back updates for other mods.
     let accepted_mc: Vec<String> =
@@ -190,32 +200,44 @@ pub async fn find_updates_with_channel(
     let compatible_items: Vec<ContentItem> =
         items.iter().filter(compatible_for_target).cloned().collect();
     let mut found = ContentUpdates { errors, ..ContentUpdates::default() };
-    for mut update in updates {
-        let Some(item) = items.iter().find(|item| item.file_name == update.file_name) else {
-            continue;
-        };
-        // A mod that gets an update itself is expected to follow.
-        let blocked_by = match new_version(item, &update.version) {
-            Some(version) => broken_by_update(&compatible_items, item, &version)
-                .filter(|other| !updated.contains(&other.file_name)),
-            None => None,
-        };
-        if let Some(other) = blocked_by {
-            match older_update(registry, &compatible_items, item, &update, content_type, target)
-                .await
-            {
-                Some(version) => update.version = version,
-                None => {
+    loop {
+        // Mods that get an update themselves are expected to follow. Once one of them is held
+        // back, the others have to work with the version that stays.
+        let updated: HashSet<&str> = updates.iter().map(|update| &*update.file_name).collect();
+        let stays = |item: &&ContentItem| !updated.contains(&*item.file_name);
+        let others: Vec<ContentItem> = compatible_items.iter().filter(stays).cloned().collect();
+        let before = updates.len();
+        let mut left = Vec::with_capacity(before);
+        for mut update in updates {
+            let Some(item) = items.iter().find(|item| item.file_name == update.file_name) else {
+                continue;
+            };
+            let version = new_version(item, &update.version);
+            let blocked_by = version.and_then(|v| broken_by_update(&others, item, &v));
+            if let Some(other) = blocked_by {
+                let older = older_update(registry, &others, item, &update, content_type, target);
+                let Some(version) = older.await else {
                     found.held_back.insert(update.file_name, other.title().to_string());
                     continue;
-                }
+                };
+                update.version = version;
+            }
+            if !is_rejected(&update) {
+                left.push(update);
             }
         }
-        if update.tracked.rejected.as_ref() != Some(&update.version.id) {
-            found.updates.push(update);
+        updates = left;
+        if updates.len() == before {
+            break;
         }
     }
+    found.updates = updates;
     found
+}
+
+/// Whether the user went back from this version, or it turned out not to fit.
+fn is_rejected(update: &UpdateCandidate) -> bool {
+    update.tracked.rejected.as_ref() == Some(&update.version.id)
 }
 
 /// Version the mod file of `version` declares, as far as its name tells.
@@ -241,13 +263,14 @@ async fn older_update(
     })
 }
 
+/// Look for updates in one store. Projects it could not be asked about go into `failed`, with
+/// their names.
 async fn check_store(
     registry: &StoreRegistry,
     store_id: &str,
     files: &[(&ContentItem, &TrackedFile)],
-    content_type: ContentType,
-    target: &Target,
-    min_channel: ReleaseChannel,
+    (content_type, target, min_channel): (ContentType, &Target, ReleaseChannel),
+    failed: &mut Vec<(String, StoreError)>,
 ) -> StoreResult<Vec<UpdateCandidate>> {
     let store = registry.get(store_id)?;
     let mut updates = Vec::new();
@@ -271,7 +294,8 @@ async fn check_store(
         }
     }
     let lookups = remaining.into_iter().map(|(item, tracked)| async move {
-        let mut versions = store.versions(&tracked.project_id, content_type, target).await?;
+        let versions = store.versions(&tracked.project_id, content_type, target).await;
+        let mut versions = versions.map_err(|err| (tracked.name.clone(), err))?;
         // Files already on a pre-release may move on to newer pre-releases; otherwise follow `min_channel`.
         let current = versions.iter().position(|version| version.id == tracked.version_id);
         let on_pre_release = current.is_some_and(|i| versions[i].channel < min_channel);
@@ -290,13 +314,15 @@ async fn check_store(
         } else {
             pick_with_channel(versions, target, min_channel)
         };
-        StoreResult::Ok(newest.and_then(|version| candidate(item, tracked, version)))
+        Ok(newest.and_then(|version| candidate(item, tracked, version)))
     });
-    for result in join_all(lookups).await {
+    let lookups: Vec<_> = lookups.collect();
+    let mut results = stream::iter(lookups).buffer_unordered(LOOKUPS);
+    while let Some(result) = results.next().await {
         match result {
             Ok(found) => updates.extend(found),
-            Err(crate::StoreError::NotFound(_)) => {}
-            Err(err) => return Err(err),
+            Err((_, StoreError::NotFound(_))) => {}
+            Err(error) => failed.push(error),
         }
     }
     Ok(updates)
@@ -396,6 +422,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_failed_lookup_leaves_the_other_updates() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut store = FakeStore::new("one");
+        store.versions =
+            vec![version("one", "a", "a2", "1.21", &[]), version("one", "a", "a1", "1.21", &[])];
+        store.broken_project = "one-b";
+        let registry = StoreRegistry::new(vec![Arc::new(store)]);
+        let items = [item(&tmp, "a", "a1", false), item(&tmp, "b", "b1", false)];
+        let target = Target::new("1.21", LoaderKind::Fabric);
+        let found = find_updates(&registry, &items, ContentType::Mod, &target).await;
+        assert_eq!(found.updates[0].version.id, "a2");
+        assert_eq!(found.errors, ["one (b): the store took too long to answer"]);
+    }
+
+    #[tokio::test]
     async fn unknown_files_and_versions_without_a_name_are_looked_up() {
         let tmp = TempDir::new().expect("temp dir");
         let mut store = FakeStore::new("one").with_project("a", "Mod A").with_project("p", "Pack");
@@ -477,6 +518,7 @@ mod tests {
             with_meta(item(&tmp, "main", "main1", false), needs_old_lib),
         ];
         let target = Target::new("1.21", LoaderKind::Fabric);
+        let needs = |items: &[ContentItem]| items[1].meta.clone().expect("metadata");
         let look = async |versions: &[&str]| {
             let mut store = FakeStore::new("one");
             store.versions = versions.iter().map(|id| named(id)).collect();
@@ -491,6 +533,32 @@ mod tests {
         let found = look(&["lib0.9.0", "lib0.8.2", "lib0.8.1"]).await;
         assert_eq!(found.updates[0].version.id, "lib0.8.2");
         assert!(found.held_back.is_empty());
+
+        // "Main" gets an update and is expected to follow, but "Second" stays as it is.
+        let second = ModMetadata { id: "second".into(), name: "SECOND".into(), ..needs(&items) };
+        let more = [&items[..], &[with_meta(item(&tmp, "second", "second1", false), second)]];
+        let more = more.concat();
+        let look = async |items: &[ContentItem]| {
+            let mut store = FakeStore::new("one");
+            store.versions = vec![
+                named("lib0.9.0"),
+                named("lib0.8.1"),
+                version("one", "main", "main2", "1.21", &[]),
+                version("one", "main", "main1", "1.21", &[]),
+            ];
+            let registry = StoreRegistry::new(vec![Arc::new(store)]);
+            find_updates(&registry, items, ContentType::Mod, &target).await
+        };
+        assert_eq!(look(&items).await.updates.len(), 2);
+        let found = look(&more).await;
+        assert_eq!(found.held_back["lib-0.8.1.jar"], "SECOND");
+        assert_eq!(found.updates.len(), 1);
+
+        // An update the user went back from does not follow either.
+        let mut items = items;
+        items[1].tracked.as_mut().expect("tracked").rejected = Some("main2".into());
+        let found = look(&items).await;
+        assert_eq!((found.updates.len(), &*found.held_back["lib-0.8.1.jar"]), (0, "MAIN"));
 
         // After upgrading the instance to a newer Minecraft version, a mod stuck on an old MC
         // version must not hold back updates of other mods.

@@ -230,9 +230,11 @@ impl Modrinth {
             ContentType::DataPack,
         ];
         let capabilities = StoreCapabilities {
+            identify: true,
             batch_updates: true,
+            lookup_by_slug: true,
             fine_search: official,
-            ..StoreCapabilities::FULL
+            release_types: false,
         };
         Self {
             info: info_from(record, content_types, capabilities),
@@ -628,7 +630,12 @@ impl StoreProvider for Modrinth {
         Ok(versions)
     }
 
-    async fn version(&self, _project_id: &str, version_id: &str) -> StoreResult<Version> {
+    async fn version(
+        &self,
+        _project_id: &str,
+        _content_type: ContentType,
+        version_id: &str,
+    ) -> StoreResult<Version> {
         let raw: RawVersion =
             self.api.get(&format!("/version/{}", segment(version_id)), &[], LONG).await?;
         Ok(self.version_from(raw))

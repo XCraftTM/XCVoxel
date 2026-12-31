@@ -78,6 +78,7 @@ impl Filters {
         self.options.clear();
         self.without.clear();
         self.needs.clear();
+        self.release_types.clear();
     }
 
     fn count(&self) -> usize {
@@ -728,7 +729,14 @@ impl DiscoverPage {
         )
     }
 
-    fn release_types(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
+    /// Only where one of the searched stores can tell them apart.
+    fn release_types(&self, state: &LauncherState, cx: &Context<Self>) -> Option<AnyElement> {
+        let (registry, only) = (backend::launcher(cx).registry(), self.store(cx));
+        let mut stores = registry.offering(self.shown.content).map(|store| store.info());
+        let is_searched = |id: &String| only.as_ref().is_none_or(|only| only == id);
+        if !stores.any(|store| is_searched(&store.id) && store.capabilities.release_types) {
+            return None;
+        }
         let chips = [
             (ReleaseChannel::Release, "channel.release"),
             (ReleaseChannel::Beta, "channel.beta"),
@@ -736,7 +744,7 @@ impl DiscoverPage {
         ]
         .map(|(ch, key)| Chip { filter: Filter::ReleaseType(ch), label: state.t(key), icon: None })
         .into();
-        self.group("filter.release_type", chips, 3, Ways::On, state, cx)
+        Some(self.group("filter.release_type", chips, 3, Ways::On, state, cx))
     }
 
     pub(super) fn filter_panel(&self, state: &LauncherState, cx: &Context<Self>) -> AnyElement {
@@ -752,7 +760,7 @@ impl DiscoverPage {
             show_version_and_loader.then(|| self.loaders(state, cx)).flatten(),
             group(FilterKind::Loader, Ways::Both),
             group(FilterKind::Environment, Ways::On),
-            Some(self.release_types(state, cx)),
+            self.release_types(state, cx),
         ];
         let second = [
             (self.groups_task.is_some() && self.groups.is_empty()).then(|| outline(p)),

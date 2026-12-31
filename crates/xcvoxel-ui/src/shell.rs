@@ -457,7 +457,7 @@ impl XcVoxelShell {
             let registry = launcher.registry();
             let store = registry.get(&store)?;
             let project = store.project(&project).await?.summary;
-            let version = store.version(&project.id, &version).await?;
+            let version = store.version(&project.id, project.content_type, &version).await?;
             AppResult::Ok(Wanted::version(project, version))
         };
         backend::run_in(window, cx, work, |shell: &mut Self, wanted, window, cx| match wanted {

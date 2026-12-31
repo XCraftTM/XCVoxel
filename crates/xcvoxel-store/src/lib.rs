@@ -11,9 +11,10 @@ pub mod resolve;
 pub mod update;
 
 pub use async_trait::async_trait;
-pub use error::{StoreError, StoreResult};
+pub use error::{StoreError, StoreResult, TOO_MANY_REQUESTS};
 pub use install::{
-    InstallReport, InstanceDirs, download_main_file, go_back, install_items, tracked_file,
+    InstallReport, InstanceDirs, LeftOut, Misfit, download_main_file, go_back, install_items,
+    tracked_file,
 };
 pub use manual::{ManualDownload, find_downloaded, import_downloaded};
 pub use model::{
@@ -23,7 +24,7 @@ pub use model::{
     SearchPage, SearchQuery, Side, SortBy, Target, Version, VersionDependency, VersionFile,
 };
 pub use provider::{StoreCapabilities, StoreInfo, StoreProvider};
-pub use registry::{SearchHit, StoreRegistry, StoreSearchResult, UnifiedSearch};
+pub use registry::{EXTERNAL, SearchHit, StoreRegistry, StoreSearchResult, UnifiedSearch};
 pub use resolve::{InstallPlan, PlannedItem, Unresolved, plan_install, plan_missing_mods};
 pub use update::{
     ContentUpdates, UpdateCandidate, complete_origins, find_updates, find_updates_with_channel,

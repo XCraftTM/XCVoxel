@@ -3,8 +3,10 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use xcvoxel_core::{ArgumentOptions, JvmPreset, LoaderKind, MemoryOptions, OwnOptions, ZipReader};
-use xcvoxel_instance::{CustomPatch, InstanceSettings};
+use xcvoxel_core::{
+    ArgumentOptions, ContentType, JvmPreset, LoaderKind, MemoryOptions, OwnOptions, ZipReader,
+};
+use xcvoxel_instance::{ContentKind, CustomPatch, InstanceSettings};
 use xcvoxel_net::FileHashes;
 use xcvoxel_store::{FileSource, PackFile, PackPlan, StoreRegistry, VersionFile};
 
@@ -118,7 +120,10 @@ pub(super) async fn read(path: &Path, registry: &StoreRegistry) -> PackResult<Pr
                     None => name.to_string(),
                 })
             })?;
-            let version = store.version(&origin.project, &origin.version).await?;
+            let mut kinds = ContentKind::ALL.into_iter();
+            let kind = kinds.find(|kind| file.path.starts_with(kind.dir_name()));
+            let content = kind.map_or(ContentType::Mod, ContentKind::content_type);
+            let version = store.version(&origin.project, content, &origin.version).await?;
             let name = file.path.rsplit('/').next().unwrap_or_default();
             let mut files = version.files;
             let index = files.iter().position(|file| file.file_name == name).unwrap_or(0);

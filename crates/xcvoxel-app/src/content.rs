@@ -186,7 +186,8 @@ impl Launcher {
                         ProjectSummary::new(&file.store_id, &file.project_id, &label, content_type)
                     }
                 };
-                if let Ok(version) = store.version(&file.project_id, &file.version_id).await
+                let version = store.version(&file.project_id, content_type, &file.version_id);
+                if let Ok(version) = version.await
                     && target.accepts(&version, content_type)
                 {
                     return Ok(Ok((summary, version)));
@@ -209,10 +210,19 @@ impl Launcher {
                 Err(name) => unresolved.push(Unresolved { name, needed_by: String::new() }),
             }
         }
-        let installed = self.tracked_files(inst);
+        let installed = self.installed(inst).await?;
         let mut plan = plan_install(&registry, wanted, &target, &installed).await?;
         plan.unresolved.append(&mut unresolved);
+        // The instance had them before, so they are what the user wants.
+        plan.items.iter_mut().for_each(|item| item.picked = true);
         Ok(plan)
+    }
+
+    /// Everything in the folders for content.
+    async fn installed(&self, inst: &InstanceRecord) -> AppResult<Vec<ContentItem>> {
+        let (launcher, inst) = (self.clone(), inst.clone());
+        let scan = move |kind| launcher.scan_content(&inst, kind);
+        blocking(move || Ok(ContentKind::ALL.into_iter().flat_map(scan).collect())).await
     }
 
     /// The newest version of a project, for an instance if there is one.
@@ -269,6 +279,11 @@ impl Launcher {
         fallback_target: Option<Target>,
     ) -> AppResult<InstallPlan> {
         let primary = self.target_of(inst);
+        let picked: Vec<_> = projects
+            .iter()
+            .filter(|(_, version)| version.is_some())
+            .map(|(project, _)| project.clone())
+            .collect();
         let (mut wanted, mut unresolved, mut last) = (Vec::new(), Vec::new(), None);
         {
             let fallback_ref = fallback_target.as_ref();
@@ -321,9 +336,12 @@ impl Launcher {
             }
             None => primary,
         };
-        let installed = self.tracked_files(inst);
+        let installed = self.installed(inst).await?;
         let mut plan = plan_install(&self.registry(), wanted, &dep_target, &installed).await?;
         plan.unresolved.append(&mut unresolved);
+        for item in &mut plan.items {
+            item.picked = picked.iter().any(|project| project.is(&item.project));
+        }
         Ok(plan)
     }
 
@@ -339,12 +357,20 @@ impl Launcher {
                 ProjectSummary::new(&old.store_id, old.project_id, old.name, content_type);
             (project, Some(version))
         };
-        self.plan_content(inst, updates.into_iter().map(wanted).collect()).await
+        let mut plan = self.plan_content(inst, updates.into_iter().map(wanted).collect()).await?;
+        // The launcher picked these versions, not the user.
+        plan.items.iter_mut().for_each(|item| item.picked = false);
+        Ok(plan)
     }
 
-    /// Look for mods other mods are missing.
-    pub async fn plan_missing(&self, inst: &InstanceRecord, ids: &[String]) -> InstallPlan {
-        plan_missing_mods(&self.registry(), ids, &self.target_of(inst)).await
+    /// Look for mods other mods are missing, first among those that are switched off.
+    pub async fn plan_missing(
+        &self,
+        inst: &InstanceRecord,
+        ids: &[String],
+    ) -> AppResult<InstallPlan> {
+        let installed = self.installed(inst).await?;
+        Ok(plan_missing_mods(&self.registry(), ids, &self.target_of(inst), &installed).await)
     }
 
     /// Install planned items. Files that need the browser are remembered for later.
@@ -367,8 +393,9 @@ impl Launcher {
             game: &self.game_dir(inst),
             staging: staging.path(),
         };
+        let (target, concurrency) = (self.target_of(inst), self.concurrency());
         let report =
-            install_items(self.net(), dirs, items, self.concurrency(), on_progress).await?;
+            install_items(self.net(), dirs, items, &target, concurrency, on_progress).await?;
         self.remember_manual(inst, &report.manual)?;
         Ok(report)
     }

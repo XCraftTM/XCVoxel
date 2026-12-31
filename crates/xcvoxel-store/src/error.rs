@@ -2,6 +2,9 @@ use thiserror::Error;
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// How the error says that a store wants no more questions for a while.
+pub const TOO_MANY_REQUESTS: &str = "the store got too many requests, try again later";
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("network error: {0}")]
@@ -21,6 +24,9 @@ pub enum StoreError {
 
     #[error("the store refused the key or sign-in")]
     AuthRejected,
+
+    #[error("{TOO_MANY_REQUESTS}")]
+    TooManyRequests,
 
     #[error("not found: {0}")]
     NotFound(String),
@@ -49,6 +55,7 @@ impl StoreError {
     pub fn from_net(err: xcvoxel_net::NetError) -> Self {
         match err {
             xcvoxel_net::NetError::HttpStatus { status: 401 | 403, .. } => Self::AuthRejected,
+            xcvoxel_net::NetError::HttpStatus { status: 429, .. } => Self::TooManyRequests,
             xcvoxel_net::NetError::HttpStatus { status: 404 | 410, url } => Self::NotFound(url),
             other => Self::Net(other),
         }

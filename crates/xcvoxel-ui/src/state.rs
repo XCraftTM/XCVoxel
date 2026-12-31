@@ -27,7 +27,7 @@ use xcvoxel_launch::{CrashHint, LaunchStage, LogStream, NEEDS_ROSETTA};
 use xcvoxel_meta::VersionManifestV2;
 use xcvoxel_net::{DownloadProgress, OFFLINE};
 use xcvoxel_plugin::InstalledPlugin;
-use xcvoxel_store::ProjectSummary;
+use xcvoxel_store::{ProjectSummary, TOO_MANY_REQUESTS};
 
 use crate::format;
 use crate::reorder::successor;
@@ -659,6 +659,7 @@ impl LauncherState {
             (IN_USE, "notice.in_use"),
             (HAS_LINKS, "notice.has_links"),
             (SEARCHING, "notice.searching"),
+            (TOO_MANY_REQUESTS, "stores.too_many_requests"),
             (NEEDS_ROSETTA, "notice.needs_rosetta"),
             (APP_NOT_APPROVED, "accounts.not_approved"),
             (SIGN_IN_EXPIRED, "accounts.expired"),

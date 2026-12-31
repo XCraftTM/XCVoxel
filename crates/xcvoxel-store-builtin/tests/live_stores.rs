@@ -84,7 +84,7 @@ async fn modrinth() {
     println!("{names:?}, unresolved {:?}", plan.unresolved);
     assert!(names.contains(&"Sodium"));
     let missing = ["fabric-api".to_string(), "cloth-config".to_string()];
-    let plan = plan_missing_mods(&registry, &missing, &target).await;
+    let plan = plan_missing_mods(&registry, &missing, &target, &[]).await;
     assert_eq!(plan.items.len(), 2, "{:?}", plan.unresolved);
 }
 

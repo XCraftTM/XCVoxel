@@ -3,14 +3,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xcvoxel_core::{CoreError, safe_join};
-use xcvoxel_instance::content::DISABLED_SUFFIX;
-use xcvoxel_instance::{ContentIndex, ContentKind, InstanceError, TrackedFile};
+use xcvoxel_core::{ContentType, CoreError, LoaderKind, in_parallel, safe_join};
+use xcvoxel_instance::content::{DISABLED_SUFFIX, set_enabled};
+use xcvoxel_instance::index::enabled_name;
+use xcvoxel_instance::{
+    ContentIndex, ContentItem, ContentKind, InstanceError, ModMetadata, TrackedFile, inspect_mod,
+};
 use xcvoxel_net::{DownloadProgress, DownloadRequest, NetClient};
 
 use crate::error::{StoreError, StoreResult};
 use crate::manual::ManualDownload;
-use crate::model::{FileSource, Version, VersionFile};
+use crate::model::{FileSource, Target, Version, VersionFile};
 use crate::resolve::PlannedItem;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -19,6 +22,34 @@ pub struct InstallReport {
     pub installed: Vec<(ContentKind, String)>,
     /// Files the user has to fetch in the browser.
     pub manual: Vec<ManualDownload>,
+    /// Files that are not what their store said.
+    pub left_out: Vec<LeftOut>,
+}
+
+/// A mod that was downloaded, but not installed after a look into its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub name: String,
+    pub version: String,
+    pub reason: Misfit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Misfit {
+    /// It is made for other versions of Minecraft or another loader, which these are.
+    MadeFor(String),
+    /// It does not contain the mod with this id.
+    OtherMod(String),
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { name, version, reason } = self;
+        match reason {
+            Misfit::MadeFor(target) => write!(f, "{name} {version} is really made for {target}"),
+            Misfit::OtherMod(id) => write!(f, "{name} {version} does not contain {id}"),
+        }
+    }
 }
 
 /// The index entry for an item.
@@ -54,11 +85,13 @@ pub struct InstanceDirs<'a> {
 
 /// Download all items and replace older versions of the same projects.
 ///
-/// Nothing in the instance changes before every download has arrived and was verified.
+/// Nothing in the instance changes before every download has arrived and was verified. Mods that
+/// do not fit `target`, although their store said so, are left out.
 pub async fn install_items<P>(
     net: &NetClient,
     dirs: InstanceDirs<'_>,
     items: &[PlannedItem],
+    target: &Target,
     concurrency: usize,
     on_progress: P,
 ) -> StoreResult<InstallReport>
@@ -69,7 +102,10 @@ where
     let mut report = InstallReport::default();
     let mut downloads = Vec::new();
     let mut arrivals = Vec::new();
-    for item in items {
+    for (ix, item) in items.iter().enumerate() {
+        if item.switch_on.is_some() {
+            continue;
+        }
         let file = item
             .version
             .files
@@ -79,7 +115,8 @@ where
         let tracked = tracked_file(item, file);
         match &file.source {
             FileSource::Direct { urls, headers } => {
-                let staged = dirs.staging.join(item.kind.dir_name()).join(&file.file_name);
+                // Different projects may use the same file name.
+                let staged = dirs.staging.join(ix.to_string()).join(&file.file_name);
                 downloads.push(Mirrors {
                     urls: urls.clone(),
                     request: DownloadRequest::new("", &staged, &item.project.title)
@@ -87,7 +124,7 @@ where
                         .size(file.size)
                         .headers(headers.clone()),
                 });
-                arrivals.push((item.kind, staged, tracked));
+                arrivals.push((item, staged, tracked));
             }
             FileSource::Manual { page_url, .. } => report.manual.push(ManualDownload {
                 title: item.project.title.clone(),
@@ -102,11 +139,94 @@ where
         }
     }
     download_all(net, downloads, concurrency, on_progress).await?;
-    for (kind, staged, tracked) in arrivals {
-        let name = place_file(&index, dirs.game, kind, &staged, &tracked)?;
-        report.installed.push((kind, name));
+    let misfits = in_parallel(&arrivals, |part| {
+        part.iter().map(|(item, staged, _)| misfit(item, staged, target)).collect()
+    });
+    let is_asked_for = |item: &PlannedItem| item.needed_by.is_empty();
+    let mut wanted = items.iter().filter(|item| is_asked_for(item)).count();
+    let mut fitting = Vec::new();
+    for ((item, staged, tracked), misfit) in arrivals.into_iter().zip(misfits) {
+        let Some(reason) = misfit else {
+            fitting.push((item, staged, tracked));
+            continue;
+        };
+        // Otherwise it would be offered as an update again and again.
+        for old in index.list(item.kind).into_iter().filter(|old| old.is_same_project(&tracked)) {
+            let rejected = Some(tracked.version_id.clone());
+            index.put(item.kind, &TrackedFile { rejected, ..old })?;
+        }
+        let (name, version) = (tracked.name, tracked.version_name);
+        report.left_out.push(LeftOut { name, version, reason });
+        wanted -= usize::from(is_asked_for(item));
+    }
+    if wanted == 0 && !report.left_out.is_empty() {
+        // Nobody needs the rest either.
+        return Ok(report);
+    }
+    for (item, staged, tracked) in fitting {
+        let name = place_file(&index, dirs.game, item.kind, &staged, &tracked)?;
+        report.installed.push((item.kind, name));
+    }
+    for item in items {
+        let Some(name) = &item.switch_on else { continue };
+        let path = safe_join(&dirs.game.join(item.kind.dir_name()), name)?;
+        set_enabled(&path, true)?;
+        report.installed.push((item.kind, enabled_name(name).to_string()));
     }
     Ok(report)
+}
+
+/// Why a downloaded mod cannot be used. `None` if it can, or if the file does not say.
+fn misfit(item: &PlannedItem, file: &Path, target: &Target) -> Option<Misfit> {
+    if item.kind != ContentKind::Mod {
+        return None;
+    }
+    let meta = inspect_mod(file).ok().flatten()?;
+    let contains = |id: &String| {
+        meta.id == *id || meta.provides.contains(id) || meta.embedded.iter().any(|(e, _)| e == id)
+    };
+    if let Some(id) = item.mod_ids.first()
+        && !item.mod_ids.iter().any(contains)
+    {
+        return Some(Misfit::OtherMod(id.clone()));
+    }
+    // The user knows about it if the store already says that it does not fit.
+    if item.picked || !target.accepts(&item.version, ContentType::Mod) {
+        return None;
+    }
+    made_for_others(file, meta, target).map(Misfit::MadeFor)
+}
+
+/// What a mod is made for, if that is something else than `target`.
+fn made_for_others(file: &Path, meta: ModMetadata, target: &Target) -> Option<String> {
+    let runs = |made_for: &LoaderKind| {
+        target.loaders.iter().any(|loader| match (made_for, loader) {
+            // The files do not tell these apart.
+            (LoaderKind::Fabric, LoaderKind::Quilt | LoaderKind::LegacyFabric)
+            | (LoaderKind::Fabric, LoaderKind::Babric | LoaderKind::Ornithe)
+            | (LoaderKind::Forge, LoaderKind::NeoForge | LoaderKind::Cleanroom) => true,
+            (made_for, loader) => made_for == loader,
+        })
+    };
+    if !target.loaders.is_empty() && !meta.loaders.is_empty() && !meta.loaders.iter().any(runs) {
+        let names: Vec<_> = meta.loaders.iter().map(|loader| loader.display_name()).collect();
+        return Some(names.join(", "));
+    }
+    let item = ContentItem {
+        kind: ContentKind::Mod,
+        file_name: String::new(),
+        path: file.to_path_buf(),
+        enabled: true,
+        size: 0,
+        modified: 0,
+        meta: Some(meta),
+        pack: None,
+        icon: None,
+        tracked: None,
+    };
+    let versions: Vec<String> = target.all_mc_versions().into_iter().map(str::to_string).collect();
+    (item.fits_any(&versions) == Some(false))
+        .then(|| format!("Minecraft {}", item.mc_requirement().unwrap_or_default()))
 }
 
 /// Download the main file of a version into a folder, outside of any instance's index.
@@ -213,6 +333,34 @@ pub(crate) fn place_file(
         }
         index.remove(kind, &old.file_name)?;
     }
+    // Something else may have the same file name.
+    for taken in [tracked.file_name.clone(), format!("{}{DISABLED_SUFFIX}", tracked.file_name)] {
+        let path = safe_join(&folder, &taken)?;
+        if !path.exists() {
+            continue;
+        }
+        if is_same_file(&path, source) {
+            fs::remove_file(&path).map_err(io_error(&path))?;
+        } else if kind == ContentKind::Mod && is_same_mod(&path, source) {
+            // Two files with the same mod do not work, so the user can go back to it instead.
+            let old = index.get(kind, &taken).unwrap_or_else(|| TrackedFile {
+                name: tracked.name.clone(),
+                file_name: tracked.file_name.clone(),
+                ..TrackedFile::default()
+            });
+            let old = TrackedFile {
+                store_id: tracked.store_id.clone(),
+                project_id: tracked.project_id.clone(),
+                version_id: String::new(),
+                ..old
+            };
+            index.keep_previous(kind, &path, &old)?;
+        } else {
+            tracked.file_name = free_name(&folder, &tracked.file_name);
+            break;
+        }
+        disabled |= taken != tracked.file_name;
+    }
     // An updated file stays switched off if the old one was.
     let suffix = if disabled { DISABLED_SUFFIX } else { "" };
     let name = format!("{}{suffix}", tracked.file_name);
@@ -224,6 +372,26 @@ pub(crate) fn place_file(
     }
     index.put(kind, &tracked)?;
     Ok(name)
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    let size = |path: &Path| fs::metadata(path).ok().filter(|meta| meta.is_file()).map(|m| m.len());
+    size(a).is_some_and(|len| size(b) == Some(len))
+        && fs::read(a).is_ok_and(|a| fs::read(b).is_ok_and(|b| a == b))
+}
+
+fn is_same_mod(a: &Path, b: &Path) -> bool {
+    let id = |path: &Path| inspect_mod(path).ok().flatten().map(|meta| meta.id);
+    id(a).is_some_and(|a| id(b) == Some(a))
+}
+
+/// `Pack (2).zip` if there is a `Pack.zip`.
+fn free_name(folder: &Path, name: &str) -> String {
+    let (stem, ending) = name.rsplit_once('.').unwrap_or((name, "zip"));
+    let is_free = |name: &String| {
+        !folder.join(name).exists() && !folder.join(format!("{name}{DISABLED_SUFFIX}")).exists()
+    };
+    (2..).map(|n: u32| format!("{stem} ({n}).{ending}")).find(is_free).unwrap_or_default()
 }
 
 /// Swap an installed file with the version of its project that was there before.
@@ -263,8 +431,149 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> StoreError {
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
+    use xcvoxel_core::ZipBuilder;
 
     use super::*;
+    use crate::model::ProjectSummary;
+
+    fn write_mod(path: &Path, id: &str, minecraft: &str) {
+        let mut zip = ZipBuilder::create(path).expect("create");
+        let json = format!(r#"{{"id": "{id}", "depends": {{"minecraft": "{minecraft}"}}}}"#);
+        zip.add_bytes("fabric.mod.json", json.as_bytes()).expect("add");
+        zip.finish().expect("finish");
+    }
+
+    /// Install files as if they were just downloaded. `id` names project, file and mod.
+    async fn install(
+        root: &Path,
+        files: &[(&str, &str)],
+        change: impl Fn(usize, &mut PlannedItem),
+    ) -> InstallReport {
+        let (game, staging) = (root.join("minecraft"), root.join("staging"));
+        let plan = |(ix, (id, minecraft)): (usize, &(&str, &str))| {
+            let file = staging.join(format!("{ix}/{id}.jar"));
+            write_mod(&file, id, minecraft);
+            let version = Version {
+                store_id: "s".into(),
+                project_id: id.to_string(),
+                id: "2".into(),
+                name: "2".into(),
+                mc_versions: vec!["1.21".into()],
+                files: vec![VersionFile {
+                    file_name: format!("{id}.jar"),
+                    source: FileSource::url("http://127.0.0.1:9/"),
+                    size: Some(fs::metadata(&file).expect("file").len()),
+                    hashes: Default::default(),
+                    fingerprint: None,
+                }],
+                ..Version::default()
+            };
+            let project = ProjectSummary::new("s", *id, *id, ContentType::Mod);
+            let mut item = PlannedItem::new(project, version, ContentKind::Mod);
+            change(ix, &mut item);
+            item
+        };
+        let items: Vec<_> = files.iter().enumerate().map(plan).collect();
+        let net = NetClient::new(None, false).expect("client");
+        let dirs = InstanceDirs { instance: root, game: &game, staging: &staging };
+        let target = Target::new("1.21", LoaderKind::Fabric);
+        let report = install_items(&net, dirs, &items, &target, 1, |_| {}).await.expect("install");
+        fs::remove_dir_all(staging).expect("clean up");
+        report
+    }
+
+    fn mods(root: &Path) -> Vec<String> {
+        let mods = fs::read_dir(root.join("minecraft/mods")).into_iter().flatten().flatten();
+        let mut names: Vec<_> =
+            mods.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn updates_that_do_not_fit_leave_the_old_file() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (root, index) = (tmp.path(), ContentIndex::new(tmp.path()));
+        let version = |id: &'static str| {
+            move |_: usize, item: &mut PlannedItem| {
+                item.version.id = id.into();
+            }
+        };
+        install(root, &[("a", "1.21"), ("b", "*")], version("1")).await;
+
+        // The store says it is for 1.21. It needs something new, which nobody needs any more now.
+        let report = install(root, &[("a", "~26.4"), ("new", "*")], |ix, item| {
+            item.needed_by = vec![0; ix];
+        })
+        .await;
+        assert_eq!((report.installed.len(), mods(root).len()), (0, 2));
+        assert_eq!(report.left_out[0].to_string(), "a 2 is really made for Minecraft ~26.4");
+        let entry = index.get(ContentKind::Mod, "a.jar").expect("entry");
+        assert_eq!((entry.version_id.as_str(), entry.rejected.as_deref()), ("1", Some("2")));
+
+        let report = install(root, &[("a", "~26.4")], |_, item| item.picked = true).await;
+        assert_eq!((report.installed.len(), report.left_out.len()), (1, 0));
+        // The store itself says that it is for something else, which the user saw.
+        let other = |_: usize, item: &mut PlannedItem| {
+            item.version.id = "3".into();
+            item.version.mc_versions = vec!["26.4".into()];
+        };
+        assert_eq!(install(root, &[("a", "~26.4")], other).await.installed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_mods_have_to_be_in_the_file() {
+        let tmp = TempDir::new().expect("temp dir");
+        let report = install(tmp.path(), &[("a", "*"), ("b", "*")], |_, item| {
+            item.mod_ids = vec!["b".into(), "c".into()];
+        })
+        .await;
+        assert_eq!(mods(tmp.path()), ["b.jar"]);
+        assert_eq!(report.left_out[0].reason, Misfit::OtherMod("b".into()));
+    }
+
+    #[tokio::test]
+    async fn what_is_switched_off_is_switched_on_without_a_download() {
+        let tmp = TempDir::new().expect("temp dir");
+        install(tmp.path(), &[("a", "*")], |_, _| {}).await;
+        let file = tmp.path().join("minecraft/mods/a.jar");
+        set_enabled(&file, false).expect("off");
+        let report = install(tmp.path(), &[("a", "*")], |_, item| {
+            item.switch_on = Some("a.jar.disabled".into());
+        })
+        .await;
+        assert_eq!(report.installed, [(ContentKind::Mod, "a.jar".to_string())]);
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn files_of_others_keep_their_place() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (index, game) = (ContentIndex::new(tmp.path()), tmp.path().join("minecraft"));
+        let packs = game.join("resourcepacks");
+        fs::create_dir_all(&packs).expect("folder");
+        fs::write(packs.join("Pack.zip"), "own").expect("own pack");
+        let place = |kind: ContentKind, version: &str, write: &dyn Fn(&Path)| {
+            let staged = tmp.path().join("staged");
+            write(&staged);
+            let name = if kind == ContentKind::Mod { "a.jar" } else { "Pack.zip" };
+            place_file(&index, &game, kind, &staged, &tracked(name, version)).expect("place")
+        };
+        for version in ["1", "2"] {
+            let write = |file: &Path| fs::write(file, version).expect("staged");
+            assert_eq!(place(ContentKind::ResourcePack, version, &write), "Pack (2).zip");
+        }
+        assert_eq!(fs::read_to_string(packs.join("Pack.zip")).expect("own pack"), "own");
+        assert_eq!(index.list(ContentKind::ResourcePack)[0].file_name, "Pack (2).zip");
+
+        // The same mod twice would not work.
+        let own = game.join("mods/a.jar");
+        write_mod(&own, "a", "1.20");
+        assert_eq!(place(ContentKind::Mod, "1", &|file| write_mod(file, "a", "1.21")), "a.jar");
+        assert_eq!(mods(tmp.path()), ["a.jar"]);
+        let kept = index.previous_versions(ContentKind::Mod);
+        assert!(kept.len() == 1 && kept[0].0.is_same_project(&tracked("a.jar", "1")));
+    }
 
     fn tracked(file: &str, version: &str) -> TrackedFile {
         TrackedFile {

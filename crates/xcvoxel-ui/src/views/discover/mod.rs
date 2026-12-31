@@ -62,6 +62,9 @@ pub(super) struct SearchStream {
     /// Whether upstream returned at least one raw hit (used to distinguish "nothing found" from
     /// "all results already installed").
     pub had_any_raw_hits: bool,
+    /// Why the batch `next_batch` is still missing. Nothing more is loaded until the user wants
+    /// to try again.
+    pub failed: Option<String>,
 }
 
 impl SearchStream {
@@ -104,6 +107,44 @@ impl SearchStream {
         &self.hits[start..end]
     }
 
+    /// How many more projects the open page has room for because others were left out of it.
+    fn missing(&self, page: usize, per_page: usize, infinite: bool, hiding: bool) -> usize {
+        let wanted = match (infinite, hiding) {
+            (true, true) => INFINITE_STEP,
+            // The list asks for more on its own once there is something in it.
+            (true, false) => 1,
+            (false, true) => {
+                let place = page.checked_sub(self.base_page).map_or(0, |page| page + 1);
+                place.saturating_mul(per_page)
+            }
+            (false, false) => 0,
+        };
+        wanted.saturating_sub(self.hits.len())
+    }
+
+    /// Add what came next.
+    fn append(&mut self, mut batch: FetchedBatch) {
+        if batch.next_batch > self.next_batch {
+            for new in &mut batch.stores {
+                let Some(old) = self.stores.iter_mut().find(|old| old.store_id == new.store_id)
+                else {
+                    continue;
+                };
+                new.total = new.total.max(old.total);
+                // What a store left out before is still missing.
+                new.error = new.error.take().or(old.error.take());
+            }
+            self.stores = batch.stores;
+        }
+        self.hits.extend(batch.hits);
+        self.next_batch = batch.next_batch;
+        self.hidden_count = self.hidden_count.saturating_add(batch.hidden_added);
+        self.exhausted = batch.exhausted;
+        self.upstream_pages = self.upstream_pages.max(batch.upstream_pages);
+        self.had_any_raw_hits |= batch.had_any_raw_hits;
+        self.failed = batch.failed;
+    }
+
     pub fn keys(&self) -> HashSet<(String, String)> {
         self.hits.iter().map(|hit| (hit.project.store_id.clone(), hit.project.id.clone())).collect()
     }
@@ -117,6 +158,7 @@ struct FetchedBatch {
     exhausted: bool,
     upstream_pages: usize,
     had_any_raw_hits: bool,
+    failed: Option<String>,
 }
 
 fn is_hit_installed(hit: &SearchHit, installed: &HashSet<(String, String)>) -> bool {
@@ -159,20 +201,30 @@ async fn fetch_batches(
     let mut upstream_pages = 0usize;
     let mut exhausted = false;
     let mut had_any_raw_hits = false;
+    let mut failed = None;
 
     for _ in 0..max_batches.max(1) {
         let mut query = base_query.clone();
         query.limit = batch_size;
         query.offset = batch.saturating_mul(batch_size);
         let found = launcher.registry().search(&query, store.as_deref()).await;
-        last_stores = found.stores;
-        upstream_pages = found.pages;
         let raw_empty = found.hits.is_empty();
-        if !raw_empty {
-            had_any_raw_hits = true;
+        let error = found.stores.iter().find_map(|store| store.error.as_ref());
+        failed = error.filter(|_| raw_empty).map(ToString::to_string);
+        if failed.is_some() {
+            // Nobody has seen this batch, so it stays the next one.
+            if last_stores.is_empty() {
+                last_stores = found.stores;
+            }
+            break;
         }
+        // Stores can leave out a whole batch because of the release types.
+        let is_end = raw_empty && query.release_types.is_empty();
+        let is_last = error.is_none() && batch + 1 >= found.pages;
+        last_stores = found.stores;
+        upstream_pages = upstream_pages.max(found.pages);
+        had_any_raw_hits |= !raw_empty;
         batch += 1;
-        let all_failed = !last_stores.is_empty() && last_stores.iter().all(|s| s.error.is_some());
         for hit in found.hits {
             let key = (hit.project.store_id.clone(), hit.project.id.clone());
             if !seen_keys.insert(key) {
@@ -186,8 +238,8 @@ async fn fetch_batches(
             }
             collected.push(hit);
         }
-        if all_failed || raw_empty || batch >= upstream_pages {
-            exhausted = !all_failed;
+        if is_end || is_last {
+            exhausted = true;
             break;
         }
         if collected.len() >= target_new_visible {
@@ -203,6 +255,7 @@ async fn fetch_batches(
         exhausted,
         upstream_pages,
         had_any_raw_hits,
+        failed,
     }
 }
 
@@ -454,15 +507,7 @@ impl DiscoverPage {
     /// Prune any newly installed items from the current stream when `Hide installed` is active,
     /// and quietly top up the current page without losing the user's scroll position.
     fn reconcile_installed(&mut self, cx: &mut Context<Self>) {
-        let (hiding, infinite, per_page) = {
-            let state = &self.shell.read(cx).state;
-            (
-                self.hiding_installed(state),
-                state.config.discover.infinite_scroll,
-                state.config.discover.per_page.clamp(1, 100),
-            )
-        };
-        if !hiding {
+        if !self.hiding_installed(&self.shell.read(cx).state) {
             return;
         }
         let Some(stream) = &mut self.stream else {
@@ -475,18 +520,20 @@ impl DiscoverPage {
             return;
         }
         stream.hidden_count = stream.hidden_count.saturating_add(removed);
-        if stream.exhausted || self.task.is_some() || self.more_task.is_some() {
-            return;
-        }
-        let needed = if infinite {
-            INFINITE_STEP.saturating_sub(stream.hits.len())
-        } else if let Some(rel) = self.page.checked_sub(stream.base_page) {
-            (rel + 1).saturating_mul(per_page).saturating_sub(stream.hits.len())
-        } else {
-            0
-        };
-        if needed > 0 {
-            self.append_batches(needed, false, cx);
+        self.fill_page(cx);
+    }
+
+    /// Go on until the open page is full or the stores have nothing more.
+    fn fill_page(&mut self, cx: &mut Context<Self>) {
+        let state = &self.shell.read(cx).state;
+        let config = &state.config.discover;
+        let (per_page, infinite) = (config.per_page.clamp(1, 100), config.infinite_scroll);
+        let hiding = self.hiding_installed(state);
+        let stream = self.stream.as_ref().filter(|stream| stream.failed.is_none());
+        let missing =
+            stream.map_or(0, |stream| stream.missing(self.page, per_page, infinite, hiding));
+        if missing > 0 {
+            self.append_batches(missing, false, cx);
         }
     }
 
@@ -688,11 +735,13 @@ impl DiscoverPage {
                 base_page,
                 raw_pages: batch.upstream_pages,
                 had_any_raw_hits: batch.had_any_raw_hits,
+                failed: batch.failed,
             });
             this.is_old = !is_new;
             if is_new {
                 this.task = None;
                 this.is_offline = !this.shell.read(cx).state.is_online();
+                this.fill_page(cx);
             }
         }));
         cx.notify();
@@ -709,12 +758,13 @@ impl DiscoverPage {
         if self.more_task.is_some() || self.task.is_some() {
             return;
         }
-        let Some(stream) = &self.stream else {
+        let Some(stream) = &mut self.stream else {
             return;
         };
         if stream.exhausted {
             return;
         }
+        stream.failed = None;
         let batch_size = stream.batch_size.max(1);
         let start_batch = stream.next_batch;
         let seen_keys = stream.keys();
@@ -745,19 +795,14 @@ impl DiscoverPage {
             this.more_task = None;
             this.more_queued = false;
             if let Some(stream) = &mut this.stream {
-                stream.hits.extend(batch.hits);
-                stream.stores = batch.stores;
-                stream.next_batch = batch.next_batch;
-                stream.hidden_count = stream.hidden_count.saturating_add(batch.hidden_added);
-                stream.exhausted = batch.exhausted;
-                stream.upstream_pages = batch.upstream_pages;
-                stream.had_any_raw_hits |= batch.had_any_raw_hits;
+                stream.append(batch);
             }
             if scroll_top {
                 this.keys.set(None);
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
             }
             this.is_offline = !this.shell.read(cx).state.is_online();
+            this.fill_page(cx);
         }));
         cx.notify();
     }
@@ -860,6 +905,7 @@ mod tests {
             base_page: 0,
             raw_pages: 2,
             had_any_raw_hits: true,
+            failed: None,
         };
         assert_eq!(exhausted.adjusted_total(20, true), 15);
         assert_eq!(exhausted.page_count(20, true), 1);
@@ -877,11 +923,54 @@ mod tests {
             base_page: 0,
             raw_pages: 654,
             had_any_raw_hits: true,
+            failed: None,
         };
         assert_eq!(partial.adjusted_total(20, true), 13_013);
         assert_eq!(partial.page_count(20, true), 651);
         assert_eq!(partial.page_slice(0, 20, false).len(), 20);
         assert_eq!(partial.page_slice(1, 20, false).len(), 20);
         assert_eq!(partial.page_slice(0, 20, true).len(), 45);
+    }
+
+    #[test]
+    fn pages_with_hidden_projects_are_filled() {
+        let stream = SearchStream { hits: vec![hit("a")], base_page: 2, ..Default::default() };
+        // The third page is open, which is the first one of this stream.
+        assert_eq!(stream.missing(2, 20, false, true), 19);
+        assert_eq!(stream.missing(3, 20, false, true), 39);
+        assert_eq!(stream.missing(2, 20, false, false), 0, "nothing was left out");
+        assert_eq!(stream.missing(0, 20, true, true), INFINITE_STEP - 1);
+        assert_eq!(stream.missing(0, 20, true, false), 0);
+        assert_eq!(SearchStream::default().missing(0, 20, true, false), 1);
+    }
+
+    #[test]
+    fn failed_batches_are_not_skipped() {
+        let batch = |hits: &[&str], next_batch, stores, failed: Option<&str>| FetchedBatch {
+            hits: hits.iter().map(|id| hit(id)).collect(),
+            stores,
+            next_batch,
+            hidden_added: 0,
+            exhausted: false,
+            upstream_pages: if failed.is_some() { 0 } else { 9 },
+            had_any_raw_hits: !hits.is_empty(),
+            failed: failed.map(str::to_string),
+        };
+        let broken = |id: &str| StoreSearchResult {
+            store_id: id.into(),
+            total: 0,
+            error: Some(xcvoxel_store::StoreError::Timeout),
+        };
+        let mut stream = SearchStream { next_batch: 1, ..Default::default() };
+        stream.append(batch(&["a"], 2, vec![store_result(90)], None));
+        stream.append(batch(&[], 2, vec![broken("modrinth")], Some("timeout")));
+        assert_eq!((stream.next_batch, stream.raw_total(), stream.upstream_pages), (2, 90, 9));
+        assert!(stream.failed.is_some() && stream.stores[0].error.is_none());
+
+        // A store that only failed once still has to be asked for its part.
+        stream.append(batch(&["b"], 3, vec![broken("modrinth")], None));
+        stream.append(batch(&["c"], 4, vec![store_result(90)], None));
+        assert_eq!((stream.hits.len(), stream.raw_total()), (3, 90));
+        assert!(stream.failed.is_none() && stream.stores[0].error.is_some());
     }
 }

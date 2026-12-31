@@ -92,6 +92,24 @@ async fn cached_answers_survive_an_outage_but_not_a_404() {
 }
 
 #[tokio::test]
+async fn whoever_asked_too_often_gets_the_old_answer() {
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let url = format!("{}/repo", server.uri());
+    let first = ResponseTemplate::new(200).set_body_string("old");
+    Mock::given(path("/repo")).respond_with(first).up_to_n_times(1).mount(&server).await;
+    let limited = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+    Mock::given(path("/repo")).respond_with(limited).mount(&server).await;
+    let net = client(&tmp);
+    for _ in 0..2 {
+        let answer = net.get_bytes_cached_with(&url, &Headers::new(), 0).await;
+        assert_eq!(answer.expect("answer"), b"old");
+    }
+    let other = net.get_bytes(&url).await;
+    assert!(matches!(other, Err(NetError::HttpStatus { status: 429, .. })));
+}
+
+#[tokio::test]
 async fn old_answers_come_from_the_disk_without_a_request() {
     let tmp = TempDir::new().unwrap();
     let server = MockServer::start().await;

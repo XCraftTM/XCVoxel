@@ -760,7 +760,7 @@ impl NetClient {
                     }
                     return Err(NetError::HttpStatus {
                         url: url.to_string(),
-                        status: status.as_u16(),
+                        status: if is_limit(&resp) { 429 } else { status.as_u16() },
                     });
                 }
                 Err(SendError::Request(source))
@@ -864,6 +864,13 @@ impl SendError {
 /// Errors of `reqwest` name the address themselves, with secrets that are not in `url`.
 fn http_error(url: &str, source: reqwest::Error) -> NetError {
     NetError::Http { url: url.to_string(), source: source.without_url() }
+}
+
+/// GitHub says "forbidden" when somebody asked too often. Refused keys look different.
+fn is_limit(resp: &reqwest::Response) -> bool {
+    let left = resp.headers().get("x-ratelimit-remaining").map(|left| left.as_bytes());
+    resp.status() == StatusCode::FORBIDDEN
+        && (left == Some(b"0") || resp.headers().contains_key(RETRY_AFTER))
 }
 
 fn backoff(attempt: u32) -> Duration {

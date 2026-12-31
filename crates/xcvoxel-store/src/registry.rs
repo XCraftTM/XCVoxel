@@ -13,6 +13,8 @@ use crate::model::{ProjectSummary, SearchPage, SearchQuery, SortBy};
 use crate::provider::StoreProvider;
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(12);
+/// Begins the ids of stores the user added.
+pub const EXTERNAL: &str = "ext.";
 
 /// Enabled stores. The first one is asked first when a dependency is missing.
 #[derive(Clone, Default)]
@@ -55,6 +57,12 @@ impl StoreRegistry {
             .iter()
             .find(|store| store.info().id == id)
             .ok_or_else(|| StoreError::NotFound(format!("store '{id}'")))
+    }
+
+    /// The store a dependency names. Other stores do not know how the launcher calls it.
+    pub fn named(&self, name: &str) -> StoreResult<&Arc<dyn StoreProvider>> {
+        self.get(name)
+            .or_else(|err| self.get(&format!("{EXTERNAL}{}", name.to_lowercase())).map_err(|_| err))
     }
 
     /// Stores with content of this type.
@@ -186,6 +194,8 @@ pub(crate) mod tests {
         pub versions: Vec<Version>,
         pub known_files: HashMap<String, String>,
         pub broken: bool,
+        /// Project whose versions cannot be loaded.
+        pub broken_project: &'static str,
     }
 
     impl FakeStore {
@@ -202,13 +212,14 @@ pub(crate) mod tests {
                         identify: true,
                         batch_updates: true,
                         lookup_by_slug: true,
-                        fine_search: false,
+                        ..StoreCapabilities::default()
                     },
                 },
                 projects: Vec::new(),
                 versions: Vec::new(),
                 known_files: HashMap::new(),
                 broken: false,
+                broken_project: "",
             }
         }
 
@@ -249,6 +260,9 @@ pub(crate) mod tests {
             content_type: ContentType,
             target: &Target,
         ) -> StoreResult<Vec<Version>> {
+            if project_id == self.broken_project {
+                return Err(StoreError::Timeout);
+            }
             Ok(self
                 .versions
                 .iter()
