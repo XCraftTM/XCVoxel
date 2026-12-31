@@ -10,7 +10,8 @@ pub mod signature;
 
 pub use cas::CasStore;
 pub use client::{
-    DownloadProgress, DownloadRequest, Headers, NetClient, USER_AGENT, from_disk, is_from_disk,
+    DownloadProgress, DownloadRequest, Headers, NetClient, SECRET_QUERY, USER_AGENT, from_disk,
+    is_from_disk,
 };
 pub use error::{NetError, NetResult, OFFLINE};
 pub use hash::{

@@ -130,6 +130,7 @@ impl Installation {
     /// installation yet. Call [`StagedUpdate::apply`] right before restarting.
     pub async fn download<P>(
         &self,
+        net: &NetClient,
         release: &Release,
         work_dir: &Path,
         on_progress: P,
@@ -161,9 +162,8 @@ impl Installation {
             let request = DownloadRequest::new(&file.url, &package, &file.name)
                 .hash(Some(expected))
                 .size(Some(file.size));
-            // Not through the launcher's client, which would keep a copy for other instances.
-            let net = NetClient::new(None, false)?;
-            net.download_batch(vec![request], 1, on_progress).await?;
+            // Nobody else needs a copy of it.
+            net.without_blobs().download_batch(vec![request], 1, on_progress).await?;
         }
 
         Ok(StagedUpdate {
@@ -177,6 +177,7 @@ impl Installation {
     /// Download a release and put it in place. It runs after the restart.
     pub async fn install<P>(
         &self,
+        net: &NetClient,
         release: &Release,
         work_dir: &Path,
         on_progress: P,
@@ -184,7 +185,7 @@ impl Installation {
     where
         P: Fn(DownloadProgress) + Send + Sync + 'static,
     {
-        let staged = self.download(release, work_dir, on_progress).await?;
+        let staged = self.download(net, release, work_dir, on_progress).await?;
         spawn_blocking(move || staged.apply())
             .await
             .unwrap_or_else(|err| Err(UpdateError::BadRelease(err.to_string())))

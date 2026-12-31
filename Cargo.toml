@@ -71,7 +71,7 @@ percent-encoding = "2.3"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 reflink-copy = "0.1"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "json", "stream", "charset", "multipart", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "json", "stream", "charset", "multipart", "socks", "system-proxy"] }
 rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
 rust-embed = "8"

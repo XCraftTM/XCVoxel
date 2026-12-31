@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use xcvoxel_core::{ContentType, StoreConfigRecord, StoreKind};
-use xcvoxel_net::{FileHashes, NetClient};
+use xcvoxel_net::{FileHashes, NetClient, SECRET_QUERY};
 use xcvoxel_store::{
     FileSource, FormattedText, LinkKind, PackArchive, PackPlan, PackSource, ProjectDetails,
     ProjectSummary, SearchPage, SearchQuery, StoreCapabilities, StoreError, StoreInfo,
@@ -106,21 +106,22 @@ struct BuildMod {
 /// Talks to one Solder server.
 struct Solder {
     api: Api,
-    key: Option<String>,
 }
 
 impl Solder {
-    fn query(&self) -> Vec<(&'static str, String)> {
-        self.key.iter().map(|key| ("k", key.clone())).collect()
+    /// `key` shows packs that are not public.
+    fn new(net: &NetClient, base: &str, key: Option<String>) -> Self {
+        let secret = key.map(|key| (format!("{SECRET_QUERY}k"), key));
+        Self { api: Api::new(net, base, secret.into_iter().collect()) }
     }
 
     async fn pack(&self, slug: &str) -> StoreResult<SolderPack> {
-        self.api.get(&format!("/modpack/{}", segment(slug)), &self.query(), SHORT).await
+        self.api.get(&format!("/modpack/{}", segment(slug)), &[], SHORT).await
     }
 
     async fn plan(&self, slug: &str, title: String, build: &str) -> StoreResult<PackPlan> {
         let path = format!("/modpack/{}/{}", segment(slug), segment(build));
-        let answer: Build = self.api.get(&path, &self.query(), LONG).await?;
+        let answer: Build = self.api.get(&path, &[], LONG).await?;
         let memory = answer.memory.and_then(|value| {
             value
                 .as_u64()
@@ -212,7 +213,7 @@ impl Technic {
 
     fn solder(&self, pack: &Pack) -> Option<Solder> {
         let base = pack.solder.as_deref().filter(|url| !url.is_empty())?;
-        Some(Solder { api: Api::new(&self.net, base, Vec::new()), key: None })
+        Some(Solder::new(&self.net, base, None))
     }
 
     fn summary(&self, pack: &Pack) -> ProjectSummary {
@@ -342,7 +343,7 @@ impl SolderStore {
         })?;
         Ok(Self {
             info: info_from(record, vec![ContentType::Modpack], StoreCapabilities::default()),
-            solder: Solder { api: Api::new(net, base, Vec::new()), key },
+            solder: Solder::new(net, base, key),
         })
     }
 
@@ -361,8 +362,7 @@ impl StoreProvider for SolderStore {
     }
 
     async fn search(&self, query: &SearchQuery) -> StoreResult<SearchPage> {
-        let index: SolderIndex =
-            self.solder.api.get("/modpack", &self.solder.query(), SHORT).await?;
+        let index: SolderIndex = self.solder.api.get("/modpack", &[], SHORT).await?;
         let found: Vec<_> = index
             .modpacks
             .iter()
@@ -400,5 +400,30 @@ impl StoreProvider for SolderStore {
         let title = pack.display_name.unwrap_or_else(|| pack.name.clone());
         let plan = self.solder.plan(&pack.name, title, version_id).await?;
         Ok(PackSource::Plan(Box::new(plan)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn solder_gets_its_key() {
+        let server = MockServer::start().await;
+        Mock::given(path("/modpack"))
+            .and(query_param("k", "secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"modpacks":{"a":"A"}}"#))
+            .mount(&server)
+            .await;
+        let net = NetClient::new(None, false).expect("client");
+        let index = async |key: Option<&str>| {
+            let solder = Solder::new(&net, &server.uri(), key.map(str::to_string));
+            solder.api.get::<SolderIndex>("/modpack", &[], SHORT).await
+        };
+        assert_eq!(index(Some("secret")).await.expect("index").modpacks.len(), 1);
+        assert!(index(None).await.is_err());
     }
 }

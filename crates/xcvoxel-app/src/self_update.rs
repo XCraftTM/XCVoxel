@@ -65,7 +65,7 @@ impl Launcher {
         P: Fn(DownloadProgress) + Send + Sync + 'static,
     {
         let folder = self.paths().update_dir();
-        Ok(Installation::detect().download(release, &folder, on_progress).await?)
+        Ok(Installation::detect().download(self.net(), release, &folder, on_progress).await?)
     }
 
     /// Put a verified staged update into place and return how to restart into it.
