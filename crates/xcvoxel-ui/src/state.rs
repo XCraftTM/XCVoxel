@@ -1057,6 +1057,15 @@ impl LauncherState {
         }
     }
 
+    /// Remove play time that came from other launchers or copies.
+    pub fn forget_undated_playtime(&mut self) {
+        let result = self.launcher.db().forget_undated_playtime();
+        if self.check_db(result).is_some() {
+            self.files_revision += 1;
+            self.refresh_instances();
+        }
+    }
+
     pub fn rename_instance(&mut self, id: &str, name: &str) {
         let name = name.trim().to_string();
         if !name.is_empty() {

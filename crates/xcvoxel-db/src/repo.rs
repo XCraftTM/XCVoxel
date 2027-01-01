@@ -451,6 +451,18 @@ impl Database {
         Ok(())
     }
 
+    /// Only keep the play time of recorded games, without what came from other launchers or copies.
+    pub fn forget_undated_playtime(&self) -> DbResult<()> {
+        self.conn.execute(
+            "UPDATE instances SET playtime_secs = (
+                 SELECT COALESCE(SUM(MAX(ended_at - started_at, 0)), 0) FROM play_sessions
+                 WHERE instance_id = instances.id AND ended_at IS NOT NULL
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
     /// Games that ended after a point in time, in the order they were started.
     pub fn play_sessions(&self, since: i64) -> DbResult<Vec<PlaySession>> {
         let mut stmt = self.conn.prepare(
@@ -674,6 +686,14 @@ mod tests {
         db.record_play_session("inst-1", 1_700_009_000, 1_700_009_000, Some(0)).expect("no time");
         let sessions = |since| db.play_sessions(since).expect("sessions").len();
         assert_eq!((sessions(1_700_004_000), sessions(1_700_004_600)), (1, 0));
+        // Time of another launcher has no recorded games.
+        let imported = InstanceRecord { playtime_secs: 500_000, ..fetched.clone() };
+        db.upsert_instance(&imported).expect("imported time");
+        db.upsert_instance(&InstanceRecord { id: "inst-2".into(), slug: "two".into(), ..imported })
+            .expect("never played here");
+        db.forget_undated_playtime().expect("forget");
+        let left = |id| db.get_instance(id).unwrap().unwrap().playtime_secs;
+        assert_eq!((left("inst-1"), left("inst-2")), (3600, 0));
         assert_eq!((fetched.icon_key.as_str(), fetched.banner.as_str()), ("fabricmc", "#102030"));
         assert_eq!(fetched.graphics_backend, GraphicsBackend::OpenGl);
 

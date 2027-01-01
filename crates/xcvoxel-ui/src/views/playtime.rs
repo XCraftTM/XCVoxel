@@ -9,12 +9,14 @@ use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, SharedString, Task, Window, div, px, relative,
 };
 use xcvoxel_core::{PlaySession, day_starts, local_time, month_starts, unix_now};
+use xcvoxel_db::DbResult;
 
 use crate::backend;
 use crate::components::{
-    PAGE_PADDING, bar, card, empty_state, hint, icon_plate, list_card, page_title, pressable,
-    section_title, segmented, title_link, u,
+    PAGE_PADDING, bar, button, card, empty_state, hint, icon_plate, list_card, page_title,
+    pressable, section_title, segmented, setting_row, title_link, u,
 };
+use crate::dialogs;
 use crate::shell::XcVoxelShell;
 use crate::state::LauncherState;
 use crate::views::screenshots::MONTHS;
@@ -113,15 +115,17 @@ pub struct PlaytimePage {
     /// The chart only shows this instance.
     chosen: Option<String>,
     seen: Option<u64>,
-    /// Everything that was played in the longest period.
+    /// Every recorded game.
     sessions: Option<Vec<PlaySession>>,
+    /// Seconds nobody knows the days of, because they came from another launcher or a copy.
+    undated: i64,
     load: Option<Task<()>>,
 }
 
 impl PlaytimePage {
     pub fn new(shell: Entity<XcVoxelShell>) -> Self {
         let period = Period::Week;
-        Self { shell, period, chosen: None, seen: None, sessions: None, load: None }
+        Self { shell, period, chosen: None, seen: None, sessions: None, undated: 0, load: None }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -133,11 +137,17 @@ impl PlaytimePage {
         self.load = Some(backend::run_blocking(
             cx,
             |launcher| {
-                let since = Period::Year.starts(unix_now()).first().copied().unwrap_or_default();
-                launcher.db().play_sessions(since)
+                let db = launcher.db();
+                let sessions = db.play_sessions(0)?;
+                let all: i64 = db.list_instances()?.iter().map(|inst| inst.playtime_secs).sum();
+                let dated: i64 = sessions.iter().map(|game| game.ended_at - game.started_at).sum();
+                Ok((sessions, all - dated))
             },
-            |this, sessions, cx| match sessions {
-                Ok(sessions) => this.sessions = Some(sessions),
+            |this, result: DbResult<_>, cx| match result {
+                Ok((sessions, undated)) => {
+                    this.sessions = Some(sessions);
+                    this.undated = undated;
+                }
                 Err(err) => this.shell.update(cx, |shell, cx| {
                     shell.state.notify_error("playtime.failed", &err.into());
                     cx.notify();
@@ -240,6 +250,34 @@ impl PlaytimePage {
                 )
         });
         div().flex().w_full().children(bars)
+    }
+
+    /// Says why the library shows more time than this page, and removes that time.
+    fn undated(&self, state: &LauncherState, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let time = state.duration(self.undated);
+        let title = state.tf("playtime.undated", &[("time", &time)]);
+        let labels = [
+            state.tf("playtime.undated_remove", &[("time", &time)]),
+            state.t("playtime.undated_remove_hint"),
+            state.t("action.remove"),
+            state.t("action.cancel"),
+        ];
+        let shell = self.shell.clone();
+        let remove = button("remove-undated").label(state.t("action.remove")).on_click(
+            cx.listener(move |_, _, window, cx| {
+                let [title, body, ok, cancel] = labels.clone();
+                let shell = shell.clone();
+                let forget = move |_: &mut Window, cx: &mut gpui_kit::App| {
+                    shell.update(cx, |shell, cx| {
+                        shell.state.forget_undated_playtime();
+                        cx.notify();
+                    });
+                };
+                dialogs::confirm(title, body, ok, cancel, forget, window, cx);
+            }),
+        );
+        let explanation = Some(state.t("playtime.undated_hint"));
+        card(state.palette).child(setting_row(title, explanation, remove, state.palette))
     }
 
     /// The instances with their share of the time. A click shows only one of them in the chart.
@@ -350,14 +388,13 @@ impl Render for PlaytimePage {
                 });
             },
         );
+        let undated = (self.undated > 0).then(|| self.undated(state, cx));
         let body: AnyElement = match times.is_empty() {
             true => {
                 let recorded = state.config.playtime.record;
                 let key = if recorded { "playtime.empty" } else { "playtime.off" };
-                div()
-                    .h(u(320.0))
-                    .child(empty_state(IconName::ChartColumn, state.t(key), None, None, p))
-                    .into_any_element()
+                let empty = empty_state(IconName::ChartColumn, state.t(key), None, None, p);
+                v_flex().child(div().h(u(320.0)).child(empty)).children(undated).into_any_element()
             }
             false => v_flex()
                 .gap(u(28.0))
@@ -378,6 +415,7 @@ impl Render for PlaytimePage {
                         )
                         .child(self.chart(&starts, shown, state)),
                 )
+                .children(undated)
                 .child(
                     v_flex()
                         .gap(u(12.0))

@@ -27,6 +27,9 @@ struct ImportForm {
     found: Option<Vec<FoundInstance>>,
     /// Indices into `found`.
     selected: HashSet<usize>,
+    /// Other launchers only know how long somebody played, not when. So it is not taken over unless
+    /// the user wants that.
+    playtime: bool,
     /// The user picked a folder, but nothing was in it.
     nothing_in_folder: bool,
     _task: Task<()>,
@@ -38,6 +41,7 @@ pub fn open(shell: &Entity<XcVoxelShell>, window: &mut Window, cx: &mut App) {
         shell: shell.clone(),
         found: None,
         selected: HashSet::new(),
+        playtime: false,
         nothing_in_folder: false,
         _task: backend::run_blocking(
             cx,
@@ -76,6 +80,9 @@ impl ImportForm {
             ix += 1;
             self.selected.contains(&(ix - 1))
         });
+        if !self.playtime {
+            chosen.iter_mut().for_each(|inst| inst.playtime_secs = 0);
+        }
         self.shell.update(cx, |shell, cx| {
             let title = match chosen.as_slice() {
                 [one] => shell.state.tf("import.job_one", &[("name", &one.name)]),
@@ -194,6 +201,17 @@ impl Render for ImportForm {
                     el.child(div().text_color(p.status_warn).child(text))
                 })
                 .child(self.list(found, cx))
+                .when(found.iter().any(|inst| inst.playtime_secs > 0), |el| {
+                    el.child(
+                        checkbox("import-playtime")
+                            .label(state.t("import.playtime"))
+                            .checked(self.playtime)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.playtime = *on;
+                                cx.notify();
+                            })),
+                    )
+                })
                 .into_any_element(),
         };
         let count = self.selected.len();

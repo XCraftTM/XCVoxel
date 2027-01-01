@@ -4,6 +4,9 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 ## [Unreleased]
 
+- Importing from another launcher asks whether to take over the play time, and no longer does so by itself.
+- The play time page tells how much time came from other launchers or copies, and can remove it.
+
 ## [0.1.2] - 2026-12-31
 
 Fixes for everything a review of the whole program found. **Update if you use 0.1.1**, above all before you update a modpack or sync between computers.
