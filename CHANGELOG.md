@@ -6,6 +6,7 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 - Importing from another launcher asks whether to take over the play time, and no longer does so by itself.
 - The play time page tells how much time came from other launchers or copies, and can remove it.
+- Updated D-Bus libraries on Linux.
 
 ## [0.1.2] - 2026-12-31
 
