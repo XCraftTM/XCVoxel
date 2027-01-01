@@ -9,7 +9,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Div, Entity, SharedString, Stateful, Window, div};
 use xcvoxel_app::ShortcutPlace;
 use xcvoxel_core::InstanceRecord;
-use xcvoxel_launch::QuickPlay;
+use xcvoxel_launch::{LaunchStage, QuickPlay};
 
 use crate::components::{Menu, MenuItem, button, dot, exact_time, small_icon, u};
 use crate::dialogs;
@@ -34,11 +34,11 @@ pub fn play_button(
         button.disabled(true).label(state.t("stage.running"))
     } else if run.is_some_and(InstanceRunState::is_active) {
         let running = run.is_some_and(InstanceRunState::is_running);
-        let label = if running { "action.stop" } else { "action.cancel" };
+        let label = if running { state.stop_label(&id) } else { state.t("action.cancel") };
         button
             .map(|button| if running { button.danger() } else { button })
             .icon(Icon::new(IconName::Square))
-            .label(state.t(label))
+            .label(label)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 shell.update(cx, |shell, cx| shell.stop_instance(&id, cx));
@@ -178,7 +178,7 @@ fn instance_actions(
     let online = state.is_online();
     let running = state.run(id).is_some_and(InstanceRunState::is_running);
     let t = |key: &str| state.t(key);
-    let play_label = t(if running { "action.stop" } else { "action.play" });
+    let play_label = if running { state.stop_label(id) } else { t("action.play") };
     let play_icon = if running { IconName::Square } else { IconName::Play };
     let (pin_label, pin_icon) = pin_look(state, std::slice::from_ref(&inst.id));
     let (open_label, move_label, icon_label) =
@@ -215,6 +215,7 @@ fn instance_actions(
                 }
             }),
         ))
+        .map(|menu| play_as_menu(menu, shell, id, window, cx))
         .when(!is_open, |menu| {
             menu.item(
                 item(open_label, IconName::PanelTop)
@@ -269,6 +270,38 @@ fn instance_actions(
             }
         }),
     )
+}
+
+/// Accounts to play with. A running instance can be started once more with them.
+fn play_as_menu(
+    menu: PopupMenu,
+    shell: &Entity<XcVoxelShell>,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let state = &shell.read(cx).state;
+    let runs = state.run(id).is_some_and(|run| run.stage == LaunchStage::Running);
+    let is_possible = match runs {
+        true => !state.accounts.is_empty(),
+        false => state.accounts.len() > 1 && !state.is_active(id),
+    };
+    if !is_possible || state.is_changing(id) {
+        return menu;
+    }
+    let label = state.t(if runs { "instance.play_again_as" } else { "instance.play_as" });
+    let accounts: Vec<_> =
+        state.accounts.iter().map(|acc| (acc.id.clone(), acc.username.clone())).collect();
+    let (shell, id) = (shell.clone(), id.to_string());
+    let icon = Some(small_icon(IconName::Users));
+    menu.submenu_with_icon(icon, label, window, cx, move |submenu, _, _| {
+        accounts.iter().cloned().fold(submenu, |submenu, (account, name)| {
+            let (shell, id) = (shell.clone(), id.clone());
+            submenu.item(MenuItem::new(name).on_click(move |_, _, cx| {
+                shell.update(cx, |shell, cx| shell.play_as(&id, account.clone(), cx));
+            }))
+        })
+    })
 }
 
 /// Key of the text for a place the launcher knows.

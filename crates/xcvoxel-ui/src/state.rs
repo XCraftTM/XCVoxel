@@ -252,8 +252,11 @@ impl LogBuffer {
 
 #[derive(Debug, Clone)]
 pub struct InstanceRunState {
+    /// Games of the instance side by side. They share the log and count as running until the last
+    /// one ended.
+    pub games: usize,
     pub stage: LaunchStage,
-    /// When the process of the game started.
+    /// When the process of the first game started.
     pub started_at: Option<i64>,
     pub logs: LogBuffer,
     /// Lines the log keeps.
@@ -266,6 +269,7 @@ pub struct InstanceRunState {
 impl InstanceRunState {
     pub fn new(stage: LaunchStage, log_limit: usize) -> Self {
         Self {
+            games: 1,
             stage,
             started_at: None,
             logs: LogBuffer::default(),
@@ -286,10 +290,23 @@ impl InstanceRunState {
             && matches!(self.stage, LaunchStage::Running | LaunchStage::StartingGame)
     }
 
-    /// The game process ended with an error code.
+    /// A game ended. `exit_code` is `None` if the user ended it. Returns whether it crashed.
+    pub fn end_game(&mut self, exit_code: Option<i32>, crash_hint: Option<CrashHint>) -> bool {
+        self.games = self.games.saturating_sub(1);
+        if self.games == 0 {
+            self.stage = LaunchStage::Exited;
+        }
+        let crashed = crash_hint.is_some() || exit_code.is_some_and(|code| code != 0);
+        // A crash stays interesting when another game is closed later.
+        if crashed || !self.crashed() {
+            (self.exit_code, self.crash_hint) = (exit_code, crash_hint);
+        }
+        crashed
+    }
+
+    /// The process of a game ended with an error code.
     pub fn crashed(&self) -> bool {
-        self.crash_hint.is_some()
-            || (self.stage == LaunchStage::Exited && self.exit_code.is_some_and(|code| code != 0))
+        self.crash_hint.is_some() || self.exit_code.is_some_and(|code| code != 0)
     }
 }
 
@@ -781,6 +798,12 @@ impl LauncherState {
 
     pub fn game_dir(&self, inst: &InstanceRecord) -> PathBuf {
         self.launcher.game_dir(inst)
+    }
+
+    /// What the button to end the games of an instance says.
+    pub fn stop_label(&self, id: &str) -> SharedString {
+        let is_one = self.run(id).is_none_or(|run| run.games < 2);
+        self.t(if is_one { "action.stop" } else { "action.stop_all" })
     }
 
     /// Whether the game is being prepared or running, no matter which program started it.
@@ -1504,6 +1527,16 @@ pub mod tests {
         assert!(state.is_changing(&id) && !state.is_active(&id));
         assert_eq!(state.explain(&AppError::Busy), state.t("notice.busy").as_ref());
         assert_eq!(state.explain(&AppError::AlreadyRunning), state.t("notice.running").as_ref());
+    }
+
+    #[test]
+    fn games_side_by_side_count_as_running_until_the_last_one_ended() {
+        let mut run = InstanceRunState::new(LaunchStage::Running, 0);
+        run.games = 2;
+        assert!(run.end_game(Some(1), None));
+        assert!(run.is_running() && run.crashed());
+        assert!(!run.end_game(Some(0), None), "this one was closed");
+        assert!(!run.is_active() && run.crashed(), "the crash can still be looked at");
     }
 
     #[test]

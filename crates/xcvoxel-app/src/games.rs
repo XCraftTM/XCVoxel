@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -24,19 +25,24 @@ use crate::launcher::{Launcher, lock};
 /// How long plugins may work on the end of a game before the launcher goes on.
 const PLUGINS_WORK: Duration = Duration::from_secs(3);
 
-/// Tells one start of an instance from the next.
+/// Tells one start from the next.
 static NEXT_START: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct Game {
+    pub instance_id: String,
     start: u64,
     state: GameState,
-    /// Keeps other programs from starting the same instance.
-    _mark: Option<File>,
+    /// Keeps other programs from starting the same instance, until its last game ended.
+    mark: Option<Arc<File>>,
+    /// When the first of several games side by side was started, if that one ended already.
+    since: Option<i64>,
 }
 
 enum GameState {
     Preparing(Option<oneshot::Sender<()>>),
-    Running(RunningInstanceHandle),
+    /// Another game of the instance starts from the same files.
+    Running(RunningInstanceHandle, Box<PreparedLaunch>),
+    Ended,
 }
 
 #[derive(Debug, Clone)]
@@ -45,28 +51,43 @@ pub struct LaunchRequest {
     pub quick_play: Option<QuickPlay>,
     /// `None` for the active account.
     pub account_id: Option<String>,
+    /// Start another game if this program runs one of the instance already.
+    pub beside: bool,
 }
 
 impl LaunchRequest {
     pub fn new(instance_id: impl Into<String>) -> Self {
-        Self { instance_id: instance_id.into(), quick_play: None, account_id: None }
+        Self { instance_id: instance_id.into(), quick_play: None, account_id: None, beside: false }
     }
 }
 
 /// Frees the instance when the launch ends in any way.
 struct Slot<'a> {
     launcher: &'a Launcher,
-    id: &'a str,
     start: u64,
 }
 
 impl Slot<'_> {
     fn free(&self) {
+        lock(&self.launcher.inner.games).retain(|game| game.start != self.start);
+    }
+
+    /// Note that the game ended. Returns since when its instance was played, or `None` if
+    /// another game of it goes on: games side by side count as one.
+    fn end(&self, started_at: i64) -> Option<i64> {
         let mut games = lock(&self.launcher.inner.games);
-        // The instance may have been started again already.
-        if games.get(self.id).is_some_and(|game| game.start == self.start) {
-            games.remove(self.id);
-        }
+        let game = games.iter_mut().find(|game| game.start == self.start)?;
+        game.state = GameState::Ended;
+        let since = game.since.map_or(started_at, |since| since.min(started_at));
+        let id = game.instance_id.clone();
+        let is_other = |game: &&mut Game| {
+            game.instance_id == id && matches!(game.state, GameState::Running(..))
+        };
+        let Some(other) = games.iter_mut().find(is_other) else {
+            return Some(since);
+        };
+        other.since = Some(other.since.map_or(since, |earlier| earlier.min(since)));
+        None
     }
 }
 
@@ -82,21 +103,33 @@ impl Launcher {
         !lock(&self.inner.games).is_empty()
     }
 
-    /// Cancel the preparation, or end the running game. Returns whether this program started it.
+    /// Cancel the preparation, or end all games of the instance. Returns whether this program
+    /// started any.
     pub fn stop(&self, instance_id: &str) -> bool {
-        let mut games = lock(&self.inner.games);
-        let Some(game) = games.get_mut(instance_id) else {
-            return false;
-        };
-        match &mut game.state {
-            GameState::Preparing(cancel) => {
-                if let Some(cancel) = cancel.take() {
-                    let _ = cancel.send(());
+        let mut is_own = false;
+        for game in lock(&self.inner.games).iter_mut().filter(|g| g.instance_id == instance_id) {
+            is_own = true;
+            match &mut game.state {
+                GameState::Preparing(cancel) => {
+                    if let Some(cancel) = cancel.take() {
+                        let _ = cancel.send(());
+                    }
                 }
+                GameState::Running(handle, _) => handle.kill(),
+                GameState::Ended => {}
             }
-            GameState::Running(handle) => handle.kill(),
         }
-        true
+        is_own
+    }
+
+    /// What a running game was started from, to start another one without touching its files.
+    fn running_game(&self, instance_id: &str) -> Option<(PreparedLaunch, Option<Arc<File>>)> {
+        lock(&self.inner.games).iter().find_map(|game| match &game.state {
+            GameState::Running(_, prepared) if game.instance_id == instance_id => {
+                Some((prepared.as_ref().clone(), game.mark.clone()))
+            }
+            _ => None,
+        })
     }
 
     /// Prepare and start a game. Returns after it was closed.
@@ -107,15 +140,19 @@ impl Launcher {
         let inst = self.instance(&request.instance_id)?;
         let (cancel_tx, mut cancelled) = oneshot::channel();
         let start = NEXT_START.fetch_add(1, Ordering::Relaxed);
-        {
+        let beside = {
             // Only until the mark is set: whoever wants to change files later finds that.
-            let _guard = self.hold(&inst.id)?;
-            let mark = self.take_mark(&inst.id)?;
-            let state = GameState::Preparing(Some(cancel_tx));
-            let game = Game { start, state, _mark: mark };
-            lock(&self.inner.games).insert(inst.id.clone(), game);
-        }
-        let slot = Slot { launcher: self, id: &inst.id, start };
+            let _guard = self.hold_for_start(&inst.id)?;
+            let (beside, mark) = match self.running_game(&inst.id).filter(|_| request.beside) {
+                Some((prepared, mark)) => (Some(prepared), mark),
+                None if self.is_active(&inst.id) => return Err(AppError::AlreadyRunning),
+                None => (None, self.take_mark(&inst.id)?.map(Arc::new)),
+            };
+            let (instance_id, state) = (inst.id.clone(), GameState::Preparing(Some(cancel_tx)));
+            lock(&self.inner.games).push(Game { instance_id, start, state, mark, since: None });
+            beside
+        };
+        let slot = Slot { launcher: self, start };
         // The sign-in is checked right before the start, but nothing is downloaded without one.
         if self.accounts().active_account()?.is_none() {
             return Err(AuthError::NoActiveAccount.into());
@@ -124,12 +161,19 @@ impl Launcher {
         let settings = self.settings(&inst)?;
         let sync_target = self.resolve_instance_sync(&settings)?;
         let mut started = false;
+        let mut process = None;
         let config = self.config();
         let (tx, mut events) = mpsc::unbounded_channel();
         let starting = async {
-            let target = sync_target.clone();
-            let prepared =
-                self.prepare(&inst, &request, &settings, target, false, &on_event).await?;
+            let prepared = match beside {
+                Some(running) => {
+                    PreparedLaunch { quick_play: request.quick_play.clone(), ..running }
+                }
+                None => {
+                    let target = sync_target.clone();
+                    self.prepare(&inst, &request, &settings, target, false, &on_event).await?
+                }
+            };
             let http = self.net().raw_client();
             let accounts = self.accounts();
             let preferred_account = request.account_id.as_deref().or_else(|| {
@@ -138,28 +182,30 @@ impl Launcher {
                 known.iter().any(|acc| acc.id == bound).then_some(bound)
             });
             let auth = accounts.resolve_launch_auth(&http, preferred_account).await?;
-            AppResult::Ok(start_prepared_instance(prepared, auth, tx).await?)
+            let handle = start_prepared_instance(prepared.clone(), auth, tx).await?;
+            AppResult::Ok((handle, Box::new(prepared)))
         };
-        let mut handle = tokio::select! {
+        let (mut handle, prepared) = tokio::select! {
             // First, so that nothing starts once the user cancelled it.
             biased;
             _ = &mut cancelled => return Err(AppError::Cancelled),
             handle = starting => handle?,
         };
-        if let Some(game) = lock(&self.inner.games).get_mut(&inst.id) {
+        if let Some(game) = lock(&self.inner.games).iter_mut().find(|game| game.start == start) {
             // Cancelled at the very moment the game started.
             if matches!(game.state, GameState::Preparing(None)) {
                 handle.kill();
             }
-            game.state = GameState::Running(handle);
+            game.state = GameState::Running(handle, prepared);
         }
 
         while let Some(event) = events.recv().await {
             match &event {
                 LaunchEvent::Started { pid, .. } => {
                     started = true;
-                    if let Some(pid) = pid {
-                        self.remember_process(&inst.id, *pid);
+                    process = *pid;
+                    if let Some(pid) = process {
+                        self.remember_process(&inst.id, pid);
                     }
                     self.tell_plugins("gameStarted", &inst, json!({}));
                 }
@@ -171,15 +217,23 @@ impl Launcher {
                     crash_hint,
                     killed,
                 } => {
-                    self.forget_process(&inst.id);
-                    // Without a record, a game still counts as played last.
-                    let since = if config.playtime.record { *started_at } else { *ended_at };
-                    let saved =
-                        self.db().record_play_session(&inst.id, since, *ended_at, *exit_code);
-                    if let Err(err) = saved {
-                        warn!(%err, "could not save the play time");
+                    if let Some(pid) = process {
+                        self.forget_process(&inst.id, pid);
                     }
-                    if let Some((profile_dir, profile)) = sync_target.clone().filter(|_| started) {
+                    let since = slot.end(*started_at);
+                    if let Some(since) = since {
+                        // Without a record, a game still counts as played last.
+                        let since = if config.playtime.record { since } else { *ended_at };
+                        let saved =
+                            self.db().record_play_session(&inst.id, since, *ended_at, *exit_code);
+                        if let Err(err) = saved {
+                            warn!(%err, "could not save the play time");
+                        }
+                    }
+                    let is_last = since.is_some();
+                    if let Some((profile_dir, profile)) =
+                        sync_target.clone().filter(|_| started && is_last)
+                    {
                         let instance_dir = self.instance_dir(&inst);
                         let game_dir = self.game_dir(&inst);
                         let pushed = blocking(move || {
@@ -336,5 +390,84 @@ mod tests {
         let refused = started.await;
         assert!(matches!(refused, Err(AppError::Auth(AuthError::NoActiveAccount))), "{refused:?}");
         assert!(!launcher.is_active(&inst.id));
+    }
+
+    /// Add a game to the running ones. A program that ends at once takes the place of Java.
+    async fn run_game(launcher: &Launcher, inst: &InstanceRecord, mark: Option<Arc<File>>) -> u64 {
+        let dir = launcher.instance_dir(inst);
+        let details = json!({
+            "id": "1.0", "type": "release", "mainClass": "Main", "assets": "a",
+            "assetIndex": { "id": "a", "sha1": "", "size": 0, "url": "" },
+            "downloads": { "client": { "sha1": "", "size": 0, "url": "" } },
+        });
+        let prepared = PreparedLaunch {
+            instance: inst.clone(),
+            loader_version: None,
+            instance_dir: dir.clone(),
+            game_dir: dir.clone(),
+            natives_dir: dir.clone(),
+            libraries_dir: dir.clone(),
+            assets_dir: dir.clone(),
+            game_assets_dir: dir,
+            home_dir: None,
+            java: xcvoxel_java::JavaInstallation {
+                path: if cfg!(windows) { "hostname.exe" } else { "/bin/echo" }.into(),
+                version_string: "21".into(),
+                major: 21,
+                vendor: String::new(),
+                arch: String::new(),
+                managed: false,
+            },
+            profile: xcvoxel_meta::LaunchProfile::from_vanilla(
+                &serde_json::from_value(details).expect("details"),
+            ),
+            classpath: Vec::new(),
+            agent_args: Vec::new(),
+            proxy_args: Vec::new(),
+            secrets: Vec::new(),
+            log_config_arg: None,
+            options: xcvoxel_core::GameOptions::default(),
+            quick_play: None,
+        };
+        std::fs::create_dir_all(&prepared.game_dir).expect("folder");
+        let auth = xcvoxel_auth::LaunchAuth {
+            username: "A".into(),
+            uuid: "0".into(),
+            access_token: "0".into(),
+        };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let handle = start_prepared_instance(prepared.clone(), auth, tx).await.expect("start");
+        // The runtime of the test waits for it at its end.
+        while !matches!(events.recv().await, Some(LaunchEvent::Exited { .. })) {}
+        let start = NEXT_START.fetch_add(1, Ordering::Relaxed);
+        lock(&launcher.inner.games).push(Game {
+            instance_id: inst.id.clone(),
+            start,
+            state: GameState::Running(handle, Box::new(prepared)),
+            mark,
+            since: None,
+        });
+        start
+    }
+
+    #[tokio::test]
+    async fn games_side_by_side_count_as_one() {
+        let (_tmp, launcher) = instances::tests::launcher();
+        let new = || launcher.create_instance(instances::tests::fabric("Test")).expect("create");
+        let (one, two) = (new(), new());
+        let mark = launcher.take_mark(&one.id).expect("free").map(Arc::new);
+        let first = run_game(&launcher, &one, mark).await;
+        let (_, mark) = launcher.running_game(&one.id).expect("runs");
+        let second = run_game(&launcher, &one, mark).await;
+        let other = run_game(&launcher, &two, None).await;
+        let slot = |start| Slot { launcher: &launcher, start };
+
+        assert_eq!(slot(first).end(100), None, "the second one goes on");
+        assert!(matches!(launcher.take_mark(&one.id), Err(AppError::AlreadyRunning)));
+        assert!(launcher.is_active(&one.id));
+        assert_eq!(slot(second).end(160), Some(100), "both together");
+        assert!(launcher.running_game(&one.id).is_none() && !launcher.is_active(&one.id));
+        assert!(launcher.take_mark(&one.id).is_ok(), "the last one frees the instance");
+        assert_eq!(slot(other).end(170), Some(170), "another instance has its own time");
     }
 }

@@ -1,6 +1,6 @@
 //! The launcher's shared state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -37,7 +37,7 @@ pub(crate) struct Inner {
     pub config_was_unreadable: bool,
     pub db: Mutex<Database>,
     pub stores: RwLock<StoreSet>,
-    pub games: Mutex<HashMap<String, Game>>,
+    pub games: Mutex<Vec<Game>>,
     /// Instances whose files change right now, see `busy.rs`.
     pub changing: Mutex<HashSet<String>>,
     /// Two syncs between devices at the same time would write over each other's state.

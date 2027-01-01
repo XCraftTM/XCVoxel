@@ -2,7 +2,8 @@
 //!
 //! There are two locks per instance, which end with the program that holds them: `<id>.change`
 //! while files change, `<id>` while a game is being prepared or runs. A game goes on when the
-//! program that started it ends, so `<id>.game` also says which process it is.
+//! program that started it ends, so `<id>.game` also says which processes there are. Only the
+//! program that runs a game can start another one of the same instance.
 
 use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
@@ -105,9 +106,14 @@ impl Launcher {
     /// Whether a game is being prepared or running, no matter which program started it and
     /// whether that program still exists.
     pub fn is_active(&self, instance_id: &str) -> bool {
-        lock(&self.inner.games).contains_key(instance_id)
+        self.is_own_game(instance_id)
             || is_locked(self.busy_file(instance_id, ""))
-            || self.survivor(instance_id).is_some()
+            || !self.processes(instance_id).is_empty()
+    }
+
+    /// Whether this program prepares or runs a game of the instance.
+    fn is_own_game(&self, instance_id: &str) -> bool {
+        lock(&self.inner.games).iter().any(|game| game.instance_id == instance_id)
     }
 
     /// Whether any program works with any instance.
@@ -125,9 +131,7 @@ impl Launcher {
         blocking(move || {
             let mut used = UsedElsewhere::default();
             for inst in launcher.instances()? {
-                if launcher.is_active(&inst.id)
-                    && !lock(&launcher.inner.games).contains_key(&inst.id)
-                {
+                if launcher.is_active(&inst.id) && !launcher.is_own_game(&inst.id) {
                     used.active.insert(inst.id.clone());
                 }
                 if launcher.is_held(&inst.id) && !lock(&launcher.inner.changing).contains(&inst.id)
@@ -159,20 +163,38 @@ impl Launcher {
     /// Remember the process of a game for the case that this program ends before it.
     pub(crate) fn remember_process(&self, instance_id: &str, pid: u32) {
         let Some(start) = process_start(pid) else { return };
-        if let Ok(raw) = serde_json::to_vec(&GameProcess { pid, start }) {
-            let _ = write_file_atomic(&self.busy_file(instance_id, ".game"), &raw);
-        }
+        // Games side by side write the same file.
+        let _games = lock(&self.inner.games);
+        let mut processes = self.processes(instance_id);
+        processes.push(GameProcess { pid, start });
+        self.save_processes(instance_id, &processes);
     }
 
-    pub(crate) fn forget_process(&self, instance_id: &str) {
-        let _ = fs::remove_file(self.busy_file(instance_id, ".game"));
+    pub(crate) fn forget_process(&self, instance_id: &str, pid: u32) {
+        let _games = lock(&self.inner.games);
+        let mut processes = self.processes(instance_id);
+        processes.retain(|game| game.pid != pid);
+        self.save_processes(instance_id, &processes);
     }
 
-    /// A game that outlived the program that started it.
-    fn survivor(&self, instance_id: &str) -> Option<u32> {
-        let raw = fs::read(self.busy_file(instance_id, ".game")).ok()?;
-        let game: GameProcess = serde_json::from_slice(&raw).ok()?;
-        (process_start(game.pid)? == game.start).then_some(game.pid)
+    fn save_processes(&self, instance_id: &str, processes: &[GameProcess]) {
+        let file = self.busy_file(instance_id, ".game");
+        let lines: String =
+            processes.iter().filter_map(|game| serde_json::to_string(game).ok()).collect();
+        let _ = match lines.is_empty() {
+            true => fs::remove_file(file).is_ok(),
+            false => write_file_atomic(&file, lines.as_bytes()).is_ok(),
+        };
+    }
+
+    /// Games that still run, also those that outlived the program that started them.
+    fn processes(&self, instance_id: &str) -> Vec<GameProcess> {
+        let raw = fs::read(self.busy_file(instance_id, ".game")).unwrap_or_default();
+        let games = serde_json::Deserializer::from_slice(&raw).into_iter::<GameProcess>();
+        games
+            .map_while(Result::ok)
+            .filter(|game| process_start(game.pid).is_some_and(|start| start == game.start))
+            .collect()
     }
 
     fn busy_file(&self, instance_id: &str, ending: &str) -> PathBuf {
@@ -309,6 +331,24 @@ mod tests {
         let raw = serde_json::to_vec(&other).expect("json");
         fs::write(window.busy_file("one", ".game"), raw).expect("write");
         assert!(!assistant.is_active("one"), "another process has the number now");
-        window.forget_process("one");
+        window.forget_process("one", other.pid);
+    }
+
+    #[test]
+    fn an_instance_is_active_until_its_last_game_ended() {
+        let (_folder, [window, assistant]) = two_programs();
+        let mut sleeper = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" })
+            .args(if cfg!(windows) { &["-n", "60", "127.0.0.1"][..] } else { &["60"] })
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start");
+        window.remember_process("one", std::process::id());
+        window.remember_process("one", sleeper.id());
+        window.forget_process("one", std::process::id());
+        assert!(assistant.is_active("one"), "the second game goes on");
+        window.forget_process("one", sleeper.id());
+        assert!(!assistant.is_active("one"));
+        sleeper.kill().expect("end");
+        sleeper.wait().expect("ended");
     }
 }

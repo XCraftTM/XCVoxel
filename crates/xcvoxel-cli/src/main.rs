@@ -630,6 +630,7 @@ async fn launch(launcher: &Launcher, args: LaunchArgs) -> AppResult<ExitCode> {
         instance_id: inst.id.clone(),
         quick_play: args.world.map(QuickPlay::World).or(args.server.map(QuickPlay::Server)),
         account_id,
+        beside: false,
     };
     let ended = Arc::new(Mutex::new(None));
     let result = ended.clone();

@@ -4,6 +4,7 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 ## [Unreleased]
 
+- An instance can be started several times, for example with different accounts: choose the account in the menu behind the three dots.
 - Importing from another launcher asks whether to take over the play time, and no longer does so by itself.
 - The play time page tells how much time came from other launchers or copies, and can remove it.
 - Updated D-Bus libraries on Linux.

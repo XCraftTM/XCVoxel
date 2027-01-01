@@ -747,7 +747,7 @@ fn quick_play(
     let p = state.palette;
     let id = inst.id.clone();
     let running = state.run(&id).is_some_and(InstanceRunState::is_running);
-    let label = state.t(if running { "action.stop" } else { "action.play" });
+    let label = if running { state.stop_label(&id) } else { state.t("action.play") };
     pressable(SharedString::from(format!("quick-{id}")), label, p)
         .flex()
         .flex_none()

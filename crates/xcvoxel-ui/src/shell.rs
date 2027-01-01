@@ -675,6 +675,14 @@ impl XcVoxelShell {
         self.play(LaunchRequest::new(id), cx);
     }
 
+    /// Play with a certain account, also if the instance runs already.
+    pub fn play_as(&mut self, id: &str, account_id: String, cx: &mut Context<Self>) {
+        self.state.only_for_game = false;
+        let beside = self.state.run(id).is_some_and(|run| run.stage == LaunchStage::Running);
+        let account_id = Some(account_id);
+        self.play(LaunchRequest { account_id, beside, ..LaunchRequest::new(id) }, cx);
+    }
+
     /// Start the game and join a world or server right away.
     pub fn quick_play(&mut self, id: &str, target: QuickPlay, cx: &mut Context<Self>) {
         self.state.only_for_game = false;
@@ -686,7 +694,7 @@ impl XcVoxelShell {
         let Some(name) = self.state.instance(&id).map(|inst| inst.name.clone()) else {
             return;
         };
-        if self.state.is_active(&id) || self.state.is_changing(&id) {
+        if (self.state.is_active(&id) && !request.beside) || self.state.is_changing(&id) {
             return;
         }
         if self.state.active_account().is_none() {
@@ -713,10 +721,18 @@ impl XcVoxelShell {
             let detail = self.state.tf("notice.low_memory_body", &[("free", &free), ("max", &max)]);
             self.state.notify(NoticeKind::Info, title, Some(detail.to_string()));
         }
-        let run = InstanceRunState::new(LaunchStage::ResolvingMetadata, options.log.max_lines);
-        self.state.runs.insert(id.clone(), run);
-        let kind = TaskKind::Launch { id: id.clone(), name };
-        self.state.start_task(kind.clone(), vec![id.clone()], Vec::new());
+        let kind = TaskKind::Launch { id: id.clone(), name: name.clone() };
+        let running = self.state.runs.get_mut(&id).filter(|_| request.beside);
+        if let Some(run) = running {
+            // Nothing has to be prepared, and its window takes a moment.
+            run.games += 1;
+            let title = self.state.tf("notice.starting_again", &[("name", &name)]);
+            self.state.notify(NoticeKind::Info, title, None);
+        } else {
+            let run = InstanceRunState::new(LaunchStage::ResolvingMetadata, options.log.max_lines);
+            self.state.runs.insert(id.clone(), run);
+            self.state.start_task(kind.clone(), vec![id.clone()], Vec::new());
+        }
         let (tx, mut events) = mpsc::unbounded_channel();
         let launcher = backend::launcher(cx);
         let game = backend::start(cx, async move {
@@ -2387,12 +2403,6 @@ impl XcVoxelShell {
         }
     }
 
-    fn set_stage(&mut self, id: &str, stage: LaunchStage) {
-        if let Some(run) = self.state.runs.get_mut(id) {
-            run.stage = stage;
-        }
-    }
-
     fn on_launch_event(
         &mut self,
         id: &str,
@@ -2403,14 +2413,19 @@ impl XcVoxelShell {
         match event {
             LaunchEvent::StageChanged(stage) => {
                 self.log(id, LogStream::Launcher, stage.label());
-                self.set_stage(id, stage);
+                // Not for another game beside one that runs.
+                if let Some(run) =
+                    self.state.runs.get_mut(id).filter(|run| run.started_at.is_none())
+                {
+                    run.stage = stage;
+                }
             }
             LaunchEvent::DownloadProgress(progress) => self.state.update_task(task, progress),
             LaunchEvent::Started { pid, command_preview } => {
                 self.state.finish_task(task, Ok(()));
-                self.set_stage(id, LaunchStage::Running);
                 if let Some(run) = self.state.runs.get_mut(id) {
-                    run.started_at = Some(unix_now());
+                    run.stage = LaunchStage::Running;
+                    run.started_at.get_or_insert_with(unix_now);
                 }
                 if let Some(pid) = pid {
                     self.log(id, LogStream::Launcher, format!("Process {pid}"));
@@ -2445,12 +2460,15 @@ impl XcVoxelShell {
                 let Some(run) = self.state.runs.get_mut(id) else {
                     return;
                 };
-                run.stage = LaunchStage::Exited;
-                run.exit_code = exit_code.filter(|_| !killed);
-                run.crash_hint = crash_hint.filter(|_| !killed);
+                let crashed =
+                    run.end_game(exit_code.filter(|_| !killed), crash_hint.filter(|_| !killed));
+                let goes_on = run.is_active();
                 let options = self.state.game_options(id);
-                if self.state.runs.get(id).is_some_and(InstanceRunState::crashed) {
+                if crashed {
                     self.report_failure("notice.crashed", id, None, options.log.open_on_crash, cx);
+                    return;
+                }
+                if goes_on {
                     return;
                 }
                 let log = Page::Instance(id.to_string(), InstanceTab::Log);
@@ -2476,7 +2494,11 @@ impl XcVoxelShell {
         err: &AppError,
         cx: &mut Context<Self>,
     ) {
-        self.set_stage(id, LaunchStage::Exited);
+        let run = self.state.runs.get_mut(id);
+        let goes_on = run.is_some_and(|run| {
+            run.end_game(None, None);
+            run.is_active()
+        });
         self.state.files_revision += 1;
         cx.defer(crate::tray::sync);
         if matches!(err, AppError::Cancelled) {
@@ -2486,7 +2508,7 @@ impl XcVoxelShell {
             let text = self.state.explain(err);
             self.state.finish_task(task, Err(text.clone()));
             self.log(id, LogStream::Stderr, text.clone());
-            if let Some(run) = self.state.runs.get_mut(id) {
+            if let Some(run) = self.state.runs.get_mut(id).filter(|_| !goes_on) {
                 run.error = Some(text.clone());
             }
             let must_sign_in = matches!(err, AppError::Auth(AuthError::ReauthRequired));
