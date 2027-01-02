@@ -19,6 +19,7 @@ mod shell;
 mod skeleton;
 mod smooth_scroll;
 mod start_failure;
+mod start_window;
 mod state;
 mod theme_bridge;
 mod tray;

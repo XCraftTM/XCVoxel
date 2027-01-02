@@ -17,14 +17,14 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use xcvoxel_app::{
     AppError, AppResult, Assistant, ConflictChoice, Deletion, DeviceSyncConfig, DroppedItem,
-    DuplicateOptions, LaunchRequest, Launcher, OpenTarget, ShortcutPlace, StartRequest, StoreLinks,
-    SyncConflict, classify_drop, generate_passphrase, in_terminals,
+    DuplicateOptions, LaunchRequest, Launcher, OpenTarget, ShortcutPlace, StoreLinks, SyncConflict,
+    classify_drop, generate_passphrase, in_terminals,
 };
 use xcvoxel_auth::{AuthError, BrowserCallbackPage};
 use xcvoxel_core::{
-    ContentType, DEFAULT_SYNC_PROFILE_ID, LoaderKind, LocalSyncConfig, ProxyConfig, ProxyKind,
-    ScreenshotUploadConfig, ScreenshotUploadKind, SurfaceStyle, ThemeOverrides, ThemeRegistry,
-    TrayMode, UpdateChannel, normalize_game_path, unix_now,
+    ContentType, DEFAULT_SYNC_PROFILE_ID, InstanceRecord, LoaderKind, LocalSyncConfig, ProxyConfig,
+    ProxyKind, ScreenshotUploadConfig, ScreenshotUploadKind, SurfaceStyle, ThemeOverrides,
+    ThemeRegistry, TrayMode, UpdateChannel, normalize_game_path, unix_now,
 };
 use xcvoxel_launch::{LaunchEvent, LaunchStage, LogStream, QuickPlay};
 use xcvoxel_net::DownloadProgress;
@@ -351,7 +351,10 @@ impl XcVoxelShell {
 
     /// Record whether the window is maximized and (only when not maximized) its current size.
     pub fn remember_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if window.visibility() == WindowVisibility::Hidden || window.is_fullscreen() {
+        if !main_window::is_main(window, cx)
+            || window.visibility() == WindowVisibility::Hidden
+            || window.is_fullscreen()
+        {
             return;
         }
         let maximized = window.is_maximized();
@@ -423,9 +426,14 @@ impl XcVoxelShell {
         false
     }
 
-    /// Do what the command line, a link or a file asks for.
-    pub fn handle(&mut self, request: StartRequest, window: &mut Window, cx: &mut Context<Self>) {
-        for target in request.open {
+    /// Open what the command line, a link or a file asks for.
+    pub fn open_targets(
+        &mut self,
+        targets: Vec<OpenTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for target in targets {
             let shell = cx.entity();
             match target {
                 OpenTarget::Pack(source) => window.defer(cx, move |window, cx| {
@@ -449,20 +457,30 @@ impl XcVoxelShell {
                 }
             }
         }
-        if let Some(name) = request.launch {
-            match backend::launcher(cx).find_instance(&name) {
-                Ok(inst) => {
-                    // Its page shows how far the start is.
-                    self.open_instance_default(&inst.id, cx);
-                    let quick_play = request.quick_play;
-                    self.play(LaunchRequest { quick_play, ..LaunchRequest::new(inst.id) }, cx);
-                }
-                Err(err) => {
-                    self.state.notify_error("notice.launch_impossible", &err);
-                    cx.notify();
-                }
+    }
+
+    /// Start a game from outside of the window. Returns its instance, or `None` if the window has
+    /// to show why it does not start.
+    pub fn start_game(
+        &mut self,
+        name: &str,
+        quick_play: Option<QuickPlay>,
+        cx: &mut Context<Self>,
+    ) -> Option<InstanceRecord> {
+        cx.notify();
+        let inst = match backend::launcher(cx).find_instance(name) {
+            Ok(inst) => inst,
+            Err(err) => {
+                self.state.notify_error("notice.launch_impossible", &err);
+                return None;
             }
+        };
+        if self.state.is_active(&inst.id) || self.state.is_changing(&inst.id) {
+            self.open_instance_default(&inst.id, cx);
+            return None;
         }
+        let request = LaunchRequest { quick_play, ..LaunchRequest::new(&inst.id) };
+        self.play(request, cx).then_some(inst)
     }
 
     /// Ask where to install a version whose link was opened.
@@ -618,8 +636,6 @@ impl XcVoxelShell {
     ) where
         F: Future<Output = AppResult<T>> + Send + 'static,
     {
-        // Whoever starts one uses the launcher for more than a game.
-        self.state.only_for_game = false;
         let Job { kind, instances, projects, error_title } = job;
         self.state.start_task(kind.clone(), instances, projects);
         let (progress, updates) = ProgressSender::new();
@@ -671,13 +687,11 @@ impl XcVoxelShell {
     // -------------------------------------------------------------------------
 
     pub fn play_instance(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.state.only_for_game = false;
         self.play(LaunchRequest::new(id), cx);
     }
 
     /// Play with a certain account, also if the instance runs already.
     pub fn play_as(&mut self, id: &str, account_id: String, cx: &mut Context<Self>) {
-        self.state.only_for_game = false;
         let beside = self.state.run(id).is_some_and(|run| run.stage == LaunchStage::Running);
         let account_id = Some(account_id);
         self.play(LaunchRequest { account_id, beside, ..LaunchRequest::new(id) }, cx);
@@ -685,30 +699,30 @@ impl XcVoxelShell {
 
     /// Start the game and join a world or server right away.
     pub fn quick_play(&mut self, id: &str, target: QuickPlay, cx: &mut Context<Self>) {
-        self.state.only_for_game = false;
         self.play(LaunchRequest { quick_play: Some(target), ..LaunchRequest::new(id) }, cx);
     }
 
-    fn play(&mut self, request: LaunchRequest, cx: &mut Context<Self>) {
+    /// Returns whether the game is being started.
+    fn play(&mut self, request: LaunchRequest, cx: &mut Context<Self>) -> bool {
         let id = request.instance_id.clone();
         let Some(name) = self.state.instance(&id).map(|inst| inst.name.clone()) else {
-            return;
+            return false;
         };
         if (self.state.is_active(&id) && !request.beside) || self.state.is_changing(&id) {
-            return;
+            return false;
         }
         if self.state.active_account().is_none() {
             let title = self.state.t("notice.account_needed");
             self.state.notify(NoticeKind::Info, title, None);
             self.open_page(Page::Settings(SettingsSection::Accounts), cx);
-            return;
+            return false;
         }
 
         if !self.state.is_online() && !self.state.is_loaded(&id) {
             let title = self.state.t("offline.first_start");
             let detail = self.state.t("offline.first_start_body");
             self.state.notify(NoticeKind::Info, title, Some(detail.to_string()));
-            return;
+            return false;
         }
 
         let options = self.state.game_options(&id);
@@ -763,6 +777,7 @@ impl XcVoxelShell {
         })
         .detach();
         cx.notify();
+        true
     }
 
     /// Show whether there is a connection to the internet.
@@ -2237,13 +2252,16 @@ impl XcVoxelShell {
         cx.defer(move |cx| {
             for window in cx.windows() {
                 let _ = window.update(cx, |_, window, cx| {
+                    window.refresh();
+                    if !main_window::is_main(window, cx) {
+                        return;
+                    }
                     shell.update(cx, |shell, cx| {
                         shell.sync_color_pickers(window, cx);
                         if locale != old.locale {
                             shell.set_locale(&locale, window, cx);
                         }
                     });
-                    window.refresh();
                 });
             }
         });
@@ -2438,9 +2456,10 @@ impl XcVoxelShell {
                 }
             }
             LaunchEvent::WindowOpened => {
-                if self.state.only_for_game {
-                    cx.defer(|cx| main_window::hide(Closing::WithGame, cx));
-                } else if self.state.game_options(id).window.hide_launcher {
+                if let Some(run) = self.state.runs.get_mut(id) {
+                    run.has_window = true;
+                }
+                if self.state.game_options(id).window.hide_launcher && main_window::is_open(cx) {
                     cx.defer(|cx| main_window::hide(Closing::Hidden, cx));
                 }
             }
@@ -2477,10 +2496,7 @@ impl XcVoxelShell {
                 }
                 if options.window.quit_launcher && !self.has_jobs() {
                     cx.defer(main_window::quit_after_game);
-                } else if options.window.hide_launcher
-                    && !self.state.only_for_game
-                    && !main_window::is_quitting(cx)
-                {
+                } else if options.window.hide_launcher && main_window::comes_back(cx) {
                     cx.defer(main_window::show);
                 }
             }
@@ -2507,7 +2523,9 @@ impl XcVoxelShell {
         } else {
             let text = self.state.explain(err);
             self.state.finish_task(task, Err(text.clone()));
-            self.log(id, LogStream::Stderr, text.clone());
+            for line in text.lines() {
+                self.log(id, LogStream::Stderr, line.to_string());
+            }
             if let Some(run) = self.state.runs.get_mut(id).filter(|_| !goes_on) {
                 run.error = Some(text.clone());
             }

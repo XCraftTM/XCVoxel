@@ -258,6 +258,7 @@ pub struct InstanceRunState {
     pub stage: LaunchStage,
     /// When the process of the first game started.
     pub started_at: Option<i64>,
+    pub has_window: bool,
     pub logs: LogBuffer,
     /// Lines the log keeps.
     pub log_limit: usize,
@@ -272,6 +273,7 @@ impl InstanceRunState {
             games: 1,
             stage,
             started_at: None,
+            has_window: false,
             logs: LogBuffer::default(),
             log_limit,
             exit_code: None,
@@ -410,8 +412,6 @@ pub struct LauncherState {
     pub pending_content_kind: Option<ContentKind>,
     /// Where the keyboard should go on the open page, which takes this the next time it is drawn.
     pub focus_request: Option<FocusTarget>,
-    /// The launcher was only opened to start a game, so it steps aside for it and ends with it.
-    pub only_for_game: bool,
 
     /// Pages in the order they were opened, and which of them is open.
     history: Vec<Page>,
@@ -505,7 +505,6 @@ impl LauncherState {
             files_revision: 0,
             pending_content_kind: None,
             focus_request: None,
-            only_for_game: false,
             history: vec![Page::Library],
             position: 0,
             project_names: HashMap::new(),

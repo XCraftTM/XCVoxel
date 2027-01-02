@@ -757,6 +757,7 @@ name = "Deutsch"
 "stage.assets" = "Spieldateien werden heruntergeladen"
 "stage.starting" = "Spiel wird gestartet"
 "stage.running" = "Läuft"
+"stage.window" = "Das Spielfenster öffnet sich gleich"
 "stage.exited" = "Beendet"
 "stage.loader" = "Mod-Loader wird installiert"
 

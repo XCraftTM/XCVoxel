@@ -9,12 +9,14 @@ use tracing::error;
 use xcvoxel_app::single::Incoming;
 use xcvoxel_app::{Restart, StartRequest, project_of_page};
 use xcvoxel_core::{TrayMode, WindowConfig};
+use xcvoxel_launch::QuickPlay;
 
 use crate::backend;
 use crate::chrome::MAC_BUTTONS;
 use crate::keys::OpenSettings;
 use crate::shell::XcVoxelShell;
 use crate::smooth_scroll;
+use crate::start_window;
 use crate::state::LauncherState;
 use crate::tray;
 
@@ -27,7 +29,7 @@ pub enum Closing {
     Hidden,
     /// With its button.
     Closed,
-    /// For a game the launcher ends with.
+    /// For a game the launcher ends with, or never opened because it was only started for one.
     WithGame,
     /// The user wants the launcher to end, not only its window to close.
     Quit,
@@ -54,7 +56,7 @@ struct MainWindow {
     shell: Option<Entity<XcVoxelShell>>,
     window: Option<AnyWindowHandle>,
     opening: bool,
-    /// Requests that arrived while the window opens, or before somebody signed in.
+    /// Requests that arrived while the first window opens, or before somebody signed in.
     waiting: Vec<StartRequest>,
     /// Waits for a window.
     for_window: Vec<WindowWork>,
@@ -69,31 +71,71 @@ impl Global for MainWindow {}
 
 actions!(menu, [Quit, HideAll, CloseWindow]);
 
-/// Open the window for the first time.
-pub fn start(mut state: LauncherState, request: StartRequest, cx: &mut App) {
-    state.only_for_game = request.launch.is_some();
+/// Open the first window. A game only gets a small one that shows how far its start is.
+pub fn start(state: LauncherState, mut request: StartRequest, cx: &mut App) {
+    let launcher = backend::launcher(cx);
+    let name = request.launch.as_ref().filter(|_| !state.needs_setup());
+    let game = name.and_then(|name| launcher.find_instance(name).ok());
+    let quick_play = request.quick_play.take_if(|_| game.is_some());
+    request.launch.take_if(|_| game.is_some());
+    let waiting = match game.is_some() && request.open.is_empty() {
+        true => Vec::new(),
+        false => vec![request],
+    };
     cx.set_global(MainWindow {
         shell: None,
         window: None,
         opening: false,
-        waiting: vec![request],
+        waiting,
         for_window: Vec::new(),
         successor: None,
         is_ending: false,
-        closing: Closing::Closed,
+        closing: if game.is_some() { Closing::WithGame } else { Closing::Closed },
     });
     if cfg!(target_os = "macos") {
         add_menu(&state, cx);
     }
-    cx.on_window_closed(|cx, _| {
-        if cx.windows().is_empty() {
-            cx.global_mut::<MainWindow>().window = None;
-            tray::sync(cx);
-            quit_if_idle(cx);
-        }
+    cx.on_window_closed(|cx, closed| {
+        cx.global_mut::<MainWindow>().window.take_if(|window| window.window_id() == closed);
+        tray::sync(cx);
+        // Another window may be about to open, for example because the game did not start.
+        cx.defer(quit_if_idle);
     })
     .detach();
-    open(Some(state), cx);
+    let Some(game) = game else {
+        return open(Some(state), cx);
+    };
+    start_window::open(game.clone(), cx, move |window, cx| {
+        let shell = create_shell(state, window, cx);
+        let started = shell.update(cx, |shell, cx| shell.start_game(&game.id, quick_play, cx));
+        cx.defer(move |cx| {
+            if started.is_none() {
+                show(cx);
+            }
+            hand_out(cx);
+        });
+        shell
+    });
+}
+
+fn create_shell(state: LauncherState, window: &mut Window, cx: &mut App) -> Entity<XcVoxelShell> {
+    let shell = cx.new(|cx| XcVoxelShell::new(state, window, cx));
+    cx.global_mut::<MainWindow>().shell = Some(shell.clone());
+    shell.update(cx, |shell, cx| shell.start(cx));
+    shell
+}
+
+/// Start a game without the launcher's own window, which only opens if there is something to say.
+pub fn play(name: &str, quick_play: Option<QuickPlay>, cx: &mut App) {
+    let Some(shell) = shell(cx) else { return };
+    // Somebody clicked twice.
+    if shell.read(cx).state.run(name).is_some_and(|run| run.is_active() && !run.has_window) {
+        return;
+    }
+    match shell.update(cx, |shell, cx| shell.start_game(name, quick_play, cx)) {
+        Some(inst) => start_window::open(inst, cx, move |_, _| shell),
+        None => show(cx),
+    }
 }
 
 /// The menu at the top of the screen, which every program on macOS has.
@@ -211,11 +253,7 @@ fn open(state: Option<LauncherState>, cx: &mut App) {
             shell.update(cx, |shell, cx| shell.move_to(window, cx));
             return shell;
         }
-        let state = state.expect("the first window gets a state");
-        let shell = cx.new(|cx| XcVoxelShell::new(state, window, cx));
-        cx.global_mut::<MainWindow>().shell = Some(shell.clone());
-        shell.update(cx, |shell, cx| shell.start(cx));
-        shell
+        create_shell(state.expect("the first window gets a state"), window, cx)
     });
     cx.spawn(async move |cx| {
         let opened = opened.await;
@@ -239,7 +277,7 @@ fn open(state: Option<LauncherState>, cx: &mut App) {
 /// Bring the window to the front, or open it again.
 pub fn show(cx: &mut App) {
     let main = cx.global::<MainWindow>();
-    if main.opening {
+    if main.opening || main.shell.is_none() {
         return;
     }
     let shown = main.window.is_some_and(|window| {
@@ -268,10 +306,14 @@ pub fn is_open(cx: &App) -> bool {
     cx.try_global::<MainWindow>().is_some_and(|main| main.window.is_some())
 }
 
-/// Whether the user wants the launcher to end and it only waits for a game.
-pub fn is_quitting(cx: &App) -> bool {
-    let main = cx.global::<MainWindow>();
-    main.window.is_none() && main.closing == Closing::Quit
+/// Whether this is the main window, and not a small one for a game.
+pub fn is_main(window: &Window, cx: &App) -> bool {
+    cx.global::<MainWindow>().window.is_some_and(|main| main == window.window_handle())
+}
+
+/// Whether the window comes back after a game it was hidden for.
+pub fn comes_back(cx: &App) -> bool {
+    is_open(cx) || cx.global::<MainWindow>().closing == Closing::Hidden
 }
 
 /// End the launcher, once running games are over. The user is asked about unfinished jobs, in a
@@ -320,13 +362,7 @@ pub fn handle(incoming: Incoming, cx: &mut App) {
     if cx.global::<MainWindow>().is_ending {
         return;
     }
-    let request = incoming.take();
-    let shell = cx.global::<MainWindow>().shell.clone();
-    if let Some(shell) = shell.filter(|_| request.launch.is_none()) {
-        shell.update(cx, |shell, _| shell.state.only_for_game = false);
-    }
-    show(cx);
-    pass_on(request, cx);
+    pass_on(incoming.take(), cx);
 }
 
 /// Do what had to wait.
@@ -337,18 +373,18 @@ pub fn hand_out(cx: &mut App) {
 }
 
 fn pass_on(request: StartRequest, cx: &mut App) {
-    let main = cx.global_mut::<MainWindow>();
-    let (Some(window), Some(shell)) = (main.window, main.shell.clone()) else {
-        main.waiting.push(request);
-        return;
-    };
-    if shell.read(cx).state.needs_setup() {
+    if shell(cx).is_none_or(|shell| shell.read(cx).state.needs_setup()) {
         cx.global_mut::<MainWindow>().waiting.push(request);
-        return;
+        return show(cx);
     }
-    let _ = window.update(cx, |_, window, cx| {
-        shell.update(cx, |shell, cx| shell.handle(request, window, cx));
-    });
+    let StartRequest { launch, quick_play, open } = request;
+    if launch.is_none() || !open.is_empty() {
+        show(cx);
+        in_window(cx, |shell, window, cx| shell.open_targets(open, window, cx));
+    }
+    if let Some(name) = launch {
+        play(&name, quick_play, cx);
+    }
 }
 
 /// Open a link of a text: projects here, everything else in the browser.
@@ -423,7 +459,7 @@ pub fn quit_if_idle(cx: &mut App) {
     let Some(shell) = main.shell.as_ref().map(|shell| shell.read(cx)) else {
         return;
     };
-    let is_needed = main.window.is_some()
+    let is_needed = !cx.windows().is_empty()
         || main.opening
         || shell.has_jobs()
         || backend::launcher(cx).has_games();

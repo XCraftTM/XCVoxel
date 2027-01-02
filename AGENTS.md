@@ -87,6 +87,7 @@ Lower crates never depend on higher ones. `xcvoxel-app` is the only door for the
 | `state.rs` | `LauncherState`: everything the views show, without GPUI types where possible (unit tested) |
 | `shell.rs` | Root view, key bindings, jobs, background events, messages |
 | `main_window.rs` | Opens the window again while games or jobs run without it, decides when the launcher ends (`ends`), restarts after an update. `XcVoxelShell` is the same for all windows; work that needs a window goes through `in_window` |
+| `start_window.rs` | Small window for games started by a shortcut or the tray, which closes when the game has its own. It shows the same `XcVoxelShell`, so the main window can open at any time |
 | `tray.rs` | System tray icon (`tray-icon`, pure-Rust `ksni` on Linux), quick-launch pinned instances, close-to-tray |
 | `backend.rs` | Runs work on Tokio and brings results back to the views. `ask` is for questions to stores: the old answer from the disk comes first, then the new one |
 | `chrome.rs` | Title bar with the way to the page, left rail |

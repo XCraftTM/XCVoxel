@@ -209,10 +209,7 @@ fn handle_command(cmd: TrayCommand, cx: &mut App) {
             } else if id == ACTION_QUIT {
                 main_window::quit(cx);
             } else if let Some(inst_id) = id.strip_prefix(PREFIX_PLAY) {
-                let inst_id = inst_id.to_string();
-                if let Some(shell) = main_window::shell(cx) {
-                    shell.update(cx, |shell, cx| shell.play_instance(&inst_id, cx));
-                }
+                main_window::play(inst_id, None, cx);
             } else if let Some(inst_id) = id.strip_prefix(PREFIX_OPEN) {
                 let inst_id = inst_id.to_string();
                 if let Some(shell) = main_window::shell(cx) {

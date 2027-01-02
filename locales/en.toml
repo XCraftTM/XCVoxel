@@ -757,6 +757,7 @@ name = "English"
 "stage.assets" = "Downloading game assets"
 "stage.starting" = "Starting the game"
 "stage.running" = "Running"
+"stage.window" = "Waiting for the window of the game"
 "stage.exited" = "Closed"
 "stage.loader" = "Installing the mod loader"
 
