@@ -27,7 +27,17 @@ struct Held {
     launcher: Launcher,
     id: String,
     /// `None` on drives without locks, where only this program knows.
-    file: Option<File>,
+    file: Option<Locked>,
+}
+
+/// A file that is locked until this is dropped. Closing it would not be enough: a program that is
+/// being started has all open files of this one for a moment, and their locks with them.
+pub(crate) struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Drop for Held {
@@ -155,8 +165,8 @@ impl Launcher {
         Ok(InstanceGuard { _held: Arc::new(held) })
     }
 
-    /// Mark the instance as active as long as the file is open.
-    pub(crate) fn take_mark(&self, instance_id: &str) -> AppResult<Option<File>> {
+    /// Mark the instance as active as long as the file is locked.
+    pub(crate) fn take_mark(&self, instance_id: &str) -> AppResult<Option<Locked>> {
         self.lock_file(instance_id, "", AppError::AlreadyRunning)
     }
 
@@ -201,7 +211,7 @@ impl Launcher {
         self.paths().cache_dir().join("running").join(format!("{instance_id}{ending}"))
     }
 
-    fn lock_file(&self, id: &str, ending: &str, taken: AppError) -> AppResult<Option<File>> {
+    fn lock_file(&self, id: &str, ending: &str, taken: AppError) -> AppResult<Option<Locked>> {
         let path = self.busy_file(id, ending);
         let open = || {
             fs::create_dir_all(path.parent()?).ok()?;
@@ -211,7 +221,7 @@ impl Launcher {
             return Ok(None);
         };
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(Locked(file))),
             Err(TryLockError::WouldBlock) => Err(taken),
             // Some network drives have no locks.
             Err(TryLockError::Error(_)) => Ok(None),
@@ -220,7 +230,8 @@ impl Launcher {
 }
 
 fn is_locked(path: PathBuf) -> bool {
-    File::open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    let Ok(file) = File::open(path).map(Locked) else { return false };
+    matches!(file.0.try_lock(), Err(TryLockError::WouldBlock))
 }
 
 /// Windows' exit code of processes that did not end yet.
@@ -304,6 +315,18 @@ mod tests {
         assert!(assistant.is_held("one"), "a thread still works");
         drop(clone);
         assistant.hold("one").expect("free again");
+    }
+
+    #[test]
+    fn a_program_that_starts_meanwhile_keeps_nothing_locked() {
+        let (_folder, [window, _]) = two_programs();
+        let guard = window.hold("one").expect("free");
+        let mark = window.take_mark("two").expect("free");
+        let inherit = |locked: &Locked| locked.0.try_clone().expect("another handle");
+        let inherited = [&guard._held.file, &mark].map(|file| file.as_ref().map(inherit));
+        drop((guard, mark));
+        window.hold_all(["one", "two"]).expect("free again");
+        drop(inherited);
     }
 
     #[tokio::test]

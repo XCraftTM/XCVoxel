@@ -1,6 +1,5 @@
 //! Starting and stopping games.
 
-use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +18,7 @@ use xcvoxel_launch::{
 };
 use xcvoxel_net::DownloadProgress;
 
+use crate::busy::Locked;
 use crate::error::{AppError, AppResult, blocking};
 use crate::launcher::{Launcher, lock};
 
@@ -33,7 +33,7 @@ pub(crate) struct Game {
     start: u64,
     state: GameState,
     /// Keeps other programs from starting the same instance, until its last game ended.
-    mark: Option<Arc<File>>,
+    mark: Option<Arc<Locked>>,
     /// When the first of several games side by side was started, if that one ended already.
     since: Option<i64>,
 }
@@ -123,7 +123,7 @@ impl Launcher {
     }
 
     /// What a running game was started from, to start another one without touching its files.
-    fn running_game(&self, instance_id: &str) -> Option<(PreparedLaunch, Option<Arc<File>>)> {
+    fn running_game(&self, instance_id: &str) -> Option<(PreparedLaunch, Option<Arc<Locked>>)> {
         lock(&self.inner.games).iter().find_map(|game| match &game.state {
             GameState::Running(_, prepared) if game.instance_id == instance_id => {
                 Some((prepared.as_ref().clone(), game.mark.clone()))
@@ -393,7 +393,11 @@ mod tests {
     }
 
     /// Add a game to the running ones. A program that ends at once takes the place of Java.
-    async fn run_game(launcher: &Launcher, inst: &InstanceRecord, mark: Option<Arc<File>>) -> u64 {
+    async fn run_game(
+        launcher: &Launcher,
+        inst: &InstanceRecord,
+        mark: Option<Arc<Locked>>,
+    ) -> u64 {
         let dir = launcher.instance_dir(inst);
         let details = json!({
             "id": "1.0", "type": "release", "mainClass": "Main", "assets": "a",
