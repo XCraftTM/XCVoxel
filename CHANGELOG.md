@@ -4,6 +4,8 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 ## [Unreleased]
 
+- "Restart to update" works again. Since 0.1.1 the launcher crashed instead, so install this version by hand once.
+
 ## [0.1.3] - 2027-01-02
 
 - Shortcuts and the tray start a game with a small window that shows the progress and closes when the game opens. The launcher itself only opens if something goes wrong.

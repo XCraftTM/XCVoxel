@@ -419,7 +419,8 @@ pub fn update_shell(
 /// End this launcher and start the new version.
 pub fn restart(successor: Restart, cx: &mut App) {
     cx.global_mut::<MainWindow>().successor = Some(successor);
-    end(cx);
+    // The shell asks for this and is still at work, but ending needs it too.
+    cx.defer(end);
 }
 
 fn end(cx: &mut App) {
