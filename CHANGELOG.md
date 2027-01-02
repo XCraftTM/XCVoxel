@@ -4,10 +4,14 @@ All notable changes to XCVoxel. Versions follow [Semantic Versioning](https://se
 
 ## [Unreleased]
 
+## [0.1.3] - 2027-01-02
+
 - Shortcuts and the tray start a game with a small window that shows the progress and closes when the game opens. The launcher itself only opens if something goes wrong.
 - An instance can be started several times, for example with different accounts: choose the account in the menu behind the three dots.
 - Importing from another launcher asks whether to take over the play time, and no longer does so by itself.
 - The play time page tells how much time came from other launchers or copies, and can remove it.
+- On Linux and macOS, an instance is no longer reported as busy for a moment while another program starts.
+- Error messages with several lines no longer overlap in the log.
 - Updated D-Bus libraries on Linux.
 
 ## [0.1.2] - 2026-12-31
